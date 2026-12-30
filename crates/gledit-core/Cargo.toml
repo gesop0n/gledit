@@ -4,3 +4,5 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+crop = { version = "0.4.3", features = ["graphemes", "utf16-metric"] }
+unicode-width = "0.2.3"
