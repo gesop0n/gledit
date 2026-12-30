@@ -1,16 +1,22 @@
 pub mod buffer;
+pub mod composition;
+pub mod history;
 pub mod position;
 pub mod selection;
 
-use std::ops::Range;
-
 pub use buffer::{TextBuffer, TextSnapshot};
+pub use composition::Composition;
+pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
 pub use selection::{Selection, SelectionGranularity};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DocumentId(pub u64);
 
+/// Monotonically increasing counter incremented on every buffer change, including undo/redo.
+///
+/// Async background tasks (syntax highlighting, LSP, saving) compare this against the
+/// current document revision to discard stale results.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct DocumentRevision(pub u64);
 
@@ -20,12 +26,21 @@ impl DocumentRevision {
     }
 }
 
+/// Result of an undo or redo operation, including the exact edits applied for incremental sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoRedoOutcome {
+    pub edits: Vec<TextEdit>,
+    pub selection: Selection,
+    pub revision: DocumentRevision,
+}
+
 #[derive(Debug)]
 pub struct Document {
     id: DocumentId,
     buffer: TextBuffer,
+    history: EditHistory,
     revision: DocumentRevision,
-    saved_revision: DocumentRevision,
+    saved_node: HistoryNodeId,
 }
 
 impl Document {
@@ -34,12 +49,14 @@ impl Document {
     }
 
     pub fn from_text(id: DocumentId, text: &str) -> Self {
-        let initial = DocumentRevision::default();
+        let history = EditHistory::new();
+        let saved_node = history.current_node();
         Self {
             id,
             buffer: TextBuffer::from_text(text),
-            revision: initial,
-            saved_revision: initial,
+            history,
+            revision: DocumentRevision::default(),
+            saved_node,
         }
     }
 
@@ -59,20 +76,118 @@ impl Document {
         self.revision
     }
 
+    pub fn history(&self) -> &EditHistory {
+        &self.history
+    }
+
+    pub fn current_history_node(&self) -> HistoryNodeId {
+        self.history.current_node()
+    }
+
     pub fn is_dirty(&self) -> bool {
-        self.revision != self.saved_revision
+        self.history.has_uncommitted_edits() || self.history.current_node() != self.saved_node
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved_node = self.history.current_node();
+    }
+
+    /// Records that a specific committed history node was persisted to disk.
+    ///
+    /// Useful for async saves where further edits may occur before the write completes.
+    pub fn mark_saved_at(&mut self, node: HistoryNodeId) {
+        self.saved_node = node;
     }
 
     pub fn matches_revision(&self, id: DocumentId, revision: DocumentRevision) -> bool {
         self.id == id && self.revision == revision
     }
 
-    /// Applies a low-level byte-range replacement and advances the document revision.
+    /// Opens an editing transaction (e.g. when entering Vim Insert mode).
     ///
-    /// Transaction grouping and undo/redo history will wrap this operation in a later ADR.
-    pub fn replace_range(&mut self, range: Range<ByteOffset>, text: &str) {
-        self.buffer.replace(range, text);
+    /// All subsequent [`Self::apply_edit`] calls are grouped into a single undo unit until
+    /// [`Self::commit_transaction`] is called.
+    pub fn begin_transaction(&mut self, selection_before: Selection) {
+        self.history.begin_transaction(selection_before);
+    }
+
+    /// Commits the currently open transaction. Empty transactions are discarded without
+    /// creating a history entry.
+    pub fn commit_transaction(&mut self, selection_after: Selection) -> bool {
+        self.history.commit_transaction(selection_after)
+    }
+
+    /// Applies a single [`TextEdit`] to the document, recording it in the active transaction
+    /// (or as a standalone history entry if no transaction is open) and advancing revision.
+    ///
+    /// Returns the applied delta for downstream incremental consumers (tree-sitter, LSP).
+    pub fn apply_edit(
+        &mut self,
+        edit: TextEdit,
+        selection_before: Selection,
+        selection_after: Selection,
+    ) -> AppliedEdit {
+        let applied = history::apply_text_edit(&mut self.buffer, edit);
+        self.history
+            .record_applied_edit(applied.clone(), selection_before, selection_after);
         self.revision = self.revision.next();
+        applied
+    }
+
+    /// Applies a batch of sequential edits as a single committed transaction.
+    pub fn apply_transaction(
+        &mut self,
+        edits: impl IntoIterator<Item = TextEdit>,
+        selection_before: Selection,
+        selection_after: Selection,
+    ) -> Vec<AppliedEdit> {
+        let already_open = self.history.has_open_transaction();
+        if !already_open {
+            self.begin_transaction(selection_before);
+        }
+
+        let mut applied_edits = Vec::new();
+        for edit in edits {
+            let applied = self.apply_edit(edit, selection_before, selection_after);
+            applied_edits.push(applied);
+        }
+
+        if !already_open {
+            self.commit_transaction(selection_after);
+        }
+        applied_edits
+    }
+
+    pub fn undo(&mut self) -> Option<UndoRedoOutcome> {
+        let entry = self.history.pop_undo()?;
+        let mut applied_edits = Vec::with_capacity(entry.edits.len());
+        for edit in entry.edits.iter().rev() {
+            let inverse = edit.inverse_edit();
+            history::apply_text_edit(&mut self.buffer, inverse.clone());
+            applied_edits.push(inverse);
+        }
+        self.revision = self.revision.next();
+        Some(UndoRedoOutcome {
+            edits: applied_edits,
+            selection: entry.selection_before.clamp(self.buffer.byte_len()),
+            revision: self.revision,
+        })
+    }
+
+    pub fn redo(&mut self) -> Option<UndoRedoOutcome> {
+        let entry = self.history.pop_redo()?;
+        let mut applied_edits = Vec::with_capacity(entry.edits.len());
+        for edit in &entry.edits {
+            let forward = edit.forward_edit();
+            history::apply_text_edit(&mut self.buffer, forward.clone());
+            applied_edits.push(forward);
+        }
+        self.revision = self.revision.next();
+        Some(UndoRedoOutcome {
+            edits: applied_edits,
+            selection: entry.selection_after.clamp(self.buffer.byte_len()),
+            revision: self.revision,
+        })
     }
 }
 
@@ -82,6 +197,7 @@ pub struct EditorView {
     selection: Selection,
     granularity: SelectionGranularity,
     goal_column: Option<DisplayColumn>,
+    composition: Option<Composition>,
 }
 
 impl EditorView {
@@ -91,6 +207,7 @@ impl EditorView {
             selection: Selection::cursor(ByteOffset::ZERO),
             granularity: SelectionGranularity::Char,
             goal_column: None,
+            composition: None,
         }
     }
 
@@ -121,6 +238,18 @@ impl EditorView {
     pub fn set_goal_column(&mut self, goal_column: Option<DisplayColumn>) {
         self.goal_column = goal_column;
     }
+
+    pub fn composition(&self) -> Option<&Composition> {
+        self.composition.as_ref()
+    }
+
+    pub fn set_composition(&mut self, composition: Composition) {
+        self.composition = Some(composition);
+    }
+
+    pub fn clear_composition(&mut self) -> Option<Composition> {
+        self.composition.take()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -143,16 +272,176 @@ mod tests {
     }
 
     #[test]
-    fn document_replace_advances_revision_and_preserves_snapshot() {
-        let mut doc = Document::from_text(DocumentId(1), "hello");
-        let snap = doc.snapshot();
+    fn grouped_transaction_undoes_and_redoes_as_single_vim_unit() {
+        // Simulate: `ciw` on "hello" -> type "日" -> type "本語" -> Esc
+        let mut doc = Document::from_text(DocumentId(1), "hello world");
+        let snap_before = doc.snapshot();
+        let sel_before = Selection::cursor(ByteOffset(0));
+        let sel_after = Selection::cursor(ByteOffset("日本語".len()));
 
-        doc.replace_range(ByteOffset(5)..ByteOffset(5), " 世界");
+        doc.begin_transaction(sel_before);
+        doc.apply_edit(
+            TextEdit::delete(ByteOffset(0)..ByteOffset(5)),
+            sel_before,
+            sel_before,
+        );
+        doc.apply_edit(
+            TextEdit::insert(ByteOffset(0), "日"),
+            sel_before,
+            sel_before,
+        );
+        doc.apply_edit(
+            TextEdit::insert(ByteOffset("日".len()), "本語"),
+            sel_before,
+            sel_after,
+        );
+        assert!(doc.commit_transaction(sel_after));
 
-        assert_eq!(doc.revision(), DocumentRevision(1));
+        assert_eq!(doc.buffer().line_text(0).as_deref(), Some("日本語 world"));
+        assert_eq!(snap_before.line_text(0).as_deref(), Some("hello world"));
         assert!(doc.is_dirty());
-        assert_eq!(doc.buffer().line_text(0).as_deref(), Some("hello 世界"));
-        assert_eq!(snap.line_text(0).as_deref(), Some("hello"));
+        let rev_after_edit = doc.revision();
+
+        // Single undo restores the original word and clean dirty state, while advancing revision.
+        let undo = doc.undo().expect("undo should succeed");
+        assert_eq!(doc.buffer().line_text(0).as_deref(), Some("hello world"));
+        assert_eq!(undo.selection, sel_before);
+        assert_eq!(undo.edits.len(), 3);
+        assert!(!doc.is_dirty());
+        assert!(doc.revision() > rev_after_edit);
+        assert!(doc.undo().is_none());
+
+        // Single redo reapplies the whole transaction.
+        let redo = doc.redo().expect("redo should succeed");
+        assert_eq!(doc.buffer().line_text(0).as_deref(), Some("日本語 world"));
+        assert_eq!(redo.selection, sel_after);
+        assert_eq!(redo.edits.len(), 3);
+        assert!(doc.is_dirty());
+        assert!(doc.revision() > undo.revision);
+        assert!(doc.redo().is_none());
+    }
+
+    #[test]
+    fn empty_transaction_does_not_create_history_or_dirty_state() {
+        let mut doc = Document::from_text(DocumentId(1), "abc");
+        let sel = Selection::cursor(ByteOffset(1));
+
+        doc.begin_transaction(sel);
+        assert!(!doc.is_dirty());
+        assert!(!doc.commit_transaction(sel));
+        assert!(!doc.is_dirty());
+        assert_eq!(doc.revision(), DocumentRevision(0));
+        assert!(!doc.history().can_undo());
+    }
+
+    #[test]
+    fn new_edit_after_undo_clears_redo_and_keeps_saved_node_accurate() {
+        let mut doc = Document::from_text(DocumentId(1), "a");
+        let sel0 = Selection::cursor(ByteOffset(1));
+        let sel1 = Selection::cursor(ByteOffset(2));
+
+        doc.apply_edit(TextEdit::insert(ByteOffset(1), "b"), sel0, sel1);
+        doc.mark_saved();
+        assert!(!doc.is_dirty());
+
+        // Undo moves away from saved node -> dirty.
+        doc.undo().expect("undo to initial");
+        assert!(doc.is_dirty());
+
+        // Redo returns to saved node -> clean again.
+        doc.redo().expect("redo to saved");
+        assert!(!doc.is_dirty());
+
+        // Undo then branch with a new edit -> redo cleared, saved node no longer current -> dirty.
+        doc.undo().expect("undo again");
+        doc.apply_edit(TextEdit::insert(ByteOffset(1), "c"), sel0, sel1);
+        assert_eq!(doc.buffer().line_text(0).as_deref(), Some("ac"));
+        assert!(!doc.history().can_redo());
+        assert!(doc.is_dirty());
+    }
+
+    #[test]
+    fn composition_stays_outside_document_until_committed() {
+        let mut doc = Document::from_text(DocumentId(1), "hello");
+        let mut view = EditorView::new(doc.id());
+        let cursor = Selection::cursor(ByteOffset(5));
+        view.set_selection(cursor);
+
+        // IME preedit updates live on EditorView without touching Document.
+        view.set_composition(
+            Composition::new(ByteOffset(5)..ByteOffset(5), "にほんご").with_selected_range(0..12),
+        );
+        assert_eq!(
+            view.composition().map(|c| c.text.as_str()),
+            Some("にほんご")
+        );
+        assert_eq!(doc.buffer().line_text(0).as_deref(), Some("hello"));
+        assert_eq!(doc.revision(), DocumentRevision(0));
+        assert!(!doc.is_dirty());
+        assert!(!doc.history().can_undo());
+
+        // Canceling IME leaves Document completely untouched.
+        let canceled = view.clear_composition();
+        assert!(canceled.is_some());
+        assert!(view.composition().is_none());
+        assert_eq!(doc.revision(), DocumentRevision(0));
+        assert!(!doc.is_dirty());
+
+        // Committing confirmed IME text writes once through Document's transaction API.
+        view.set_composition(Composition::new(ByteOffset(5)..ByteOffset(5), "日本語"));
+        let comp = view.clear_composition().expect("composition present");
+        let end = ByteOffset(comp.replace_range.start.0 + comp.text.len());
+        doc.apply_edit(
+            TextEdit::new(comp.replace_range, comp.text),
+            cursor,
+            Selection::cursor(end),
+        );
+        assert_eq!(doc.buffer().line_text(0).as_deref(), Some("hello日本語"));
+        assert!(doc.is_dirty());
+        assert!(doc.history().can_undo());
+    }
+
+    #[test]
+    fn apply_transaction_batches_multiple_edits_into_one_undo_entry() {
+        let mut doc = Document::from_text(DocumentId(1), "foo bar");
+        let sel_before = Selection::cursor(ByteOffset(0));
+        let sel_after = Selection::cursor(ByteOffset(3));
+
+        let applied = doc.apply_transaction(
+            [
+                TextEdit::new(ByteOffset(0)..ByteOffset(3), "FOO"),
+                TextEdit::new(ByteOffset(4)..ByteOffset(7), "BAR"),
+            ],
+            sel_before,
+            sel_after,
+        );
+        assert_eq!(applied.len(), 2);
+        assert_eq!(doc.buffer().line_text(0).as_deref(), Some("FOO BAR"));
+
+        doc.undo().expect("undo batch");
+        assert_eq!(doc.buffer().line_text(0).as_deref(), Some("foo bar"));
+        assert!(!doc.is_dirty());
+    }
+
+    #[test]
+    fn async_save_records_only_the_saved_history_node() {
+        let mut doc = Document::from_text(DocumentId(1), "v0");
+        let sel = Selection::cursor(ByteOffset(2));
+
+        doc.apply_edit(TextEdit::insert(ByteOffset(2), " v1"), sel, sel);
+        let node_v1 = doc.current_history_node();
+
+        // User edits further before the async write for v1 finishes.
+        doc.apply_edit(TextEdit::insert(ByteOffset(5), " v2"), sel, sel);
+        doc.mark_saved_at(node_v1);
+
+        // Document is still dirty because current state is v2, not v1.
+        assert!(doc.is_dirty());
+
+        // Undoing back to v1 makes the document clean again.
+        doc.undo().expect("undo v2");
+        assert_eq!(doc.buffer().line_text(0).as_deref(), Some("v0 v1"));
+        assert!(!doc.is_dirty());
     }
 
     #[test]
@@ -185,8 +474,6 @@ mod tests {
         let text = "a\t日本👨‍👩‍👧‍👦\n次";
         let buf = TextBuffer::from_text(text);
 
-        // "a" (1B, 1u16), "\t" (1B, 1u16), "日" (3B, 1u16), "本" (3B, 1u16),
-        // "👨‍👩‍👧‍👦" (25B, 11u16), "\n" (1B, 1u16), "次" (3B, 1u16)
         assert_eq!(buf.byte_to_utf16(ByteOffset(0)), Utf16Offset(0));
         assert_eq!(buf.byte_to_utf16(ByteOffset(2)), Utf16Offset(2));
         assert_eq!(buf.byte_to_utf16(ByteOffset(8)), Utf16Offset(4));
@@ -196,11 +483,9 @@ mod tests {
 
         assert_eq!(buf.utf16_to_byte(Utf16Offset(4)), ByteOffset(8));
         assert_eq!(buf.utf16_to_byte(Utf16Offset(15)), ByteOffset(33));
-        // Midpoint inside a UTF-16 surrogate pair snaps safely without panicking.
         assert_eq!(buf.utf16_to_byte(Utf16Offset(5)), ByteOffset(8));
         assert_eq!(buf.utf16_to_byte(Utf16Offset(999)), buf.byte_len());
 
-        // LSP (line, utf16_col) round-trip on line 1 ("次")
         assert_eq!(buf.byte_to_line_utf16(ByteOffset(34)), (1, 0));
         assert_eq!(buf.byte_to_line_utf16(ByteOffset(37)), (1, 1));
         assert_eq!(buf.line_utf16_to_byte(1, 1), Some(ByteOffset(37)));
@@ -212,11 +497,11 @@ mod tests {
     fn grapheme_navigation_respects_zwj_emoji_and_crlf() {
         let buf = TextBuffer::from_text("a日👨‍👩‍👧‍👦\r\nb");
 
-        assert_eq!(buf.next_grapheme_boundary(ByteOffset(0)), ByteOffset(1)); // 'a' -> '日'
-        assert_eq!(buf.next_grapheme_boundary(ByteOffset(1)), ByteOffset(4)); // '日' -> emoji
-        assert_eq!(buf.next_grapheme_boundary(ByteOffset(4)), ByteOffset(29)); // emoji -> '\r\n'
-        assert_eq!(buf.next_grapheme_boundary(ByteOffset(29)), ByteOffset(31)); // '\r\n' -> 'b'
-        assert_eq!(buf.next_grapheme_boundary(ByteOffset(31)), ByteOffset(32)); // 'b' -> EOF
+        assert_eq!(buf.next_grapheme_boundary(ByteOffset(0)), ByteOffset(1));
+        assert_eq!(buf.next_grapheme_boundary(ByteOffset(1)), ByteOffset(4));
+        assert_eq!(buf.next_grapheme_boundary(ByteOffset(4)), ByteOffset(29));
+        assert_eq!(buf.next_grapheme_boundary(ByteOffset(29)), ByteOffset(31));
+        assert_eq!(buf.next_grapheme_boundary(ByteOffset(31)), ByteOffset(32));
 
         assert_eq!(buf.prev_grapheme_boundary(ByteOffset(32)), ByteOffset(31));
         assert_eq!(buf.prev_grapheme_boundary(ByteOffset(31)), ByteOffset(29));
@@ -229,7 +514,6 @@ mod tests {
     #[test]
     fn display_column_handles_tabs_and_wide_chars() {
         let buf = TextBuffer::from_text("a\t日本\nabcdefgh");
-        // tab_width = 4: 'a' -> col 1, '\t' -> col 4, '日' -> col 6, '本' -> col 8
         assert_eq!(
             buf.byte_to_display_column(ByteOffset(0), 4),
             DisplayColumn(0)
@@ -251,7 +535,6 @@ mod tests {
             DisplayColumn(8)
         );
 
-        // DisplayColumn -> ByteOffset snaps before wide char or tab when targeting its middle
         assert_eq!(
             buf.display_column_to_byte(0, DisplayColumn(0), 4),
             ByteOffset(0)
@@ -283,7 +566,7 @@ mod tests {
         let buf = TextBuffer::from_text("日本\nab");
         assert_eq!(buf.byte_to_point(ByteOffset(3)), Point::new(0, 3));
         assert_eq!(buf.byte_to_point(ByteOffset(7)), Point::new(1, 0));
-        assert_eq!(buf.point_to_byte(Point::new(0, 4)), ByteOffset(3)); // mid-char snaps down
+        assert_eq!(buf.point_to_byte(Point::new(0, 4)), ByteOffset(3));
         assert_eq!(buf.point_to_byte(Point::new(0, 99)), ByteOffset(6));
         assert_eq!(buf.point_to_byte(Point::new(99, 99)), ByteOffset(9));
     }
