@@ -1,19 +1,34 @@
 pub mod buffer;
+pub mod cli;
 pub mod composition;
+pub mod display;
+pub mod editor;
+pub mod file_io;
 pub mod history;
 pub mod position;
 pub mod selection;
 pub mod vim;
+pub mod virtual_text;
+mod word;
 
 pub use buffer::{TextBuffer, TextSnapshot};
+pub use cli::{LaunchTarget, parse_launch_args};
 pub use composition::Composition;
+pub use display::DisplayLine;
+pub use editor::EditorSession;
+pub use file_io::{
+    ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, FinalNewline, LineEnding,
+    check_external_change, load_utf8_file, save_file_atomic,
+};
 pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
 pub use selection::{Selection, SelectionGranularity};
 pub use vim::{
     EditorCommand, ExCommand, InsertPosition, KeyCode, KeyEvent, KeyModifiers, LastEdit, Motion,
     Operator, OperatorTarget, RepeatableAction, TextObject, VimMode, VimOutcome, VimState,
+    VisualExtent,
 };
+pub use virtual_text::{Replacement, VirtualText, utf16_offset_to_str_byte};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DocumentId(pub u64);
@@ -122,8 +137,20 @@ impl Document {
         self.history.commit_transaction(selection_after)
     }
 
+    /// Replaces the whole content with text read from disk, discarding the history.
+    ///
+    /// The revision keeps increasing so that results computed for the old content stay stale.
+    pub fn reload_from_text(&mut self, text: &str) {
+        self.buffer = TextBuffer::from_text(text);
+        self.history.reset();
+        self.saved_node = self.history.current_node();
+        self.revision = self.revision.next();
+    }
+
     /// Applies a single [`TextEdit`] to the document, recording it in the active transaction
     /// (or as a standalone history entry if no transaction is open) and advancing revision.
+    ///
+    /// An edit that leaves the text unchanged is neither recorded nor counted as a revision.
     ///
     /// Returns the applied delta for downstream incremental consumers (tree-sitter, LSP).
     pub fn apply_edit(
@@ -133,6 +160,9 @@ impl Document {
         selection_after: Selection,
     ) -> AppliedEdit {
         let applied = history::apply_text_edit(&mut self.buffer, edit);
+        if applied.old_text == applied.new_text {
+            return applied;
+        }
         self.history
             .record_applied_edit(applied.clone(), selection_before, selection_after);
         self.revision = self.revision.next();
@@ -203,6 +233,7 @@ pub struct EditorView {
     granularity: SelectionGranularity,
     goal_column: Option<DisplayColumn>,
     composition: Option<Composition>,
+    scroll_top_line: usize,
 }
 
 impl EditorView {
@@ -213,6 +244,34 @@ impl EditorView {
             granularity: SelectionGranularity::Char,
             goal_column: None,
             composition: None,
+            scroll_top_line: 0,
+        }
+    }
+
+    /// First logical line shown in the viewport.
+    pub fn scroll_top_line(&self) -> usize {
+        self.scroll_top_line
+    }
+
+    /// Keeps the scroll position inside a document of `line_count` lines.
+    pub fn clamp_scroll(&mut self, line_count: usize) {
+        self.scroll_top_line = self.scroll_top_line.min(line_count.saturating_sub(1));
+    }
+
+    /// Scrolls the viewport without moving the cursor (negative `delta` scrolls up).
+    pub fn scroll_by_lines(&mut self, delta: isize, line_count: usize) {
+        self.scroll_top_line = self.scroll_top_line.saturating_add_signed(delta);
+        self.clamp_scroll(line_count);
+    }
+
+    /// Scrolls the least amount needed to show `line` in a viewport of `capacity` lines.
+    pub fn ensure_line_visible(&mut self, line: usize, capacity: usize, line_count: usize) {
+        self.clamp_scroll(line_count);
+        let capacity = capacity.max(1);
+        if line < self.scroll_top_line {
+            self.scroll_top_line = line;
+        } else if line >= self.scroll_top_line + capacity {
+            self.scroll_top_line = line + 1 - capacity;
         }
     }
 
@@ -598,5 +657,39 @@ mod tests {
         assert_eq!(view.selection(), sel);
         assert_eq!(view.granularity(), SelectionGranularity::Line);
         assert_eq!(view.goal_column(), Some(DisplayColumn(12)));
+    }
+
+    #[test]
+    fn reload_resets_history_but_keeps_the_revision_increasing() {
+        let mut doc = Document::from_text(DocumentId(1), "a");
+        let sel = Selection::cursor(ByteOffset(0));
+        doc.apply_edit(TextEdit::insert(ByteOffset(0), "b"), sel, sel);
+        let revision = doc.revision();
+        let node = doc.current_history_node();
+
+        doc.reload_from_text("from disk");
+
+        assert_eq!(doc.revision(), revision.next());
+        assert!(!doc.is_dirty());
+        assert!(!doc.history().can_undo());
+        assert_ne!(doc.current_history_node(), node);
+    }
+
+    #[test]
+    fn view_scroll_is_logical_and_clamped_to_the_document() {
+        let mut view = EditorView::new(DocumentId(1));
+        view.scroll_by_lines(5, 10);
+        assert_eq!(view.scroll_top_line(), 5);
+        view.scroll_by_lines(100, 10);
+        assert_eq!(view.scroll_top_line(), 9);
+        view.scroll_by_lines(-100, 10);
+        assert_eq!(view.scroll_top_line(), 0);
+
+        view.ensure_line_visible(20, 5, 30);
+        assert_eq!(view.scroll_top_line(), 16);
+        view.ensure_line_visible(3, 5, 30);
+        assert_eq!(view.scroll_top_line(), 3);
+        view.clamp_scroll(2);
+        assert_eq!(view.scroll_top_line(), 1);
     }
 }

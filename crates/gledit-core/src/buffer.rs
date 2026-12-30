@@ -152,6 +152,21 @@ impl TextBuffer {
         self.rope.chunks()
     }
 
+    /// Grapheme clusters of `line` (without its line break), each with its start offset.
+    pub fn line_graphemes(&self, line: usize) -> impl Iterator<Item = (ByteOffset, Cow<'_, str>)> {
+        let start = self.line_start_byte(line).unwrap_or(self.byte_len());
+        let end = self.line_end_byte(line).unwrap_or(start);
+        let mut offset = start;
+        self.rope
+            .byte_slice(start.0..end.0)
+            .graphemes()
+            .map(move |grapheme| {
+                let at = offset;
+                offset.0 += grapheme.len();
+                (at, grapheme)
+            })
+    }
+
     pub fn slice_to_string(&self, range: Range<ByteOffset>) -> String {
         let start = self.floor_char_boundary(range.start);
         let end = self.floor_char_boundary(range.end).max(start);
@@ -349,7 +364,11 @@ impl TextBuffer {
     }
 }
 
-fn grapheme_display_width(grapheme: &str, current_col: usize, tab_width: usize) -> usize {
+pub(crate) fn grapheme_display_width(
+    grapheme: &str,
+    current_col: usize,
+    tab_width: usize,
+) -> usize {
     if grapheme == "\t" {
         tab_width - (current_col % tab_width)
     } else {

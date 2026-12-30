@@ -107,6 +107,15 @@ impl EditHistory {
         self.current_node
     }
 
+    /// Forgets all entries. The new current node gets a fresh ID so that IDs taken before the
+    /// reset never match a later state.
+    pub(crate) fn reset(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.open_transaction = None;
+        self.current_node = self.alloc_node_id();
+    }
+
     pub fn has_open_transaction(&self) -> bool {
         self.open_transaction.is_some()
     }

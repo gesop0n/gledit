@@ -125,10 +125,30 @@ pub enum Motion {
     LineEnd,
     DocumentStart,
     DocumentEnd,
+    /// `{count}G`: the line with this 1-based number.
+    GotoLine(usize),
     FindCharForward(char),
     FindCharBackward(char),
     TillCharForward(char),
     TillCharBackward(char),
+}
+
+impl Motion {
+    /// Whether an operator applied to this motion affects whole lines.
+    pub const fn is_linewise(self) -> bool {
+        matches!(
+            self,
+            Self::Down | Self::Up | Self::DocumentStart | Self::DocumentEnd | Self::GotoLine(_)
+        )
+    }
+
+    /// Whether an operator also affects the grapheme the motion lands on.
+    pub const fn is_inclusive(self) -> bool {
+        matches!(
+            self,
+            Self::FindCharForward(_) | Self::TillCharForward(_) | Self::WordEnd | Self::LineEnd
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -146,9 +166,22 @@ pub enum OperatorTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExCommand {
-    Write,
-    Quit { force: bool },
-    WriteAndQuit,
+    /// `:w`, or `:w <path>` when `path` is given.
+    Write {
+        force: bool,
+        path: Option<String>,
+    },
+    Quit {
+        force: bool,
+    },
+    /// `:wq` / `:x`, optionally with a path as for `:w`.
+    WriteAndQuit {
+        force: bool,
+        path: Option<String>,
+    },
+    Reload {
+        force: bool,
+    },
     Unknown(String),
 }
 
@@ -159,6 +192,28 @@ pub enum ExCommand {
 pub struct LastEdit {
     pub action: RepeatableAction,
     pub inserted_text: String,
+    /// Graphemes erased with Backspace beyond the text typed in the same insert session.
+    pub deleted_before: usize,
+}
+
+impl LastEdit {
+    fn new(action: RepeatableAction) -> Self {
+        Self {
+            action,
+            inserted_text: String::new(),
+            deleted_before: 0,
+        }
+    }
+}
+
+/// Size of a Visual selection, so `.` can apply the same operator to an equally sized area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisualExtent {
+    /// Linewise selection of this many lines.
+    Lines(usize),
+    /// Characterwise selection. With `line_span == 0`, `graphemes` counts from the cursor;
+    /// otherwise it counts from the start of the last line.
+    Chars { line_span: usize, graphemes: usize },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,6 +228,14 @@ pub enum RepeatableAction {
     },
     Insert {
         position: InsertPosition,
+    },
+    Paste {
+        before: bool,
+        count: usize,
+    },
+    Visual {
+        operator: Operator,
+        extent: VisualExtent,
     },
 }
 
@@ -293,6 +356,14 @@ impl PendingInput {
             .saturating_mul(self.operator_count.unwrap_or(1))
             .max(1)
     }
+
+    /// The motion of a single key. A typed count turns `G` from "last line" into "that line".
+    fn motion_for_key(&self, ch: char) -> Option<Motion> {
+        if ch == 'G' && (self.count.is_some() || self.operator_count.is_some()) {
+            return Some(Motion::GotoLine(self.effective_count()));
+        }
+        single_key_motion(ch)
+    }
 }
 
 /// Pure-Rust Vim modal state machine.
@@ -303,6 +374,8 @@ pub struct VimState {
     command_buffer: String,
     active_recording: Option<LastEdit>,
     last_edit: Option<LastEdit>,
+    /// `last_edit` before its latest replacement, restored if that edit turns out to do nothing.
+    previous_edit: Option<LastEdit>,
 }
 
 impl VimState {
@@ -344,11 +417,85 @@ impl VimState {
         }
     }
 
+    /// Records text erased during Insert mode so dot-repeat erases the same amount.
+    pub(crate) fn record_insert_deletion(&mut self, deleted: &str) {
+        if self.mode != VimMode::Insert {
+            return;
+        }
+        let Some(recording) = &mut self.active_recording else {
+            return;
+        };
+        if let Some(kept) = recording.inserted_text.strip_suffix(deleted) {
+            let kept_len = kept.len();
+            recording.inserted_text.truncate(kept_len);
+            return;
+        }
+        // The deletion reaches text that existed before this insert session.
+        let beyond = deleted
+            .strip_suffix(recording.inserted_text.as_str())
+            .unwrap_or(deleted);
+        recording.deleted_before += crop::Rope::from(beyond).graphemes().count();
+        recording.inserted_text.clear();
+    }
+
+    /// Records a Visual-mode delete or change for dot-repeat. A change keeps recording the text
+    /// typed until Insert mode ends.
+    pub(crate) fn record_visual_edit(&mut self, operator: Operator, extent: VisualExtent) {
+        let edit = LastEdit::new(RepeatableAction::Visual { operator, extent });
+        match operator {
+            Operator::Change => self.active_recording = Some(edit),
+            Operator::Delete => self.set_last_edit(edit),
+            Operator::Yank => {}
+        }
+    }
+
+    /// Rolls back the latest edit command when the editor found that it could not be applied
+    /// (e.g. `cfz` without a `z`): a change does not enter Insert mode, and `.` keeps repeating
+    /// the edit before it.
+    pub(crate) fn abort_edit(&mut self) {
+        if self.mode == VimMode::Insert {
+            self.mode = VimMode::Normal;
+            self.active_recording = None;
+        } else {
+            self.last_edit = self.previous_edit.take();
+        }
+    }
+
+    fn set_last_edit(&mut self, edit: LastEdit) {
+        self.previous_edit = self.last_edit.replace(edit);
+    }
+
+    /// Leaves Command mode, discarding the command line.
+    pub(crate) fn cancel_command_line(&mut self) {
+        if self.mode == VimMode::Command {
+            self.command_buffer.clear();
+            self.mode = VimMode::Normal;
+        }
+    }
+
+    /// Replaces a byte range of the command line (from an input method or paste). The command
+    /// line is a single line, so line breaks become spaces.
+    pub(crate) fn replace_command_text(&mut self, range: std::ops::Range<usize>, text: &str) {
+        if self.mode != VimMode::Command {
+            return;
+        }
+        let floor = |mut index: usize| {
+            index = index.min(self.command_buffer.len());
+            while !self.command_buffer.is_char_boundary(index) {
+                index -= 1;
+            }
+            index
+        };
+        let start = floor(range.start);
+        let end = floor(range.end).max(start);
+        self.command_buffer
+            .replace_range(start..end, &text.replace(['\n', '\r'], " "));
+    }
+
     /// Appends committed text (from `EntityInputHandler`) to the command-line buffer.
     pub fn push_command_text(&mut self, text: &str) {
-        if self.mode == VimMode::Command {
-            self.command_buffer.push_str(text);
-        }
+        let end = self.command_buffer.len();
+        self.replace_command_text(end..end, text);
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, has_composition: bool) -> VimOutcome {
@@ -385,14 +532,8 @@ impl VimState {
                 VimOutcome::Command(EditorCommand::ExitInsert)
             }
             KeyCode::Backspace => VimOutcome::Command(EditorCommand::InsertBackspace),
-            KeyCode::Enter => {
-                self.record_inserted_text("\n");
-                VimOutcome::Command(EditorCommand::InsertNewline)
-            }
-            KeyCode::Tab => {
-                self.record_inserted_text("\t");
-                VimOutcome::Command(EditorCommand::InsertTab)
-            }
+            KeyCode::Enter => VimOutcome::Command(EditorCommand::InsertNewline),
+            KeyCode::Tab => VimOutcome::Command(EditorCommand::InsertTab),
             KeyCode::Char(_) if !key.modifiers.ctrl && !key.modifiers.meta => {
                 VimOutcome::ExpectTextInput
             }
@@ -513,7 +654,7 @@ impl VimState {
                 })
             }
             _ => {
-                if let Some(motion) = single_key_motion(ch) {
+                if let Some(motion) = self.pending.motion_for_key(ch) {
                     let count = self.pending.effective_count();
                     self.pending.clear();
                     VimOutcome::Command(EditorCommand::Move { motion, count })
@@ -571,7 +712,7 @@ impl VimState {
                     return self.finish_operator(op, OperatorTarget::CurrentLine);
                 }
                 _ => {
-                    if let Some(motion) = single_key_motion(ch) {
+                    if let Some(motion) = self.pending.motion_for_key(ch) {
                         return self.finish_operator(op, OperatorTarget::Motion(motion));
                     }
                     self.pending.clear();
@@ -623,10 +764,7 @@ impl VimState {
             'x' => {
                 let count = self.pending.effective_count();
                 self.pending.clear();
-                self.last_edit = Some(LastEdit {
-                    action: RepeatableAction::DeleteChar { count },
-                    inserted_text: String::new(),
-                });
+                self.set_last_edit(LastEdit::new(RepeatableAction::DeleteChar { count }));
                 VimOutcome::Command(EditorCommand::DeleteChar { count })
             }
             'u' => {
@@ -634,21 +772,12 @@ impl VimState {
                 self.pending.clear();
                 VimOutcome::Command(EditorCommand::Undo { count })
             }
-            'p' => {
+            'p' | 'P' => {
+                let before = ch == 'P';
                 let count = self.pending.effective_count();
                 self.pending.clear();
-                VimOutcome::Command(EditorCommand::Paste {
-                    before: false,
-                    count,
-                })
-            }
-            'P' => {
-                let count = self.pending.effective_count();
-                self.pending.clear();
-                VimOutcome::Command(EditorCommand::Paste {
-                    before: true,
-                    count,
-                })
+                self.set_last_edit(LastEdit::new(RepeatableAction::Paste { before, count }));
+                VimOutcome::Command(EditorCommand::Paste { before, count })
             }
             '.' => {
                 self.pending.clear();
@@ -658,7 +787,7 @@ impl VimState {
                 }
             }
             _ => {
-                if let Some(motion) = single_key_motion(ch) {
+                if let Some(motion) = self.pending.motion_for_key(ch) {
                     let count = self.pending.effective_count();
                     self.pending.clear();
                     VimOutcome::Command(EditorCommand::Move { motion, count })
@@ -760,28 +889,17 @@ impl VimState {
         let count = self.pending.effective_count();
         self.pending.clear();
 
+        let edit = LastEdit::new(RepeatableAction::Operator {
+            operator,
+            target,
+            count,
+        });
         match operator {
             Operator::Change => {
                 self.mode = VimMode::Insert;
-                self.active_recording = Some(LastEdit {
-                    action: RepeatableAction::Operator {
-                        operator,
-                        target,
-                        count,
-                    },
-                    inserted_text: String::new(),
-                });
+                self.active_recording = Some(edit);
             }
-            Operator::Delete => {
-                self.last_edit = Some(LastEdit {
-                    action: RepeatableAction::Operator {
-                        operator,
-                        target,
-                        count,
-                    },
-                    inserted_text: String::new(),
-                });
-            }
+            Operator::Delete => self.set_last_edit(edit),
             Operator::Yank => {}
         }
 
@@ -795,10 +913,7 @@ impl VimState {
     fn enter_insert(&mut self, position: InsertPosition) -> VimOutcome {
         self.pending.clear();
         self.mode = VimMode::Insert;
-        self.active_recording = Some(LastEdit {
-            action: RepeatableAction::Insert { position },
-            inserted_text: String::new(),
-        });
+        self.active_recording = Some(LastEdit::new(RepeatableAction::Insert { position }));
         VimOutcome::Command(EditorCommand::EnterInsert(position))
     }
 }
@@ -821,12 +936,19 @@ fn single_key_motion(ch: char) -> Option<Motion> {
 }
 
 fn parse_ex_command(raw: &str) -> ExCommand {
-    match raw.trim() {
-        "w" => ExCommand::Write,
-        "q" => ExCommand::Quit { force: false },
-        "q!" => ExCommand::Quit { force: true },
-        "wq" | "x" => ExCommand::WriteAndQuit,
-        other => ExCommand::Unknown(other.to_string()),
+    let command = raw.trim();
+    let (name, path) = match command.split_once(char::is_whitespace) {
+        // Everything after the name is the path, so file names may contain spaces.
+        Some((name, argument)) => (name, Some(argument.trim_start().to_string())),
+        None => (command, None),
+    };
+    let force = name.ends_with('!');
+    match (name, path) {
+        ("w" | "w!", path) => ExCommand::Write { force, path },
+        ("wq" | "wq!" | "x" | "x!", path) => ExCommand::WriteAndQuit { force, path },
+        ("q" | "q!", None) => ExCommand::Quit { force },
+        ("e" | "e!", None) => ExCommand::Reload { force },
+        _ => ExCommand::Unknown(command.to_string()),
     }
 }
 
@@ -990,6 +1112,7 @@ mod tests {
                     count: 1,
                 },
                 inserted_text: "日本語".to_string(),
+                deleted_before: 0,
             }))
         );
     }
@@ -1030,7 +1153,10 @@ mod tests {
         assert_eq!(vim.command_buffer(), "wq");
         assert_eq!(
             vim.handle_key(KeyEvent::enter(), false),
-            VimOutcome::Command(EditorCommand::ExecuteExCommand(ExCommand::WriteAndQuit))
+            VimOutcome::Command(EditorCommand::ExecuteExCommand(ExCommand::WriteAndQuit {
+                force: false,
+                path: None,
+            }))
         );
         assert_eq!(vim.mode(), VimMode::Normal);
         assert_eq!(vim.command_buffer(), "");
@@ -1055,5 +1181,46 @@ mod tests {
         assert!(vim.has_pending());
         vim.on_focus_lost();
         assert!(!vim.has_pending());
+    }
+
+    #[test]
+    fn ex_commands_take_a_path_only_where_one_makes_sense() {
+        let path = |p: &str| Some(p.to_string());
+        let cases = [
+            (
+                "w",
+                ExCommand::Write {
+                    force: false,
+                    path: None,
+                },
+            ),
+            (
+                "  w!  my notes.txt ",
+                ExCommand::Write {
+                    force: true,
+                    path: path("my notes.txt"),
+                },
+            ),
+            (
+                "wq out.txt",
+                ExCommand::WriteAndQuit {
+                    force: false,
+                    path: path("out.txt"),
+                },
+            ),
+            (
+                "x! out.txt",
+                ExCommand::WriteAndQuit {
+                    force: true,
+                    path: path("out.txt"),
+                },
+            ),
+            ("q!", ExCommand::Quit { force: true }),
+            ("q now", ExCommand::Unknown("q now".to_string())),
+            ("write x", ExCommand::Unknown("write x".to_string())),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(parse_ex_command(raw), expected, "{raw:?}");
+        }
     }
 }
