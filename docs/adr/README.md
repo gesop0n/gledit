@@ -17,3 +17,4 @@ Gleditの設計判断を記録するディレクトリである。
 | [0002](./0002-use-gpui.md) | GUIフレームワークにGPUIを採用する | 採用 | 2026-12-31 |
 | [0003](./0003-core-ui-separation.md) | エディタコアを純RustクレートとしてGPUI層から分離する | 採用 | 2026-12-31 |
 | [0004](./0004-text-buffer-and-positions.md) | テキストバッファにcrop（Rope）を採用し、UTF-8バイト基準の位置型とSelectionで管理する | 採用 | 2026-12-31 |
+| [0005](./0005-edit-transactions-and-history.md) | 編集操作をトランザクションと差分履歴で管理し、IME未確定文字を本文から分離する | 採用 | 2026-12-31 |
