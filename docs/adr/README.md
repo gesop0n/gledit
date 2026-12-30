@@ -18,3 +18,4 @@ Gleditの設計判断を記録するディレクトリである。
 | [0003](./0003-core-ui-separation.md) | エディタコアを純RustクレートとしてGPUI層から分離する | 採用 | 2026-12-31 |
 | [0004](./0004-text-buffer-and-positions.md) | テキストバッファにcrop（Rope）を採用し、UTF-8バイト基準の位置型とSelectionで管理する | 採用 | 2026-12-31 |
 | [0005](./0005-edit-transactions-and-history.md) | 編集操作をトランザクションと差分履歴で管理し、IME未確定文字を本文から分離する | 採用 | 2026-12-31 |
+| [0006](./0006-vim-model-ime-and-mouse-boundary.md) | Vimコマンドを純Rust状態機械で解釈し、IME経路とマウス禁止範囲を明文化する | 採用 | 2026-12-31 |
