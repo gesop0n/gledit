@@ -1,0 +1,37 @@
+name: バグ報告
+description: 不具合やクラッシュを報告する
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 現象
+      description: 何が起きているかを書く。
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: 再現手順
+      description: 現象を再現するための手順を書く。
+      placeholder: |
+        1. `gle` を起動する
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期待する動作
+      description: 本来どう動くべきかを書く。
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: 環境
+      description: OS、アーキテクチャ、コミットまたはバージョンを書く。
+      placeholder: "macOS (arm64) / main"
+    validations:
+      required: false
