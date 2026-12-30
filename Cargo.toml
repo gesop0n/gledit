@@ -1,0 +1,12 @@
+[package]
+name = "gledit"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "gle"
+path = "src/main.rs"
+
+[dependencies]
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
