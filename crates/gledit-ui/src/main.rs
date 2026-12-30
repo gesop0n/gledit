@@ -1,11 +1,28 @@
+use gledit_core::{Document, DocumentId, EditorView, VimState};
 use gpui::{
     App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 
-struct GleditView;
+struct GleditAppView {
+    _document: Document,
+    _view: EditorView,
+    _vim: VimState,
+}
 
-impl Render for GleditView {
+impl GleditAppView {
+    fn new() -> Self {
+        let document = Document::new(DocumentId(1));
+        let view = EditorView::new(document.id());
+        Self {
+            _document: document,
+            _view: view,
+            _vim: VimState,
+        }
+    }
+}
+
+impl Render for GleditAppView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
@@ -27,7 +44,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| GleditView),
+            |_, cx| cx.new(|_| GleditAppView::new()),
         )
         .detach_and_log_err(cx);
         cx.activate(true);

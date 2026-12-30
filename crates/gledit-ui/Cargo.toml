@@ -1,0 +1,13 @@
+[package]
+name = "gledit-ui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "gle"
+path = "src/main.rs"
+
+[dependencies]
+gledit-core = { path = "../gledit-core" }
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }

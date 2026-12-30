@@ -1428,9 +1428,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "gledit"
+name = "gledit-core"
+version = "0.1.0"
+
+[[package]]
+name = "gledit-ui"
 version = "0.1.0"
 dependencies = [
+ "gledit-core",
  "gpui",
  "gpui_platform",
 ]

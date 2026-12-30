@@ -1,12 +1,10 @@
-[package]
-name = "gledit"
+[workspace]
+resolver = "3"
+members = [
+    "crates/gledit-core",
+    "crates/gledit-ui",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-
-[[bin]]
-name = "gle"
-path = "src/main.rs"
-
-[dependencies]
-gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
