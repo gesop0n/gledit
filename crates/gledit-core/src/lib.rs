@@ -3,12 +3,17 @@ pub mod composition;
 pub mod history;
 pub mod position;
 pub mod selection;
+pub mod vim;
 
 pub use buffer::{TextBuffer, TextSnapshot};
 pub use composition::Composition;
 pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
 pub use selection::{Selection, SelectionGranularity};
+pub use vim::{
+    EditorCommand, ExCommand, InsertPosition, KeyCode, KeyEvent, KeyModifiers, LastEdit, Motion,
+    Operator, OperatorTarget, RepeatableAction, TextObject, VimMode, VimOutcome, VimState,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DocumentId(pub u64);
@@ -251,9 +256,6 @@ impl EditorView {
         self.composition.take()
     }
 }
-
-#[derive(Debug, Default)]
-pub struct VimState;
 
 #[cfg(test)]
 mod tests {

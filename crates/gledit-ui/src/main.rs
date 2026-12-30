@@ -17,7 +17,7 @@ impl GleditAppView {
         Self {
             _document: document,
             _view: view,
-            _vim: VimState,
+            _vim: VimState::new(),
         }
     }
 }
