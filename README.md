@@ -1,8 +1,10 @@
-# Gledit
+<div align="center">
+  <img src="assets/icon.png" alt="Gledit icon" width="128" height="128" />
+  <h1>Gledit</h1>
+  <p>Rust 製自分用の軽量なGUIエディタ</p>
+</div>
 
-Rust 製自分用の軽量なGUIエディタ
-
-## 作る理由
+## 作成理由
 
 普段はT3 Codeで開発しながら、コードの確認や編集にZedを使っている。ZedはVimモード中でもマウス操作が混ざるため、完全にVim操作へ振り切れておらず使いにくいと感じている。
 
