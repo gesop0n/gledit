@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use super::{Workspace, absolute};
 use crate::effect::{LoadResult, RequestId, WorkspaceEffect};
 use crate::file_io::{FileFingerprint, FileFormat, FileIoError, FileMeta};
+use crate::jump::{JumpDirection, JumpEntry, TargetPosition};
 use crate::selection::Selection;
 use crate::vim::VimMode;
 use crate::{DocumentId, DocumentRevision, ViewId};
@@ -14,17 +15,44 @@ use crate::{DocumentId, DocumentRevision, ViewId};
 pub(super) struct PendingOpen {
     request: RequestId,
     path: PathBuf,
-    line: Option<usize>,
-    column: Option<usize>,
+    position: Option<TargetPosition>,
     /// `:e!` の要求時に表示していた文書とバージョン。`path` が別の表記でその文書を指すと
     /// 分かった場合は、後から編集していなければ再読み込みする。
     discard: Option<(DocumentId, DocumentRevision)>,
-    /// 要求したタブを利用者が離れた。
-    pub(super) left_view: bool,
+    /// 要求した後に、利用者がタブを離れたか、別の移動や入力を始めた。
+    interrupted: bool,
     /// 読み込み結果を捨てて、保存の完了を待っている。
     waiting: bool,
     /// ファイルがなければ、新しいファイルとして開かずに知らせる。
     must_exist: bool,
+    kind: OpenKind,
+}
+
+impl PendingOpen {
+    fn new(request: RequestId, path: PathBuf, position: Option<TargetPosition>) -> Self {
+        Self {
+            request,
+            path,
+            position,
+            discard: None,
+            interrupted: false,
+            waiting: false,
+            must_exist: false,
+            kind: OpenKind::Normal,
+        }
+    }
+}
+
+/// 読み込みを要求した操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpenKind {
+    /// ファイルを開く操作。利用者が移った後に読み込みが終われば、後ろのタブで開く。
+    Normal,
+    /// 移動履歴で、閉じた文書へ戻る操作。利用者が移った後は適用しない。
+    History {
+        entry: u64,
+        direction: JumpDirection,
+    },
 }
 
 /// 開いている文書の行を指定して移った後、外部の変更の確認が終わるまで保持する移動先。
@@ -32,24 +60,33 @@ pub(super) struct PendingOpen {
 #[derive(Debug)]
 pub(super) struct PendingGoto {
     view: ViewId,
-    line: usize,
-    column: Option<usize>,
+    position: TargetPosition,
     /// 移った直後の状態。利用者が移動や編集をしていれば、移り直さない。
     selection: Selection,
     revision: DocumentRevision,
+    /// 移る前の位置。再読み込みする前の本文では移動先が同じ行に収まり、まだ移動履歴に残して
+    /// いない場合に持つ。
+    origin: Option<JumpEntry>,
 }
 
 impl Workspace {
-    /// ファイルを開く（`:e <path>`、ファイル名検索）。すでに開いている場合はそのタブへ移る。
-    /// `line` と `column` は1始まり。
-    ///
-    /// 読み込みが終わる前に利用者がタブを離れたりNormalモードを抜けたりした場合と、キー入力の
-    /// 途中の場合は、表示を切り替えずに後ろのタブで開く。
+    /// [`Self::open_at`] を、1始まりの行と表示列で呼ぶ。列の指定がなければ、行の先頭の
+    /// 非空白文字へ移る。
     pub fn open_path(&mut self, path: &Path, line: Option<usize>, column: Option<usize>) {
+        self.open_at(path, TargetPosition::from_line_column(line, column));
+    }
+
+    /// ファイルを開く（`:e <path>`、ファイル名検索）。すでに開いている場合はそのタブへ移る。
+    /// `position` の指定があれば、本文を読み込んでからカーソルを移す。別のファイルか別の行へ
+    /// 移った場合は、移る前の位置を移動履歴に残す。
+    ///
+    /// 読み込みが終わる前に利用者がタブを離れたり、大きく移動したり、Normalモードを抜けたり
+    /// した場合と、キー入力の途中の場合は、表示を切り替えずに後ろのタブで開く。
+    pub fn open_at(&mut self, path: &Path, position: Option<TargetPosition>) {
         let canceled = self.cancel_waiting_quit();
         self.clear_status();
         let path = self.resolve_path(path);
-        self.open_resolved(path, line, column, None);
+        self.open_resolved(path, position, None);
         if canceled {
             self.report_canceled_quit();
         }
@@ -77,66 +114,95 @@ impl Workspace {
             return;
         }
         let discard = force.then(|| (active, self.document().revision()));
-        self.open_resolved(path, None, None, discard);
+        self.open_resolved(path, None, discard);
     }
 
     fn open_resolved(
         &mut self,
         path: PathBuf,
-        line: Option<usize>,
-        column: Option<usize>,
+        position: Option<TargetPosition>,
         discard: Option<(DocumentId, DocumentRevision)>,
     ) {
         // 後から開いたファイルを優先するため、読み込み中の要求は破棄する。
         self.pending_open = None;
         if let Some(document) = self.find_document(&path) {
-            self.show_document(document, line, column);
-            self.hold_goto(line, column);
+            let from = self.current_place();
+            self.show_document(document, position);
+            let origin = self.record_jump(from);
+            self.hold_goto(position, origin);
             return;
         }
         let request = self.alloc_request_id();
         self.pending_open = Some(PendingOpen {
-            request,
-            path,
-            line,
-            column,
             discard,
-            left_view: false,
-            waiting: false,
-            must_exist: false,
+            ..PendingOpen::new(request, path, position)
         });
         self.request_load();
     }
 
-    /// Gitの変更一覧と差分ビューから、ディスクにあるファイルを開く。`line` は1始まり。
-    /// ファイルがなくなっていた場合は、新しいファイルとして開かない。
-    pub(super) fn open_existing(&mut self, path: PathBuf, line: Option<usize>) {
+    /// 移動履歴の件が指す、閉じた文書を開き直す。
+    pub(super) fn reopen_for_jump(
+        &mut self,
+        path: PathBuf,
+        position: TargetPosition,
+        entry: u64,
+        direction: JumpDirection,
+    ) {
+        let request = self.alloc_request_id();
+        self.pending_open = Some(PendingOpen {
+            kind: OpenKind::History { entry, direction },
+            ..PendingOpen::new(request, path, Some(position))
+        });
+        self.request_load();
+    }
+
+    /// 読み込みを待っている移動履歴の開き直しを取り消す。
+    pub(super) fn cancel_history_open(&mut self) {
+        self.pending_open
+            .take_if(|open| matches!(open.kind, OpenKind::History { .. }));
+    }
+
+    /// 読み込みを待つ間に、利用者が別の表示や操作へ移ったときに呼ぶ。移動履歴の開き直しは
+    /// 取り消し、通常の要求は後ろのタブで開く（ADR-0017）。
+    pub(super) fn interrupt_pending_open(&mut self) {
+        self.cancel_history_open();
+        if let Some(open) = &mut self.pending_open {
+            open.interrupted = true;
+        }
+    }
+
+    /// Gitの変更一覧と差分ビューから、ディスクにあるファイルを開く。ファイルがなくなって
+    /// いた場合は、新しいファイルとして開かない。
+    pub(super) fn open_existing(&mut self, path: PathBuf, position: Option<TargetPosition>) {
         let active = self.view().document_id();
         let existing = self.find_document(&path);
         if existing != Some(active) {
             self.leave_active_view();
+        } else {
+            // 移る前に外部の変更の確認を始め、移動先を保持させる。
+            self.check_document(active);
         }
-        self.open_resolved(path, line, None, None);
+        self.open_resolved(path, position, None);
         if let Some(open) = &mut self.pending_open {
             open.must_exist = true;
         }
-        if existing == Some(active) {
-            self.check_document(active);
-            self.hold_goto(line, None);
-        }
     }
 
-    /// 表示中の文書へ行を指定して移った後に呼ぶ。外部の変更の確認や再読み込みの結果を待って
-    /// いれば、移動先を保持する。
-    fn hold_goto(&mut self, line: Option<usize>, column: Option<usize>) {
+    /// 表示中の文書へ位置を指定して移った後に呼ぶ。外部の変更の確認や再読み込みの結果を
+    /// 待っていれば、移動先を保持する。
+    pub(super) fn hold_goto(
+        &mut self,
+        position: Option<TargetPosition>,
+        origin: Option<JumpEntry>,
+    ) {
         let entry = self.active_entry();
         let waiting = entry.check.is_some() || entry.pending_check || entry.reload.is_some();
-        self.pending_goto = line.filter(|_| waiting).map(|line| PendingGoto {
+        self.pending_goto = position.filter(|_| waiting).map(|position| PendingGoto {
             view: self.active_view,
-            line,
-            column,
+            position,
             selection: self.view().selection(),
             revision: self.document().revision(),
+            origin,
         });
     }
 
@@ -156,8 +222,9 @@ impl Workspace {
 
     /// 再読み込みした本文で、移動先へ移り直す。次の確認を保留していれば、保持し続ける。
     pub(super) fn resume_goto(&mut self, goto: PendingGoto) {
-        self.jump_to(goto.view, Some(goto.line), goto.column);
-        self.hold_goto(Some(goto.line), goto.column);
+        self.jump_to(goto.view, Some(goto.position));
+        let origin = goto.origin.and_then(|origin| self.record_jump(origin));
+        self.hold_goto(Some(goto.position), origin);
     }
 
     /// `document` の移動先を破棄する。
@@ -207,17 +274,25 @@ impl Workspace {
         };
         // 切り替えると入力途中のキー列は破棄され、残りのキーが別の文書を操作する。ピッカーや
         // Gitビューを開いている間も、背後の表示は切り替えない。
-        let take_focus = !open.left_view
+        let take_focus = !open.interrupted
             && self.overlay().is_none()
             && !self.is_git_view_open()
             && self.vim.mode() == VimMode::Normal
             && !self.vim.has_pending();
+        if !take_focus && matches!(open.kind, OpenKind::History { .. }) {
+            return;
+        }
         // 別の表記で開いていた文書や、読み込み中に `:w <path>` などで作った文書がある。
         if let Some(document) = self
             .find_document(&canonical_path)
             .or_else(|| self.find_document(&open.path))
         {
-            self.show_already_open(document, &open, take_focus);
+            match open.kind {
+                OpenKind::History { entry, .. } => {
+                    self.arrive_at_jump(entry, document, open.position);
+                }
+                OpenKind::Normal => self.show_already_open(document, &open, take_focus),
+            }
             return;
         }
         // 書き込み中のファイルを読んだ可能性があるため、結果を捨てて保存の完了後に読み直す。
@@ -237,14 +312,20 @@ impl Workspace {
 
         let (text, file) = match result {
             Ok(loaded) => loaded,
-            Err(FileIoError::Io(err)) if err.kind() == ErrorKind::NotFound && open.must_exist => {
-                self.status_message = Some(format!("File not found: {}", open.path.display()));
-                return;
+            Err(FileIoError::Io(err)) if err.kind() == ErrorKind::NotFound => {
+                if let OpenKind::History { direction, .. } = open.kind {
+                    self.skip_missing_jump(&open.path, direction);
+                    return;
+                }
+                if open.must_exist {
+                    self.status_message = Some(format!("File not found: {}", open.path.display()));
+                    return;
+                }
+                (
+                    String::new(),
+                    new_file_meta(open.path.clone(), canonical_path),
+                )
             }
-            Err(FileIoError::Io(err)) if err.kind() == ErrorKind::NotFound => (
-                String::new(),
-                new_file_meta(open.path.clone(), canonical_path),
-            ),
             Err(err) => {
                 self.status_message =
                     Some(format!("Failed to open {}: {err}", open.path.display()));
@@ -257,12 +338,21 @@ impl Workspace {
             if new_file.is_some() {
                 self.status_message = new_file;
             }
-            self.present_new_document(&text, file);
-            self.jump_to(self.active_view, open.line, open.column);
+            let present = |ws: &mut Self| {
+                ws.present_new_document(&text, file);
+                ws.jump_to(ws.active_view, open.position);
+            };
+            match open.kind {
+                OpenKind::History { entry, .. } => {
+                    self.step_jumps(entry);
+                    present(self);
+                }
+                OpenKind::Normal => self.record_jump_by(present),
+            }
         } else {
             let opened = new_file.unwrap_or_else(|| file.path.display().to_string());
             let view = self.open_in_background(&text, file);
-            self.jump_to(view, open.line, open.column);
+            self.jump_to(view, open.position);
             self.status_message = Some(format!("{opened} opened in a background tab"));
         }
         self.refresh_git_view();
@@ -274,14 +364,16 @@ impl Workspace {
         if !take_focus {
             if !active {
                 if let Some(view) = self.view_of(document) {
-                    self.jump_to(view, open.line, open.column);
+                    self.jump_to(view, open.position);
                 }
                 let message = format!("{} is already open in another tab", self.label(document));
                 self.status_message = Some(message);
             }
             return;
         }
-        self.show_document(document, open.line, open.column);
+        let from = self.current_place();
+        self.show_document(document, open.position);
+        let origin = self.record_jump(from);
         if active {
             match open.discard {
                 Some((_, revision)) if self.document().revision() == revision => self.reload(true),
@@ -292,7 +384,7 @@ impl Workspace {
                 None => self.check_document(document),
             }
         }
-        self.hold_goto(open.line, open.column);
+        self.hold_goto(open.position, origin);
     }
 
     pub(super) fn resolve_path(&self, path: &Path) -> PathBuf {

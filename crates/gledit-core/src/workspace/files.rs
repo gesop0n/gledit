@@ -890,6 +890,9 @@ impl Workspace {
             self.request_document_diff(document);
             message
         };
+        if save.kind == SaveKind::TakeName {
+            self.attach_jumps(document);
+        }
         if !self.showing_save_error {
             self.status_message = Some(message);
         }

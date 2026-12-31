@@ -147,6 +147,8 @@ impl Editor<'_> {
             | EditorCommand::OpenFilePicker
             | EditorCommand::OpenBufferPicker
             | EditorCommand::OpenGitView
+            | EditorCommand::JumpBack
+            | EditorCommand::JumpForward
             | EditorCommand::EnterSearch { .. }
             | EditorCommand::ConfirmSearch { .. }
             | EditorCommand::SearchNext { .. }
@@ -1202,17 +1204,7 @@ impl Editor<'_> {
     }
 
     fn first_non_blank_on_line(&self, line: usize) -> ByteOffset {
-        let buf = self.document.buffer();
-        let line_start = buf.line_start_byte(line).unwrap_or(ByteOffset::ZERO);
-        let Some(text) = buf.line_text(line) else {
-            return line_start;
-        };
-        for (idx, ch) in text.char_indices() {
-            if ch != ' ' && ch != '\t' {
-                return ByteOffset(line_start.0 + idx);
-            }
-        }
-        line_start
+        self.document.buffer().first_non_blank(line)
     }
 
     fn clamp_normal_cursor(&self, offset: ByteOffset) -> ByteOffset {

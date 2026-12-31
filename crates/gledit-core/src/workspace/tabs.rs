@@ -3,10 +3,10 @@
 use std::path::{Component, Path, PathBuf};
 
 use super::{Workspace, absolute};
-use crate::editor::clamp_normal_cursor;
 use crate::file_io::FileMeta;
+use crate::jump::TargetPosition;
 use crate::selection::Selection;
-use crate::{DisplayColumn, DocumentId, ViewId};
+use crate::{DocumentId, ViewId};
 
 impl Workspace {
     /// `document` を表示するタブを追加して移る。1つの文書は複数のビューから表示できる。
@@ -67,10 +67,7 @@ impl Workspace {
 
     /// 表示を離れる前に、入力途中の状態を確定または破棄してNormalモードへ戻る。
     pub(super) fn leave_active_view(&mut self) {
-        // 読み込み中のファイルは、利用者が移った先の表示を奪わずに開く。
-        if let Some(open) = &mut self.pending_open {
-            open.left_view = true;
-        }
+        self.interrupt_pending_open();
         self.pending_goto = None;
         // ピッカーの検索欄の未確定文字は、表示の切り替えでは破棄しない。
         self.active_view_mut().clear_composition();
@@ -105,22 +102,17 @@ impl Workspace {
         }
     }
 
-    /// 開いている文書のタブへ移り、行の指定があればカーソルを動かす。
-    pub(super) fn show_document(
-        &mut self,
-        document: DocumentId,
-        line: Option<usize>,
-        column: Option<usize>,
-    ) {
+    /// 開いている文書のタブへ移り、位置の指定があればカーソルを動かす。
+    pub(super) fn show_document(&mut self, document: DocumentId, position: Option<TargetPosition>) {
         if self.view().document_id() != document {
             if let Some(view) = self.view_of(document) {
                 self.activate_view(view);
             }
-        } else if line.is_some() {
+        } else if position.is_some() {
             self.leave_active_view();
         }
-        self.jump_to(self.active_view, line, column);
-        // 開き直す操作では、行の指定がなくてもカーソルの位置を表示する。
+        self.jump_to(self.active_view, position);
+        // 開き直す操作では、位置の指定がなくてもカーソルの位置を表示する。
         self.active_view_mut().seen_cursor = None;
     }
 
@@ -166,25 +158,23 @@ impl Workspace {
                 .views
                 .values()
                 .any(|view| view.document_id() == removed.document_id())
+            && let Some(entry) = self.documents.remove(&removed.document_id())
         {
-            self.documents.remove(&removed.document_id());
+            // 保存していない編集は文書と一緒に破棄されるため、保存済みの本文の行を残す。
+            self.jumps.detach(removed.document_id(), |anchor| {
+                entry.document.anchored_saved_line(anchor)
+            });
         }
     }
 
-    /// `view` のカーソルを、1始まりの行と表示列へ動かす。
-    pub(super) fn jump_to(&mut self, view: ViewId, line: Option<usize>, column: Option<usize>) {
-        let Some(line) = line else {
+    /// `position` の指定があれば、`view` のカーソルを動かす。
+    pub(super) fn jump_to(&mut self, view: ViewId, position: Option<TargetPosition>) {
+        let Some(position) = position else {
             return;
         };
         let view = self.views.get_mut(&view).expect("the view exists");
         let entry = &self.documents[&view.document_id()];
-        let buffer = entry.document.buffer();
-        let target = buffer.display_column_to_byte(
-            line.saturating_sub(1),
-            DisplayColumn(column.unwrap_or(1).saturating_sub(1)),
-            entry.indent.width(),
-        );
-        let head = clamp_normal_cursor(buffer, target);
+        let head = position.resolve(entry.document.buffer(), entry.indent.width());
         view.set_selection(Selection::cursor(head));
         view.set_goal_column(None);
         view.seen_cursor = None;

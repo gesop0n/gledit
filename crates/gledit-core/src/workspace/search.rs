@@ -110,6 +110,8 @@ pub(super) struct Jump {
     origin: Option<Origin>,
     /// 検索欄への入力中の移動。結果をステータスバーに表示せず、検索をデバウンスする。
     preview: bool,
+    /// 移る前の位置を移動履歴に残す。
+    record: bool,
 }
 
 fn literal(pattern: &str) -> SearchQuery {
@@ -207,6 +209,7 @@ impl Workspace {
             wrapped: false,
             origin: Some(input.origin),
             preview: false,
+            record: true,
         });
     }
 
@@ -252,6 +255,7 @@ impl Workspace {
                     wrapped: false,
                     origin: None,
                     preview: false,
+                    record: false,
                 }
             }
         };
@@ -282,6 +286,7 @@ impl Workspace {
             wrapped: false,
             origin: None,
             preview: false,
+            record: true,
         });
     }
 
@@ -402,6 +407,7 @@ impl Workspace {
             wrapped: false,
             origin: Some(input.origin),
             preview: true,
+            record: false,
         })
     }
 
@@ -474,10 +480,14 @@ impl Workspace {
             }
             return;
         };
+        let from = jump.record.then(|| self.current_place());
         let view = self.active_view_mut();
         view.set_selection(Selection::cursor(cursor));
         view.set_goal_column(None);
         view.seen_cursor = None;
+        if let Some(from) = from {
+            self.record_jump(from);
+        }
         if !jump.preview {
             self.report_search(match (jump.wrapped, jump.direction) {
                 (true, SearchDirection::Forward) => {

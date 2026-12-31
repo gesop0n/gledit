@@ -179,6 +179,14 @@ impl Motion {
         )
     }
 
+    /// 移動する前の位置を移動履歴に残す移動か（ADR-0017）。
+    pub const fn is_jump(self) -> bool {
+        matches!(
+            self,
+            Self::DocumentStart | Self::DocumentEnd | Self::GotoLine(_) | Self::MatchingBracket
+        )
+    }
+
     /// Whether an operator also affects the grapheme the motion lands on.
     pub const fn is_inclusive(self) -> bool {
         matches!(
@@ -467,6 +475,10 @@ pub enum EditorCommand {
     OpenBufferPicker,
     /// `<Space>g`。
     OpenGitView,
+    /// `Ctrl+o`。移動履歴を1つ戻る。
+    JumpBack,
+    /// `Ctrl+i`。移動履歴を1つ進む。
+    JumpForward,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -980,6 +992,16 @@ impl VimState {
                 VimOutcome::Command(EditorCommand::AlternateTab)
             } else {
                 VimOutcome::Ignored
+            };
+        }
+
+        if key.modifiers.ctrl && matches!(key.code, KeyCode::Char('o' | 'i')) {
+            let idle = self.pending.is_empty();
+            self.pending.clear();
+            return match key.code {
+                KeyCode::Char('o') if idle => VimOutcome::Command(EditorCommand::JumpBack),
+                KeyCode::Char('i') if idle => VimOutcome::Command(EditorCommand::JumpForward),
+                _ => VimOutcome::Ignored,
             };
         }
 

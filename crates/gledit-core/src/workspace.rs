@@ -9,6 +9,7 @@ mod focus;
 mod format;
 mod git;
 mod ime;
+mod jump;
 mod lifecycle;
 mod open;
 mod picker;
@@ -33,6 +34,8 @@ mod format_tests;
 mod git_tests;
 #[cfg(test)]
 mod indent_tests;
+#[cfg(test)]
+mod jump_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
@@ -60,8 +63,10 @@ use crate::editor::{Editor, clamp_normal_cursor};
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::file_io::{FileMeta, LineEnding};
 use crate::indent::IndentStyle;
+use crate::jump::{JumpDirection, JumpList};
 use crate::language::{LanguageDefinition, LanguageRegistry};
 use crate::pair::Syntax;
+use crate::project::ProjectScope;
 use crate::register::Registers;
 use crate::selection::Selection;
 use crate::vim::{
@@ -228,6 +233,8 @@ pub struct Workspace {
     quit: Quit,
     pending_open: Option<PendingOpen>,
     pending_goto: Option<PendingGoto>,
+    /// ペインが1つの間は、ワークスペースに1つ持つ（ADR-0017）。
+    jumps: JumpList,
     /// 実行中の保存。タブを閉じた文書の保存も、終わるまで残る。
     saves_in_flight: HashMap<RequestId, SaveTarget>,
     /// `:wqa` の実行中だけ値を持つ。
@@ -281,6 +288,7 @@ impl Workspace {
             quit: Quit::default(),
             pending_open: None,
             pending_goto: None,
+            jumps: JumpList::default(),
             saves_in_flight: HashMap::new(),
             quit_after_save: None,
             effects: Vec::new(),
@@ -296,6 +304,26 @@ impl Workspace {
         workspace.working_directory = Some(directory.to_path_buf());
         workspace.status_message = Some(format!("[Directory] {}", directory.display()));
         workspace
+    }
+
+    /// 用途別のプロジェクトルート（ADR-0017）。
+    pub fn project_scope(&self) -> ProjectScope {
+        ProjectScope {
+            workspace_root: self.workspace_root(),
+            git_root: self.git.repository().map(Path::to_path_buf),
+        }
+    }
+
+    /// ファイル名検索などのルート。起動時に決まり、後から開くファイルでは変わらない
+    /// （ADR-0011）。`gle <directory>` のディレクトリ、`gle <file>` のファイルの親、起動時の
+    /// カレントディレクトリの順に選ぶ。
+    fn workspace_root(&self) -> PathBuf {
+        self.working_directory
+            .as_deref()
+            .map(absolute)
+            .or_else(|| self.launch_file_directory.clone())
+            .or_else(|| self.initial_directory.clone())
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 
     /// アクティブなタブの文書。
@@ -533,6 +561,9 @@ impl Workspace {
         if let VimOutcome::Command(cmd) = &outcome {
             self.execute_command(cmd.clone());
         }
+        if matches!(self.vim.mode(), VimMode::Insert | VimMode::Visual { .. }) {
+            self.interrupt_pending_open();
+        }
         self.sync_search_input();
         if canceled {
             self.report_canceled_quit();
@@ -574,13 +605,20 @@ impl Workspace {
                 self.begin_search(direction, count);
             }
             EditorCommand::ConfirmSearch { direction, pattern } => {
+                self.interrupt_pending_open();
                 self.command_composition = None;
                 self.confirm_search(direction, &pattern);
             }
             EditorCommand::SearchNext { reverse, count } => {
+                self.interrupt_pending_open();
                 self.search_next(reverse, count, waiting_jump);
             }
-            EditorCommand::SearchWord { direction, count } => self.search_word(direction, count),
+            EditorCommand::SearchWord { direction, count } => {
+                self.interrupt_pending_open();
+                self.search_word(direction, count);
+            }
+            EditorCommand::JumpBack => self.navigate_jumps(JumpDirection::Older),
+            EditorCommand::JumpForward => self.navigate_jumps(JumpDirection::Newer),
             EditorCommand::ExecuteExCommand(ex) => {
                 self.command_composition = None;
                 self.execute_ex_command(ex);
@@ -592,12 +630,23 @@ impl Workspace {
             EditorCommand::NextTab { index: None } => self.cycle_tabs(1),
             EditorCommand::NextTab { index: Some(index) } => self.go_to_tab(index),
             EditorCommand::PreviousTab { count } => self.cycle_tabs(-(count as isize)),
-            cmd => {
-                // カーソルが動かない場合も、移動や編集の操作ではカーソルの位置へ戻る。
-                self.active_view_mut().seen_cursor = None;
-                self.editor().execute(cmd);
-                self.sync_views(self.view().document_id());
+            EditorCommand::Move { motion, .. } if motion.is_jump() => {
+                self.interrupt_pending_open();
+                self.record_jump_by(|ws| ws.execute_on_document(cmd));
             }
+            cmd => self.execute_on_document(cmd),
+        }
+    }
+
+    fn execute_on_document(&mut self, cmd: EditorCommand) {
+        // カーソルが動かない場合も、移動や編集の操作ではカーソルの位置へ戻る。
+        self.active_view_mut().seen_cursor = None;
+        let revision = self.document().revision();
+        self.editor().execute(cmd);
+        self.sync_views(self.view().document_id());
+        // 本文を編集した利用者の表示は、移動履歴で開き直すファイルに切り替えない。
+        if self.document().revision() != revision {
+            self.cancel_history_open();
         }
     }
 
@@ -787,6 +836,7 @@ impl Workspace {
         let document = Document::from_text(id, text);
         let entry = DocumentEntry::new(document, file, self.settings.config());
         self.documents.insert(id, entry);
+        self.attach_jumps(id);
         id
     }
 }

@@ -176,6 +176,15 @@ impl TextBuffer {
         self.rope.raw_lines().map(slice_to_cow)
     }
 
+    /// `line` の先頭の非空白文字の位置。空白だけの行と存在しない行では行頭。
+    pub(crate) fn first_non_blank(&self, line: usize) -> ByteOffset {
+        let start = self.line_start_byte(line).unwrap_or(ByteOffset::ZERO);
+        let indent = self
+            .line_text(line)
+            .and_then(|text| text.find(|ch| ch != ' ' && ch != '\t'));
+        ByteOffset(start.0 + indent.unwrap_or(0))
+    }
+
     /// Grapheme clusters of `line` (without its line break), each with its start offset.
     pub fn line_graphemes(&self, line: usize) -> impl Iterator<Item = (ByteOffset, Cow<'_, str>)> {
         let start = self.line_start_byte(line).unwrap_or(self.byte_len());

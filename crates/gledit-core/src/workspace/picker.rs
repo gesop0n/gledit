@@ -262,20 +262,8 @@ impl Workspace {
         self.picker = None;
     }
 
-    /// ファイル名検索のルート。起動時に決まり、後から開くファイルでは変わらない
-    /// （ADR-0011）。`gle <directory>` のディレクトリ、`gle <file>` のファイルの親、起動時の
-    /// カレントディレクトリの順に選ぶ。
-    pub(super) fn search_root(&self) -> PathBuf {
-        self.working_directory
-            .as_deref()
-            .map(absolute)
-            .or_else(|| self.launch_file_directory.clone())
-            .or_else(|| self.initial_directory.clone())
-            .unwrap_or_else(|| PathBuf::from("."))
-    }
-
     fn start_listing(&mut self) {
-        let root = self.search_root();
+        let root = self.workspace_root();
         let request = self.alloc_request_id();
         let cancel = Arc::new(AtomicBool::new(false));
         let Some(picker) = &mut self.picker else {
@@ -412,7 +400,7 @@ impl Workspace {
                 let entry = &self.documents[&self.views[&view].document_id()];
                 let label = entry.file.as_ref().map_or_else(
                     || "[No Name]".to_string(),
-                    |file| self.relative_to_search_root(&file.path),
+                    |file| self.relative_to_workspace_root(&file.path),
                 );
                 (label, Target::Tab(view))
             })
@@ -423,9 +411,9 @@ impl Workspace {
         }
     }
 
-    fn relative_to_search_root(&self, path: &Path) -> String {
+    fn relative_to_workspace_root(&self, path: &Path) -> String {
         let path = absolute(path);
-        path.strip_prefix(self.search_root())
+        path.strip_prefix(self.workspace_root())
             .unwrap_or(&path)
             .display()
             .to_string()
@@ -479,7 +467,7 @@ impl Workspace {
         // 選んだタブやファイルを表示するため、Gitビューからは本文へ戻る。
         self.pane_focus = PaneFocus::Editor;
         match target {
-            Target::Tab(view) => self.activate_view(view),
+            Target::Tab(view) => self.record_jump_by(|ws| ws.activate_view(view)),
             Target::File(path) => {
                 // 別の文書を開く場合は、読み込み結果を表示中のタブへ反映できるように先に
                 // Normalモードへ戻る。

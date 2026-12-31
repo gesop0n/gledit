@@ -10,6 +10,7 @@ use crate::DocumentId;
 use crate::display::display_width;
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::git::{DiffRow, DiffRowKind, FileDiff, GitDiffKind, GitStatus, GitStatusEntry};
+use crate::jump::TargetPosition;
 use crate::render::DiffLineKind;
 use crate::vim::{KeyCode, KeyEvent, VimOutcome};
 
@@ -47,6 +48,10 @@ pub(super) struct GitState {
 }
 
 impl GitState {
+    pub(super) fn repository(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
     pub(super) fn drop_pending(&mut self) {
         self.pending = None;
     }
@@ -169,10 +174,10 @@ impl Workspace {
         self.pane_focus = PaneFocus::Editor;
     }
 
-    /// リポジトリを探すディレクトリ。検索ルートがリポジトリになければ、アクティブな文書の
+    /// リポジトリを探すディレクトリ。ワークスペースルートがリポジトリになければ、アクティブな文書の
     /// 親ディレクトリを使う。
     fn git_start_directories(&self) -> (PathBuf, Option<PathBuf>) {
-        let root = self.search_root();
+        let root = self.workspace_root();
         let fallback = self
             .file()
             .and_then(|file| file.canonical_path.parent())
@@ -632,7 +637,7 @@ impl Workspace {
         let path = root.join(&entry.path);
         let canceled = self.cancel_waiting_quit();
         self.close_git_view();
-        self.open_existing(path, line);
+        self.open_existing(path, line.map(|line| TargetPosition::Line { line }));
         if canceled {
             self.report_canceled_quit();
         }

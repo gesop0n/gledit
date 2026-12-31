@@ -426,7 +426,7 @@ impl E2eHarness {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 14] = [
+    let cases: [(&str, fn()); 15] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -471,6 +471,7 @@ pub fn run_all() {
             "e2e_block_cursor_and_translucent_background",
             e2e_block_cursor_and_translucent_background,
         ),
+        ("e2e_jump_history_keys", e2e_jump_history_keys),
     ];
 
     for (name, case) in cases {
@@ -805,6 +806,21 @@ fn e2e_go_indent_and_matching_bracket() {
     );
 
     let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn e2e_jump_history_keys() {
+    let workspace = Workspace::from_text("one\ntwo\nthree");
+    let mut harness = E2eHarness::open(workspace, 640.0, 300.0);
+    harness.press_key("g", Some("G"), Modifiers::shift());
+    assert_eq!(harness.cursor(), (2, 0));
+
+    harness.press_key("o", None, Modifiers::control());
+    assert_eq!(harness.cursor(), (0, 0));
+    // `Ctrl+i` は、Tabキーとは別のキーとして扱う。
+    harness.press_key("tab", None, Modifiers::none());
+    assert_eq!(harness.cursor(), (0, 0));
+    harness.press_key("i", None, Modifiers::control());
+    assert_eq!(harness.cursor(), (2, 0));
 }
 
 fn e2e_syntax_highlighting() {

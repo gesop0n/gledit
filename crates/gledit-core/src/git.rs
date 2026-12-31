@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use crate::history::{AppliedEdit, EditHistory, HistoryNodeId};
+use crate::history::{AppliedEdit, EditHistory, HistoryNodeId, LineShift};
 use crate::render::DiffLineKind;
 
 /// 差分ビューに表示する行数（ハンク見出しを除く）の上限。超える差分は表示を省略する。
@@ -463,15 +463,17 @@ impl LineMarks {
 
 /// `edit` の行の追加と削除に合わせて印の行を動かす。`inverted` の場合は、`edit` を打ち消す。
 fn shift_marks(marks: &mut BTreeMap<usize, DiffLineKind>, edit: &AppliedEdit, inverted: bool) {
-    let newlines = |text: &str| text.bytes().filter(|&byte| byte == b'\n').count();
-    let (mut removed, mut added) = (newlines(&edit.old_text), newlines(&edit.new_text));
-    if inverted {
-        std::mem::swap(&mut removed, &mut added);
-    }
-    if removed == added || marks.is_empty() {
+    let Some(LineShift {
+        first,
+        removed,
+        added,
+    }) = edit.line_shift(inverted)
+    else {
+        return;
+    };
+    if marks.is_empty() {
         return;
     }
-    let first = edit.first_moved_line;
     *marks = std::mem::take(marks)
         .into_iter()
         .filter_map(|(line, kind)| {

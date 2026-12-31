@@ -46,7 +46,41 @@ pub struct AppliedEdit {
     pub first_moved_line: usize,
 }
 
+/// 編集による行の追加と削除。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LineShift {
+    /// 位置が変わり始める行。
+    pub(crate) first: usize,
+    pub(crate) removed: usize,
+    pub(crate) added: usize,
+}
+
+impl LineShift {
+    /// 編集前の `line` 行目の、編集後の行番号。削除した行は、削除した位置の行になる。
+    pub(crate) fn follow(self, line: usize) -> usize {
+        if line >= self.first + self.removed {
+            line - self.removed + self.added
+        } else {
+            line.min(self.first + self.added)
+        }
+    }
+}
+
 impl AppliedEdit {
+    /// 行数が変わる場合の増減。`inverted` は、この編集を打ち消す向き。
+    pub(crate) fn line_shift(&self, inverted: bool) -> Option<LineShift> {
+        let newlines = |text: &str| text.bytes().filter(|&byte| byte == b'\n').count();
+        let (mut removed, mut added) = (newlines(&self.old_text), newlines(&self.new_text));
+        if inverted {
+            std::mem::swap(&mut removed, &mut added);
+        }
+        (removed != added).then_some(LineShift {
+            first: self.first_moved_line,
+            removed,
+            added,
+        })
+    }
+
     pub fn forward_edit(&self) -> TextEdit {
         TextEdit {
             range: self.range.clone(),
@@ -199,6 +233,32 @@ impl EditHistory {
             .iter()
             .flat_map(|entry| entry.edits.iter().rev());
         Some(edits.map(|edit| (edit, true)).collect())
+    }
+
+    /// `from` の状態の本文を `to` の状態の本文にする編集を、[`Self::edits_since`] と同じ形で
+    /// 返す。どちらかが今の履歴からたどれない場合は `None`。
+    pub(crate) fn edits_between(
+        &self,
+        from: HistoryNodeId,
+        to: HistoryNodeId,
+    ) -> Option<Vec<(&AppliedEdit, bool)>> {
+        let mut edits = self.edits_since(from)?;
+        let mut back = self.edits_since(to)?;
+        // 現在の本文へ進んでから戻る、重複した部分を除く。
+        while let (Some(&(ahead, ahead_inverted)), Some(&(behind, behind_inverted))) =
+            (edits.last(), back.last())
+            && std::ptr::eq(ahead, behind)
+            && ahead_inverted == behind_inverted
+        {
+            edits.pop();
+            back.pop();
+        }
+        edits.extend(
+            back.into_iter()
+                .rev()
+                .map(|(edit, inverted)| (edit, !inverted)),
+        );
+        Some(edits)
     }
 
     /// Redoで `node` の状態へ進めるか。

@@ -870,6 +870,34 @@ fn enter_on_a_line_added_outside_the_editor_lands_there_after_the_reload() {
 }
 
 #[test]
+fn opening_a_line_from_the_diff_view_can_be_left_with_ctrl_o() {
+    let (repo, mut ws) = appended_repo();
+    repo.keys(&mut ws, "jj g");
+    repo.keys(&mut ws, "lG\n");
+    assert_eq!(point(&ws), Point::new(9, 0));
+    assert_eq!(ws.project_scope().git_root, Some(repo.root()));
+
+    ws.handle_key(KeyEvent::ctrl_char('o'));
+
+    assert_eq!(point(&ws), Point::new(2, 0));
+}
+
+#[test]
+fn a_line_reached_only_after_the_reload_can_be_left_with_ctrl_o() {
+    let (repo, mut ws) = appended_repo();
+    repo.keys(&mut ws, "G g");
+    fs::write(repo.dir.0.join("a.txt"), numbered(30)).unwrap();
+    repo.keys(&mut ws, "lG");
+    press_without_running(&mut ws, "\n");
+    repo.settle(&mut ws);
+    assert_eq!(point(&ws).line, 29);
+
+    ws.handle_key(KeyEvent::ctrl_char('o'));
+
+    assert_eq!(point(&ws).line, 9);
+}
+
+#[test]
 fn a_line_that_the_external_check_does_not_bring_is_forgotten() {
     let (repo, mut ws) = appended_repo();
     repo.keys(&mut ws, " glG\n");

@@ -1,3 +1,4 @@
+mod anchor;
 pub mod buffer;
 pub mod cli;
 pub mod composition;
@@ -12,9 +13,11 @@ mod fuzzy;
 pub mod git;
 pub mod history;
 pub mod indent;
+pub mod jump;
 pub mod language;
 mod pair;
 pub mod position;
+pub mod project;
 mod register;
 pub mod render;
 pub mod search;
@@ -52,10 +55,12 @@ pub use git::{
 };
 pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};
 pub use indent::IndentStyle;
+pub use jump::TargetPosition;
 pub use language::{
     HighlightQuery, LanguageDefinition, LanguageId, LanguageRegistry, language_key_for_path,
 };
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
+pub use project::ProjectScope;
 pub use render::{
     BackgroundHighlight, BackgroundKind, CursorDraw, CursorStyle, Decorations, DiagnosticUnderline,
     DiffLineKind, StyledSpan, TextStyleKind, TokenKind, VisibleLine,
@@ -112,6 +117,8 @@ pub struct Document {
     syntax_tree: Option<tree_sitter::Tree>,
     /// `HEAD` との行差分の印（ADR-0016）。
     line_marks: git::LineMarks,
+    /// 移動履歴が指す行（ADR-0017）。
+    anchors: anchor::LineAnchors,
 }
 
 impl Document {
@@ -130,6 +137,7 @@ impl Document {
             saved_node,
             syntax_tree: None,
             line_marks: git::LineMarks::default(),
+            anchors: anchor::LineAnchors::default(),
         }
     }
 
@@ -202,7 +210,9 @@ impl Document {
     /// The revision keeps increasing so that results computed for the old content stay stale.
     pub fn reload_from_text(&mut self, text: &str) {
         self.buffer = TextBuffer::from_text(text);
+        self.anchors.revert_to_saved(&self.history, self.saved_node);
         self.history.reset();
+        self.anchors.rebase(self.history.current_node());
         self.saved_node = self.history.current_node();
         self.revision = self.revision.next();
         self.syntax_tree = None;
@@ -218,6 +228,24 @@ impl Document {
     /// 保存済みの内容に対して取得した行差分を反映する。
     pub(crate) fn set_line_diffs(&mut self, marks: BTreeMap<usize, DiffLineKind>) {
         self.line_marks.set(marks, self.saved_node, &self.history);
+    }
+
+    /// 現在の本文の `line` 行目を指し、編集に追従する位置を追加する。
+    pub(crate) fn add_line_anchor(&mut self, line: usize) -> anchor::AnchorId {
+        self.anchors.add(line, &self.history)
+    }
+
+    pub(crate) fn anchored_line(&self, id: anchor::AnchorId) -> Option<usize> {
+        self.anchors.line(id, &self.history)
+    }
+
+    /// 保存済みの本文での行。
+    pub(crate) fn anchored_saved_line(&self, id: anchor::AnchorId) -> Option<usize> {
+        self.anchors.saved_line(id, &self.history, self.saved_node)
+    }
+
+    pub(crate) fn retain_line_anchors(&mut self, keep: impl Fn(anchor::AnchorId) -> bool) {
+        self.anchors.retain(keep);
     }
 
     pub(crate) fn syntax_tree(&self) -> Option<&tree_sitter::Tree> {
@@ -261,6 +289,8 @@ impl Document {
             return applied;
         }
         self.line_marks.rebase_before_edit(&self.history);
+        self.anchors
+            .rebase_before_edit(&self.history, self.saved_node);
         self.line_marks.follow_edit(&applied, false);
         self.history
             .record_applied_edit(applied.clone(), selection_before, selection_after);
