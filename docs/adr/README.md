@@ -20,3 +20,4 @@ Gleditの設計判断を記録するディレクトリである。
 | [0005](./0005-edit-transactions-and-history.md) | 編集操作をトランザクションと差分履歴で管理し、IME未確定文字を本文から分離する | 採用 | 2026-12-31 |
 | [0006](./0006-vim-model-ime-and-mouse-boundary.md) | Vimコマンドを純Rust状態機械で解釈し、IME経路とマウス禁止範囲を明文化する | 採用 | 2026-12-31 |
 | [0007](./0007-file-io-external-changes-and-cli.md) | ファイルI/Oはアトミック保存と外部変更検知を標準とし、Zed互換のCLI引数で起動する | 採用 | 2026-12-31 |
+| [0008](./0008-workspace-documents-views-and-lifecycle.md) | Workspaceが文書とビューをIDマップで所有し、重複オープン防止とタブ基準の終了操作を採用する | 採用 | 2026-12-31 |
