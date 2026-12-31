@@ -1,4 +1,5 @@
-//! ファイル名検索、タブ一覧、プロジェクトGrepで共通のピッカー（ADR-0010、ADR-0011、ADR-0019）。
+//! ファイル名検索、タブ一覧、プロジェクトGrep、定義の候補で共通のピッカー（ADR-0010、ADR-0011、
+//! ADR-0019、ADR-0024）。
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use crate::file_walk::FileListing;
 use crate::fuzzy::{Candidates, FuzzyMatcher};
 use crate::grep::{GREP_HIT_LIMIT, GrepHit, GrepOverlay, GrepResult};
 use crate::jump::TargetPosition;
+use crate::lsp::DefinitionTarget;
 use crate::vim::{KeyCode, KeyEvent, VimOutcome};
 use crate::{DocumentId, DocumentRevision, ViewId, VirtualText};
 
@@ -64,6 +66,7 @@ enum Target {
     File(PathBuf),
     Tab(ViewId),
     Hit(GrepHit),
+    Definition(DefinitionTarget),
 }
 
 /// 実行中のファイル列挙。破棄すると走査を打ち切らせる。
@@ -333,6 +336,25 @@ impl Workspace {
             Overlay::BufferPicker => self.refresh_buffer_picker(),
             // 検索語を入力するまで検索しない。
             Overlay::GrepPicker => {}
+            // 候補は [`Self::open_definition_picker`] が設定する。
+            Overlay::DefinitionPicker => {}
+        }
+    }
+
+    /// 定義の候補の一覧を開く。
+    pub(super) fn open_definition_picker(&mut self, targets: Vec<DefinitionTarget>) {
+        self.open_picker(Overlay::DefinitionPicker);
+        let items = targets
+            .into_iter()
+            .map(|target| {
+                let path = self.relative_to_workspace_root(&target.path);
+                let label = format!("{path}:{}", target.line + 1);
+                (label, Target::Definition(target))
+            })
+            .collect();
+        if let Some(picker) = &mut self.picker {
+            picker.set_items(items);
+            picker.refilter_now();
         }
     }
 
@@ -402,15 +424,17 @@ impl Workspace {
     }
 
     /// 検索語か候補が変わった後に絞り込み直す。ファイルは件数が多いため、UIスレッドの外で
-    /// 絞り込む（ADR-0009）。タブの一覧はその場で絞り込む。
+    /// 絞り込む（ADR-0009）。タブと定義の一覧はその場で絞り込む。
     fn refilter_picker(&mut self) {
         let request = self.alloc_request_id();
         let Some(picker) = &mut self.picker else {
             return;
         };
         // 検索語が空なら全候補が並ぶだけなので、結果を待たせない。
-        if picker.kind == Overlay::BufferPicker
-            || picker.query.trim().is_empty()
+        if matches!(
+            picker.kind,
+            Overlay::BufferPicker | Overlay::DefinitionPicker
+        ) || picker.query.trim().is_empty()
             || picker.candidates.is_empty()
         {
             picker.refilter_now();
@@ -669,6 +693,7 @@ impl Workspace {
                 // 検索の後に削除されたファイルは、空の新しいファイルとして開かない。
                 self.open_existing(hit.path, Some(position));
             }
+            Target::Definition(target) => self.jump_to_definition(target),
         }
     }
 
@@ -715,7 +740,7 @@ impl Workspace {
                         .views
                         .get(view)
                         .map(|view| &self.documents[&view.document_id()]),
-                    Target::File(_) => None,
+                    Target::File(_) | Target::Definition(_) => None,
                     Target::Hit(hit) => return hit_row(hit, row == picker.selected),
                 };
                 let candidate = picker.candidates.get(index);

@@ -1,19 +1,21 @@
 //! 常駐する言語サーバーとの接続を管理する、純同期の状態機械（ADR-0020）と、文書同期の
-//! 通知（ADR-0022）。
+//! 通知（ADR-0022）、定義の応答の解釈（ADR-0024）。
 //!
 //! このクレートはプロセスを起動しない。状態機械は [`LspCommand`] で起動、送信、停止を指示し、
 //! 呼び出し側がその結果を [`LspEvent`] として返す。
 
+mod definition;
 mod rpc;
 mod sync;
 mod uri;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+pub(crate) use definition::{DefinitionTarget, parse_definitions};
 pub use rpc::{FrameDecoder, JsonRpcError, JsonRpcId, JsonRpcMessage, encode_frame};
 pub(crate) use sync::{
     LspContentChange, PendingLspChanges, SyncKind, TextDocumentSync, language_id,
@@ -21,6 +23,7 @@ pub(crate) use sync::{
 pub use uri::{file_uri, path_from_file_uri};
 
 use crate::config::{Config, LspSpec};
+use crate::effect::RequestId;
 
 /// この時間内の自動再起動が [`RESTART_LIMIT`] 回を超えたサーバーは、再起動しない。
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
@@ -145,6 +148,11 @@ pub(crate) enum LspNotice {
     Status(String),
     /// `textDocument/publishDiagnostics` の内容。
     Diagnostics(Value),
+    /// [`LspManager::request`] で送ったリクエストへの応答。
+    Response {
+        request: RequestId,
+        result: Result<Value, JsonRpcError>,
+    },
 }
 
 /// サーバーごとの状態と、呼び出し側へ渡していない指示。
@@ -168,12 +176,18 @@ struct Server {
     next_request: i64,
     /// 応答を待っている `initialize` か `shutdown` のリクエスト。
     awaiting: Option<i64>,
+    /// 応答を待っている、ほかのリクエスト。JSON-RPCの識別子ごとに、呼び出し元の要求を持つ。
+    pending: HashMap<i64, RequestId>,
     /// 直近の自動再起動の時刻。
     restarts: Vec<Instant>,
     /// 終了を確かめた後は、起動し直さずに `Failed` にする。
     fails_after_exit: bool,
     /// `initialize` の応答で決まる文書同期の方式。
     sync: TextDocumentSync,
+    /// `initialize` の応答の `capabilities.definitionProvider` があるか。
+    definition: bool,
+    /// 起動できなかったか、繰り返し終了した場合に表示した説明。
+    failure: Option<String>,
 }
 
 /// 準備を終えたサーバー。
@@ -182,6 +196,17 @@ pub(crate) struct ReadyServer {
     pub(crate) id: LspServerId,
     pub(crate) generation: ServerGeneration,
     pub(crate) sync: TextDocumentSync,
+    /// `textDocument/definition` に対応する。
+    pub(crate) definition: bool,
+}
+
+/// サーバーへリクエストを送れるかの判定。
+pub(crate) enum Availability {
+    Ready(ReadyServer),
+    /// 起動中か、再起動中。
+    Starting,
+    /// 起動できないか、繰り返し終了した。ステータスバーに表示する説明を持つ。
+    Failed(String),
 }
 
 impl LspManager {
@@ -198,15 +223,34 @@ impl LspManager {
 
     /// 準備を終えた `key` のサーバー。
     pub(crate) fn ready_server(&self, key: &LspServerKey) -> Option<ReadyServer> {
-        self.servers
-            .values()
-            .find(|server| server.key == *key)
-            .filter(|server| server.state == LspServerState::Ready)
-            .map(|server| ReadyServer {
+        match self.availability(key) {
+            Availability::Ready(server) => Some(server),
+            Availability::Starting | Availability::Failed(_) => None,
+        }
+    }
+
+    /// `key` のサーバーへリクエストを送れるか。まだ起動を指示していないサーバーは起動中として
+    /// 扱う。
+    pub(crate) fn availability(&self, key: &LspServerKey) -> Availability {
+        let Some(server) = self.servers.values().find(|server| server.key == *key) else {
+            return Availability::Starting;
+        };
+        match server.state {
+            LspServerState::Ready => Availability::Ready(ReadyServer {
                 id: server.id,
                 generation: server.generation,
                 sync: server.sync,
-            })
+                definition: server.definition,
+            }),
+            // `initialize` に失敗したサーバーは、終了を待つ間も失敗として扱う。
+            LspServerState::Stopping if !server.fails_after_exit => Availability::Starting,
+            LspServerState::Stopping | LspServerState::Failed => {
+                Availability::Failed(server.failure.clone().unwrap_or_default())
+            }
+            LspServerState::Starting | LspServerState::Initializing | LspServerState::Stopped => {
+                Availability::Starting
+            }
+        }
     }
 
     /// `generation` のプロセスが準備を終えている場合の、文書同期の方式。
@@ -220,6 +264,33 @@ impl LspManager {
             .filter(|server| server.generation == generation)
             .filter(|server| server.state == LspServerState::Ready)
             .map(|server| server.sync)
+    }
+
+    /// `generation` のプロセスが準備を終えていれば、リクエストを送る指示を追加する。応答は
+    /// `request` を付けた [`LspNotice::Response`] で知らせる。応答の前にサーバーを停止するか、
+    /// サーバーが終了するか、[`Self::forget_request`] を呼んだ場合は、知らせない。
+    pub(crate) fn request(
+        &mut self,
+        server: LspServerId,
+        generation: ServerGeneration,
+        method: &str,
+        params: Value,
+        request: RequestId,
+    ) {
+        if self.sync_options(server, generation).is_some()
+            && let Some(server) = self.servers.get_mut(&server)
+        {
+            let id = server.request(method, Some(params), &mut self.commands);
+            server.pending.insert(id, request);
+        }
+    }
+
+    /// `request` の応答を待つのをやめる。後から応答が届いても知らせない。サーバーへは取り消しを
+    /// 送らない。
+    pub(crate) fn forget_request(&mut self, request: RequestId) {
+        for server in self.servers.values_mut() {
+            server.pending.retain(|_, pending| *pending != request);
+        }
     }
 
     /// `generation` のプロセスが準備を終えていれば、通知を送る指示を追加する。
@@ -266,9 +337,12 @@ impl LspManager {
                         referenced: true,
                         next_request: 0,
                         awaiting: None,
+                        pending: HashMap::new(),
                         restarts: Vec::new(),
                         fails_after_exit: false,
                         sync: TextDocumentSync::default(),
+                        definition: false,
+                        failure: None,
                     };
                     server.start(&mut self.next_generation, &mut self.commands);
                     self.servers.insert(id, server);
@@ -340,7 +414,7 @@ impl LspManager {
             LspEvent::Started { .. } => {
                 if server.state == LspServerState::Starting {
                     let params = initialize_params(&server.key.root);
-                    server.request("initialize", Some(params), commands);
+                    server.awaiting = Some(server.request("initialize", Some(params), commands));
                     server.state = LspServerState::Initializing;
                 }
                 None
@@ -382,6 +456,8 @@ impl Server {
         self.state = LspServerState::Starting;
         self.next_request = 0;
         self.awaiting = None;
+        self.pending.clear();
+        self.failure = None;
         commands.push(LspCommand::StartServer {
             server: self.id,
             generation: self.generation,
@@ -396,7 +472,7 @@ impl Server {
     fn stop(&mut self, commands: &mut Vec<LspCommand>) {
         match self.state {
             LspServerState::Ready => {
-                self.request("shutdown", None, commands);
+                self.awaiting = Some(self.request("shutdown", None, commands));
             }
             LspServerState::Starting | LspServerState::Initializing => {
                 self.awaiting = None;
@@ -405,6 +481,7 @@ impl Server {
             LspServerState::Stopping | LspServerState::Stopped | LspServerState::Failed => return,
         }
         self.state = LspServerState::Stopping;
+        self.pending.clear();
         self.stop_process(commands);
     }
 
@@ -423,12 +500,18 @@ impl Server {
         });
     }
 
-    fn request(&mut self, method: &str, params: Option<Value>, commands: &mut Vec<LspCommand>) {
+    /// 次の識別子でリクエストを送り、その識別子を返す。
+    fn request(
+        &mut self,
+        method: &str,
+        params: Option<Value>,
+        commands: &mut Vec<LspCommand>,
+    ) -> i64 {
         self.next_request += 1;
-        self.awaiting = Some(self.next_request);
         let id = JsonRpcId::Number(self.next_request);
         let method = method.to_string();
         self.send(JsonRpcMessage::Request { id, method, params }, commands);
+        self.next_request
     }
 
     fn notify(&self, method: &str, params: Option<Value>, commands: &mut Vec<LspCommand>) {
@@ -475,8 +558,9 @@ impl Server {
         self.stop_process(commands);
         self.state = LspServerState::Stopping;
         self.awaiting = None;
+        self.pending.clear();
         self.fails_after_exit = true;
-        failure_notice(&format!(
+        self.record_failure(&format!(
             "{} failed to initialize: {}",
             self.spec.program,
             single_line(error)
@@ -486,7 +570,14 @@ impl Server {
     fn fail(&mut self, reason: &str) -> LspNotice {
         self.state = LspServerState::Failed;
         self.awaiting = None;
-        failure_notice(reason)
+        self.pending.clear();
+        self.record_failure(reason)
+    }
+
+    fn record_failure(&mut self, reason: &str) -> LspNotice {
+        let message = format!("LSP: {reason} (:lsp-restart to retry)");
+        self.failure = Some(message.clone());
+        LspNotice::Status(message)
     }
 
     fn receive(
@@ -502,16 +593,26 @@ impl Server {
         }
         match message {
             JsonRpcMessage::Response { id, result } => {
-                if self.awaiting.map(JsonRpcId::Number) != id || id.is_none() {
+                let Some(JsonRpcId::Number(id)) = id else {
+                    return None;
+                };
+                if let Some(request) = self.pending.remove(&id) {
+                    return Some(LspNotice::Response { request, result });
+                }
+                if self.awaiting != Some(id) {
                     return None;
                 }
                 self.awaiting = None;
                 match (self.state, result) {
                     (LspServerState::Initializing, Ok(Value::Object(result))) => {
-                        self.sync = TextDocumentSync::from_capability(
-                            result
-                                .get("capabilities")
-                                .and_then(|capabilities| capabilities.get("textDocumentSync")),
+                        let capabilities = result.get("capabilities");
+                        let capability =
+                            |name| capabilities.and_then(|capabilities| capabilities.get(name));
+                        self.sync =
+                            TextDocumentSync::from_capability(capability("textDocumentSync"));
+                        self.definition = matches!(
+                            capability("definitionProvider"),
+                            Some(Value::Bool(true) | Value::Object(_))
                         );
                         self.notify("initialized", Some(json!({})), commands);
                         self.state = LspServerState::Ready;
@@ -551,10 +652,6 @@ impl Server {
             },
         }
     }
-}
-
-fn failure_notice(reason: &str) -> LspNotice {
-    LspNotice::Status(format!("LSP: {reason} (:lsp-restart to retry)"))
 }
 
 /// サーバーからのリクエストへの最小の応答。応答しないと、サーバーが待ち続けることがある。
@@ -599,13 +696,14 @@ fn initialize_params(root: &Path) -> Value {
             "textDocument": {
                 "synchronization": {"didSave": true},
                 "publishDiagnostics": {},
+                "definition": {"linkSupport": true},
             },
         },
     })
 }
 
 /// ステータスバーに収まるように、改行を空白にする。
-fn single_line(text: &str) -> String {
+pub(crate) fn single_line(text: &str) -> String {
     text.split(char::is_control)
         .map(str::trim)
         .filter(|part| !part.is_empty())

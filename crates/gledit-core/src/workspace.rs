@@ -4,6 +4,7 @@
 //! [`Workspace::handle_event`] で受け取る（ADR-0009）。
 
 mod config;
+mod definition;
 mod files;
 mod focus;
 mod format;
@@ -27,6 +28,8 @@ mod bracket_tests;
 mod clipboard_tests;
 #[cfg(test)]
 mod config_tests;
+#[cfg(test)]
+mod definition_tests;
 #[cfg(test)]
 mod editing_tests;
 #[cfg(test)]
@@ -91,6 +94,7 @@ use crate::vim::{
 use crate::{DisplayColumn, Document, DocumentId, EditorView, ViewId};
 
 use config::Settings;
+use definition::PendingDefinition;
 use files::{DiskStatus, InFlightSave, PendingReload, SaveKind, SaveRequest, SaveTarget};
 use git::GitState;
 use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
@@ -255,6 +259,8 @@ pub struct Workspace {
     pending_open: Option<PendingOpen>,
     external_opens: ExternalOpens,
     pending_goto: Option<PendingGoto>,
+    /// 応答を待っている定義ジャンプ。
+    definition: Option<PendingDefinition>,
     /// 実行中の保存。タブを閉じた文書の保存も、終わるまで残る。
     saves_in_flight: HashMap<RequestId, SaveTarget>,
     /// `:wqa` の実行中だけ値を持つ。
@@ -312,6 +318,7 @@ impl Workspace {
             pending_open: None,
             external_opens: ExternalOpens::default(),
             pending_goto: None,
+            definition: None,
             saves_in_flight: HashMap::new(),
             quit_after_save: None,
             effects: Vec::new(),
@@ -445,6 +452,8 @@ impl Workspace {
         // 同じく、本文や言語が変わった文書の解析をここで要求する。
         self.refresh_syntax();
         self.sync_language_servers();
+        // キー以外の操作、読み込みの結果、サーバーの停止で条件が変わった場合も取り消す。
+        self.cancel_stale_definition();
         if let Some(text) = self.registers.take_clipboard_write() {
             self.effects.push(WorkspaceEffect::WriteClipboard(text));
         }
@@ -685,6 +694,8 @@ impl Workspace {
         if canceled {
             self.report_canceled_quit();
         }
+        // 移動して戻る操作でも取り消せるように、キーごとに確かめる。
+        self.cancel_stale_definition();
         outcome
     }
 
@@ -738,6 +749,7 @@ impl Workspace {
             EditorCommand::JumpForward => self.navigate_jumps(JumpDirection::Newer),
             EditorCommand::MoveToPane(direction) => self.move_to_pane(direction),
             EditorCommand::NextPane => self.cycle_panes(),
+            EditorCommand::GoToDefinition => self.go_to_definition(),
             EditorCommand::ExecuteExCommand(ex) => {
                 self.command_composition = None;
                 self.execute_ex_command(ex);

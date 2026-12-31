@@ -65,6 +65,8 @@ pub enum TaskSlot {
     LspRoot(DocumentId),
     /// 言語サーバーへの `didChange` の送信待ち。
     LspSync(DocumentId),
+    /// 言語サーバーへのリクエストの応答を待つ時間の計測。
+    LspRequestTimeout,
 }
 
 #[derive(Debug)]
@@ -183,6 +185,11 @@ pub enum WorkspaceEffect {
         request: RequestId,
         document: DocumentId,
     },
+    /// 言語サーバーへのリクエストの応答を待つ時間を知らせる（ADR-0024）。呼び出し側は5秒待って
+    /// から [`Self::run`] を呼ぶ。
+    ScheduleLspRequestTimeout {
+        request: RequestId,
+    },
     LoadFile {
         request: RequestId,
         path: PathBuf,
@@ -238,6 +245,10 @@ pub enum WorkspaceEvent {
     LspSyncDue {
         request: RequestId,
         document: DocumentId,
+    },
+    /// [`WorkspaceEffect::ScheduleLspRequestTimeout`] の待ち時間が過ぎた。
+    LspRequestTimedOut {
+        request: RequestId,
     },
     FilesListed {
         request: RequestId,
@@ -344,6 +355,7 @@ impl WorkspaceEffect {
             | Self::LoadDocumentDiff { request, .. }
             | Self::ResolveLspRoot { request, .. }
             | Self::ScheduleLspSync { request, .. }
+            | Self::ScheduleLspRequestTimeout { request }
             | Self::LoadConfig { request, .. } => Some(*request),
             Self::WriteClipboard(_) | Self::Lsp(_) => None,
         }
@@ -367,6 +379,7 @@ impl WorkspaceEffect {
             Self::LoadConfig { .. } => Some(TaskSlot::LoadConfig),
             Self::ResolveLspRoot { document, .. } => Some(TaskSlot::LspRoot(*document)),
             Self::ScheduleLspSync { document, .. } => Some(TaskSlot::LspSync(*document)),
+            Self::ScheduleLspRequestTimeout { .. } => Some(TaskSlot::LspRequestTimeout),
             Self::SaveFile { .. } | Self::WriteClipboard(_) | Self::Lsp(_) => None,
         }
     }
@@ -376,7 +389,8 @@ impl WorkspaceEffect {
     /// [`Self::ResolveLspRoot`]、[`Self::Lsp`]、`git` を実行する要求は呼び出し側が実行するため、
     /// `None` を返す。打ち切られた構文解析も `None` を返す。
     ///
-    /// [`Self::ScheduleLspSync`] はここでは待たないため、呼び出し側が呼ぶ前に待つ。
+    /// [`Self::ScheduleLspSync`] と [`Self::ScheduleLspRequestTimeout`] はここでは待たないため、
+    /// 呼び出し側が呼ぶ前に待つ。
     pub fn run(self) -> Option<WorkspaceEvent> {
         let event = match self {
             Self::WriteClipboard(_)
@@ -389,6 +403,9 @@ impl WorkspaceEffect {
             | Self::LoadDocumentDiff { .. } => return None,
             Self::ScheduleLspSync { request, document } => {
                 WorkspaceEvent::LspSyncDue { request, document }
+            }
+            Self::ScheduleLspRequestTimeout { request } => {
+                WorkspaceEvent::LspRequestTimedOut { request }
             }
             Self::ParseSyntax {
                 request,

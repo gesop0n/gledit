@@ -497,6 +497,8 @@ pub enum EditorCommand {
     MoveToPane(PaneDirection),
     /// `Ctrl+w w`。
     NextPane,
+    /// `gd`。カーソル位置のシンボルの定義へ移る（ADR-0024）。
+    GoToDefinition,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1275,6 +1277,10 @@ impl VimState {
                     VimOutcome::Pending
                 }
                 PendingPrefix::G if ch == 'g' => self.finish_motion(Motion::DocumentStart, visual),
+                PendingPrefix::G if ch == 'd' && !visual && self.pending.operator.is_none() => {
+                    self.pending.clear();
+                    VimOutcome::Command(EditorCommand::GoToDefinition)
+                }
                 PendingPrefix::G
                     if matches!(ch, 't' | 'T') && !visual && self.pending.operator.is_none() =>
                 {

@@ -423,6 +423,10 @@ impl Workspace {
                 self.on_lsp_sync_due(request, document);
                 return;
             }
+            WorkspaceEvent::LspRequestTimedOut { request } => {
+                self.on_lsp_request_timed_out(request);
+                return;
+            }
             WorkspaceEvent::SearchCompleted {
                 request,
                 document,

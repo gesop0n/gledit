@@ -1,17 +1,23 @@
-//! ファイル名検索、タブ一覧、プロジェクトGrepのオーバーレイの描画（ADR-0010、ADR-0011、ADR-0019）。
+//! ファイル名検索、タブ一覧、プロジェクトGrep、定義の候補のオーバーレイの描画（ADR-0010、ADR-0011、
+//! ADR-0019、ADR-0024）。
 
 use std::ops::Range;
 
-use gledit_core::{Overlay, PickerRow, PickerState, ThemeColor};
+use gledit_core::{Overlay, PickerRow, PickerState, ThemeColor, fit_path};
 use gpui::{
-    Entity, FontWeight, HighlightStyle, Hsla, IntoElement, ParentElement, Styled, StyledText, div,
-    prelude::*, px,
+    Entity, FontWeight, HighlightStyle, Hsla, IntoElement, ParentElement, Styled, StyledText,
+    Window, div, prelude::*, px,
 };
 
 use crate::theme::Theme;
 use crate::{COMMAND_FONT_SIZE_PX, GleditAppView, InputField, disk_flag, input_line_element};
 
 const PANEL_WIDTH_PX: f32 = 640.0;
+const PANEL_BORDER_PX: f32 = 1.0;
+/// パネルと、重ねる領域の左右の端との余白。
+const OVERLAY_PADDING_PX: f32 = 16.0;
+/// 候補の行の左右の余白。
+const ROW_PADDING_PX: f32 = 12.0;
 const PANEL_TOP_PX: f32 = 32.0;
 const ROW_HEIGHT_PX: f32 = 22.0;
 const MAX_ROWS: usize = 12;
@@ -22,6 +28,7 @@ impl GleditAppView {
     /// ピッカーが開いていれば、本文の上に重ねるパネルを返す。
     pub(crate) fn picker_overlay(
         &mut self,
+        window: &Window,
         view: Entity<Self>,
     ) -> Option<impl IntoElement + use<>> {
         let overlay = self.workspace.overlay()?;
@@ -30,7 +37,14 @@ impl GleditAppView {
         self.layout
             .scroll_picker_to(state.selected.unwrap_or(0), capacity, state.matched);
         let top = self.layout.picker_scroll_top;
-        let rows = self.workspace.picker_rows(top..top + capacity);
+        let mut rows = self.workspace.picker_rows(top..top + capacity);
+        // 定義の候補は、末尾のファイル名と行番号がパネルに収まるようにする。
+        if overlay == Overlay::DefinitionPicker {
+            let cell_width =
+                self.layout.cell_width * COMMAND_FONT_SIZE_PX / f32::from(self.layout.font_size);
+            let columns = row_columns(f32::from(window.viewport_size().width), cell_width);
+            rows = rows.into_iter().map(|row| fit_row(row, columns)).collect();
+        }
         let theme = &self.theme;
         let muted = theme.color(ThemeColor::GutterForeground);
 
@@ -72,7 +86,7 @@ impl GleditAppView {
                 .justify_center()
                 .items_start()
                 .pt(px(PANEL_TOP_PX))
-                .px_4()
+                .px(px(OVERLAY_PADDING_PX))
                 .child(panel),
         )
     }
@@ -93,6 +107,7 @@ fn header(overlay: Overlay, state: &PickerState, theme: &Theme) -> impl IntoElem
         Overlay::FilePicker => "Files",
         Overlay::BufferPicker => "Tabs",
         Overlay::GrepPicker => "Grep",
+        Overlay::DefinitionPicker => "Definitions",
     };
     let loading = if state.loading { "Loading…  " } else { "" };
     let truncated = if state.truncated { "Truncated  " } else { "" };
@@ -100,7 +115,7 @@ fn header(overlay: Overlay, state: &PickerState, theme: &Theme) -> impl IntoElem
         // Grepには絞り込み前の件数がない。
         Overlay::GrepPicker if state.filtering => "Searching…".to_string(),
         Overlay::GrepPicker => state.matched.to_string(),
-        Overlay::FilePicker | Overlay::BufferPicker => {
+        Overlay::FilePicker | Overlay::BufferPicker | Overlay::DefinitionPicker => {
             format!("{}/{}", state.matched, state.total)
         }
     };
@@ -146,7 +161,7 @@ fn row_element(row: PickerRow, theme: &Theme) -> impl IntoElement + use<> {
         .flex()
         .items_center()
         .h(px(ROW_HEIGHT_PX))
-        .px_3()
+        .px(px(ROW_PADDING_PX))
         .overflow_hidden()
         .whitespace_nowrap()
         .when(row.selected, |this| {
@@ -157,6 +172,31 @@ fn row_element(row: PickerRow, theme: &Theme) -> impl IntoElement + use<> {
                 .with_highlights(highlights.into_iter().map(|range| (range, style))),
         )
         .child(flags)
+}
+
+/// 幅 `window_width` のウィンドウで、候補の行に収まる表示列数。
+fn row_columns(window_width: f32, cell_width: f32) -> usize {
+    let panel = (window_width - 2.0 * OVERLAY_PADDING_PX).min(PANEL_WIDTH_PX);
+    let text = panel - 2.0 * (PANEL_BORDER_PX + ROW_PADDING_PX);
+    (text.max(0.0) / cell_width) as usize
+}
+
+/// `パス:行番号` の行を `columns` 表示列に収める。収まらない場合は前を省略して行番号を残し、
+/// 強調する文字の位置もずらす。
+fn fit_row(mut row: PickerRow, columns: usize) -> PickerRow {
+    let label = fit_path(&row.label, columns);
+    if label.starts_with('…') {
+        // `…` より後ろは元の末尾と同じ。省略した文字の強調は除き、残りを前へずらす。
+        let first_kept = row.label.chars().count() + 1 - label.chars().count();
+        row.highlights = row
+            .highlights
+            .into_iter()
+            .filter(|&position| position >= first_kept)
+            .map(|position| position - first_kept + 1)
+            .collect();
+    }
+    row.label = label;
+    row
 }
 
 /// 文字（`char`）の位置を、ハイライトに使うバイト範囲へ変換する。
@@ -170,4 +210,59 @@ fn highlight_ranges(label: &str, positions: &[usize]) -> Vec<Range<usize>> {
             Some(start..start + ch.len_utf8())
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(label: &str, highlights: &[usize]) -> PickerRow {
+        PickerRow {
+            label: label.to_string(),
+            highlights: highlights.to_vec(),
+            selected: false,
+            dirty: false,
+            external_conflict: false,
+            deleted: false,
+        }
+    }
+
+    #[test]
+    fn a_narrow_window_keeps_the_file_name_and_line_of_a_definition() {
+        let label =
+            "internal/infrastructure/persistence/repository/user_account_repository.go:1234";
+        // 幅400pxのウィンドウと、ピッカーの文字の1セルの幅。
+        let columns = row_columns(400.0, 7.2);
+
+        let fitted = fit_row(row(label, &[]), columns).label;
+
+        assert!(
+            fitted.chars().count() as f32 * 7.2 <= 400.0 - 58.0,
+            "{fitted}"
+        );
+        assert!(fitted.starts_with('…'), "{fitted}");
+        assert!(
+            fitted.ends_with("/user_account_repository.go:1234"),
+            "{fitted}"
+        );
+    }
+
+    #[test]
+    fn highlights_stay_on_the_same_characters_of_a_shortened_definition() {
+        for (label, columns, highlights, expected) in [
+            ("a_long_directory/name.go:1", 12, &[0, 17, 18][..], "na"),
+            // 全角の1文字を省略して、文字数が変わらない場合。
+            ("界abc", 4, &[0, 1][..], "a"),
+            ("short.go:1", 12, &[0, 6][..], "sg"),
+        ] {
+            let fitted = fit_row(row(label, highlights), columns);
+
+            let highlighted: String = fitted
+                .highlights
+                .iter()
+                .filter_map(|&index| fitted.label.chars().nth(index))
+                .collect();
+            assert_eq!(highlighted, expected, "{}", fitted.label);
+        }
+    }
 }

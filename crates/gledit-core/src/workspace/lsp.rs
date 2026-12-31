@@ -17,10 +17,13 @@ use crate::effect::{RequestId, WorkspaceEffect};
 use crate::file_io::FileFormat;
 use crate::language::{LanguageId, language_key_for_path};
 use crate::lsp::{
-    LspCommand, LspEvent, LspManager, LspNotice, LspServerId, LspServerKey, LspServerState,
-    ServerGeneration, SyncKind, file_uri, language_id,
+    Availability, LspCommand, LspEvent, LspManager, LspNotice, LspServerId, LspServerKey,
+    LspServerState, ReadyServer, ServerGeneration, SyncKind, file_uri, language_id,
 };
 use crate::{ByteOffset, DocumentId, DocumentRevision, TextSnapshot};
+
+const NO_LANGUAGE_SERVER: &str = "No language server for this buffer";
+pub(super) const LSP_NOT_READY: &str = "LSP: language server is not ready";
 
 #[derive(Debug, Default)]
 pub(super) struct LspState {
@@ -490,7 +493,34 @@ impl Workspace {
                 }
             }
             Some(LspNotice::Diagnostics(params)) => self.receive_diagnostics(params),
+            // リクエストを送るのは定義ジャンプだけ。
+            Some(LspNotice::Response { request, result }) => {
+                self.on_definition_response(request, result);
+            }
             None => {}
+        }
+    }
+
+    /// `document` についてのリクエストを送るサーバーと、文書のURI。送れない場合は、ステータス
+    /// バーに表示する理由を返す。
+    pub(super) fn lsp_request_target(
+        &self,
+        document: DocumentId,
+    ) -> Result<(ReadyServer, String), String> {
+        let Some(registered) = self.lsp.documents.get(&document) else {
+            return Err(NO_LANGUAGE_SERVER.to_string());
+        };
+        match registered
+            .key()
+            .map(|key| self.lsp.manager.availability(&key))
+        {
+            Some(Availability::Ready(server)) => registered
+                .opened
+                .as_ref()
+                .map(|opened| (server, opened.uri.clone()))
+                .ok_or_else(|| LSP_NOT_READY.to_string()),
+            Some(Availability::Failed(reason)) => Err(reason),
+            Some(Availability::Starting) | None => Err(LSP_NOT_READY.to_string()),
         }
     }
 
@@ -504,7 +534,7 @@ impl Workspace {
         self.sync_language_servers();
         let document = self.view().document_id();
         let message = match self.lsp.documents.get(&document) {
-            None => "No language server for this buffer".to_string(),
+            None => NO_LANGUAGE_SERVER.to_string(),
             Some(registered) => match registered
                 .key()
                 .and_then(|key| self.lsp.manager.restart(&key))

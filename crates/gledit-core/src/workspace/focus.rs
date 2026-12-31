@@ -23,6 +23,8 @@ pub enum Overlay {
     BufferPicker,
     /// プロジェクト内の全文検索（ADR-0019）。
     GrepPicker,
+    /// 定義ジャンプの候補の一覧（ADR-0024）。
+    DefinitionPicker,
 }
 
 /// 実際にキー入力とIMEを受け取る対象。`Overlay`、コマンドライン、ペインの順に優先する。

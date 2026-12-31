@@ -27,6 +27,8 @@ pub(super) struct PendingOpen {
     waiting: bool,
     /// ファイルがなければ、新しいファイルとして開かずに知らせる。
     must_exist: bool,
+    /// 読み込み結果の通知で、保存の失敗の表示を上書きしない。
+    keeps_save_error: bool,
     kind: OpenKind,
     /// 要求したペイン。
     pane: PaneId,
@@ -51,6 +53,7 @@ impl PendingOpen {
             interrupted: false,
             waiting: false,
             must_exist: false,
+            keeps_save_error: false,
             kind: OpenKind::Normal,
             pane,
             placeholder: None,
@@ -120,6 +123,21 @@ impl Workspace {
         }
     }
 
+    /// 定義ジャンプの移動先を開く。応答を待った移動は利用者の操作ではないため、保存の失敗の
+    /// 表示を消さない。サーバーが知るファイルがなくなっていても、空の新しいファイルとして
+    /// 開かない。
+    pub(super) fn open_definition(&mut self, path: &Path, position: TargetPosition) {
+        if !self.showing_save_error {
+            self.clear_status();
+        }
+        let path = self.resolve_path(path);
+        self.open_resolved(path, Some(position), None);
+        if let Some(open) = &mut self.pending_open {
+            open.must_exist = true;
+            open.keeps_save_error = true;
+        }
+    }
+
     /// 起動引数で指定されたファイルを開く。その親ディレクトリは、ファイル名検索のルートになる
     /// （ADR-0011）。
     pub fn open_launch_file(&mut self, path: &Path, line: Option<usize>, column: Option<usize>) {
@@ -172,13 +190,14 @@ impl Workspace {
             self.launch_file_directory = first.parent().map(Path::to_path_buf);
         }
         self.cancel_waiting_quit();
+        self.cancel_definition();
         self.external_opens.interrupted = false;
         self.external_opens.paths.extend(files);
         self.start_external_open();
     }
 
     /// 本文を表示するNormalモードで、入力途中の操作がないか。
-    fn is_idle(&self) -> bool {
+    pub(super) fn is_idle(&self) -> bool {
         self.vim.mode() == VimMode::Normal
             && !self.vim.has_pending()
             && self.overlay().is_none()
@@ -260,7 +279,8 @@ impl Workspace {
         position: Option<TargetPosition>,
         discard: Option<(DocumentId, DocumentRevision)>,
     ) {
-        // 後から開いたファイルを優先するため、読み込み中の要求は破棄する。
+        // 後から開いたファイルを優先するため、読み込み中の要求と定義の要求は破棄する。
+        self.cancel_definition();
         self.pending_open = None;
         if let Some(document) = self.find_document(&path) {
             let from = self.current_place();
@@ -441,6 +461,16 @@ impl Workspace {
         let Some(open) = self.pending_open.take_if(|open| open.request == request) else {
             return;
         };
+        let save_error =
+            (open.keeps_save_error && self.showing_save_error).then(|| self.status_message.clone());
+        self.apply_loaded(open, canonical_path, result);
+        if let Some(message) = save_error {
+            self.status_message = message;
+        }
+    }
+
+    /// `open` の読み込み結果を反映する。
+    fn apply_loaded(&mut self, open: PendingOpen, canonical_path: PathBuf, result: LoadResult) {
         // 切り替えると入力途中のキー列は破棄され、残りのキーが別の文書を操作する。ピッカーや
         // Gitビューを開いている間も、背後の表示は切り替えない。要求したペインから移っていれば、
         // そのペインの後ろのタブで開く。

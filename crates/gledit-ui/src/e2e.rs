@@ -595,7 +595,7 @@ fn rendered(view: &GleditAppView, line: usize) -> &RenderedLine {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 25] = [
+    let cases: [(&str, fn()); 26] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -667,6 +667,7 @@ pub fn run_all() {
             "e2e_language_server_runs_with_the_app",
             e2e_language_server_runs_with_the_app,
         ),
+        ("e2e_go_to_definition", e2e_go_to_definition),
         ("e2e_project_grep_picker", e2e_project_grep_picker),
         (
             "e2e_received_urls_open_in_order",
@@ -1580,6 +1581,116 @@ fn e2e_language_server_runs_with_the_app() {
         order.iter().all(Option::is_some) && order.is_sorted(),
         "{order:?}: {received}"
     );
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// `gd` の応答が移動と候補の一覧の描画に反映され、応答がなければ時間切れを知らせる。
+fn e2e_go_to_definition() {
+    let temp = std::env::temp_dir().join(format!("gledit_e2e_definition_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).expect("create temp project");
+    let temp = temp.canonicalize().expect("canonical temp project");
+    std::fs::write(
+        temp.join("main.go"),
+        "package main\n\nfunc main() { helper() }\n",
+    )
+    .expect("write main.go");
+    std::fs::write(
+        temp.join("helper.go"),
+        "package main\n\n/* 😀 */ func helper() {}\n",
+    )
+    .expect("write helper.go");
+    let mock = temp.join("mock_server.sh");
+    let log = temp.join("received.log");
+    let definition = temp.join("received.log.definition");
+    std::fs::write(&mock, include_str!("lsp/mock_server.sh")).expect("write the mock server");
+    let location = |name: &str, line: usize, character: usize| {
+        let position = format!(r#"{{"line":{line},"character":{character}}}"#);
+        format!(
+            r#"{{"uri":"{}","range":{{"start":{position},"end":{position}}}}}"#,
+            file_uri(&temp.join(name))
+        )
+    };
+
+    let mut workspace = Workspace::new_in_directory(&temp);
+    workspace.load_startup_config(Ok(Some(format!(
+        "[languages.go]\nlsp = {{ program = 'sh', args = ['{}', '{}'] }}\n",
+        mock.display(),
+        log.display()
+    ))));
+    workspace.open_path(&temp.join("main.go"), Some(3), Some(15));
+    let mut harness = E2eHarness::launch(workspace, true, 640.0, 300.0, None);
+    harness.cx.allow_parking();
+    // サーバーの出力は別のスレッドから届くため、実時間で待つ。要求が時間切れにならないように、
+    // 時計はイベントを分けて反映する待ち時間だけ進める。
+    let wait_until = |harness: &mut E2eHarness, done: &dyn Fn(&E2eHarness) -> bool| {
+        for _ in 0..1000 {
+            if done(harness) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            harness.cx.advance_clock(crate::LSP_EVENT_YIELD);
+            harness.settle();
+        }
+        panic!("the language server did not answer: {}", harness.status());
+    };
+    let active_file = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            let file = view.workspace.file().expect("a file is open");
+            file.path
+                .file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .into_owned()
+        })
+    };
+    let overlay = |harness: &E2eHarness| {
+        harness
+            .cx
+            .read_entity(&harness.view, |view, _| view.workspace.overlay())
+    };
+    let gd = |harness: &mut E2eHarness| {
+        harness.press_key("g", Some("g"), Modifiers::none());
+        harness.press_key("d", Some("d"), Modifiers::none());
+    };
+    wait_until(&mut harness, &|harness| {
+        harness.status() == "sh: mock warning"
+    });
+
+    std::fs::write(&definition, location("helper.go", 2, 14)).expect("write the definition");
+    gd(&mut harness);
+    wait_until(&mut harness, &|harness| active_file(harness) == "helper.go");
+    let helper = "/* 😀 */ func ".len();
+    assert_eq!(harness.cursor(), (2, helper));
+    harness.press_key("o", None, Modifiers::control());
+    assert_eq!(active_file(&harness), "main.go");
+    assert_eq!(harness.cursor(), (2, 14));
+
+    let both = format!(
+        "[{},{}]",
+        location("main.go", 0, 8),
+        location("helper.go", 2, 14)
+    );
+    std::fs::write(&definition, both).expect("write the definitions");
+    gd(&mut harness);
+    wait_until(&mut harness, &|harness| {
+        overlay(harness) == Some(Overlay::DefinitionPicker)
+    });
+    harness.capture("32_definition_picker");
+    // 応答で開いた検索欄へ、IMEを経由して入力できる。
+    harness.type_text("help");
+    harness.press_key("enter", None, Modifiers::none());
+    assert_eq!(overlay(&harness), None);
+    assert_eq!(active_file(&harness), "helper.go");
+    assert_eq!(harness.cursor(), (2, helper));
+
+    std::fs::write(&definition, "silent").expect("write the definition");
+    gd(&mut harness);
+    assert_eq!(harness.status(), "");
+    harness.cx.advance_clock(crate::LSP_REQUEST_TIMEOUT);
+    harness.settle();
+    assert_eq!(harness.status(), "LSP: definition timed out");
 
     let _ = std::fs::remove_dir_all(&temp);
 }

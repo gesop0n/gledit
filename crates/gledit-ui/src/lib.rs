@@ -64,6 +64,8 @@ const SYNTAX_DEBOUNCE: Duration = Duration::from_millis(40);
 const GREP_DEBOUNCE: Duration = Duration::from_millis(100);
 /// 連続する編集の間は、言語サーバーへ変更を送らないための待ち時間（ADR-0022）。
 const LSP_SYNC_DEBOUNCE: Duration = Duration::from_millis(80);
+/// 言語サーバーへのリクエストの応答を待つ時間の上限（ADR-0024）。
+const LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct GleditAppView {
     focus_handle: FocusHandle,
@@ -214,6 +216,7 @@ impl GleditAppView {
                 WorkspaceEffect::ParseSyntax { debounce: true, .. } => Some(SYNTAX_DEBOUNCE),
                 WorkspaceEffect::GrepProject { .. } => Some(GREP_DEBOUNCE),
                 WorkspaceEffect::ScheduleLspSync { .. } => Some(LSP_SYNC_DEBOUNCE),
+                WorkspaceEffect::ScheduleLspRequestTimeout { .. } => Some(LSP_REQUEST_TIMEOUT),
                 _ => None,
             };
             let executor = cx.background_executor().clone();
@@ -255,6 +258,8 @@ impl GleditAppView {
             // Gitビューを閉じた後の結果は、次に開いたときの表示に使う。
             TaskSlot::GitStatus | TaskSlot::GitDiff => true,
             TaskSlot::LoadConfig => true,
+            // 取り消した要求の知らせは、Workspaceが無視する。
+            TaskSlot::LspRequestTimeout => true,
             TaskSlot::DocumentDiff(document)
             | TaskSlot::LspRoot(document)
             | TaskSlot::LspSync(document)
@@ -265,21 +270,46 @@ impl GleditAppView {
         });
     }
 
-    /// 言語サーバーからのイベントを反映する。本文は変わらないため、表示はステータスメッセージが
-    /// 変わった場合だけ更新する。IMEの変換を妨げないように、テキスト入力の通知はしない。
+    /// 言語サーバーからのイベントを反映する。
     fn apply_lsp_events(&mut self, events: Vec<LspEvent>, window: &Window, cx: &mut Context<Self>) {
-        let status = self.workspace.status_message().map(str::to_string);
-        for event in events {
-            if let Some(lsp) = &mut self.lsp {
-                lsp.host.release_exited(&event);
+        self.apply_background(window, cx, |this| {
+            for event in events {
+                if let Some(lsp) = &mut this.lsp {
+                    lsp.host.release_exited(&event);
+                }
+                this.workspace.handle_event(WorkspaceEvent::Lsp(event));
             }
-            self.workspace.handle_event(WorkspaceEvent::Lsp(event));
-        }
-        self.dispatch_effects(window, cx);
+        });
         if self.closing && !self.workspace.has_running_language_servers() {
             cx.quit();
         }
-        if self.workspace.status_message() != status.as_deref() {
+    }
+
+    /// 利用者の操作を待たずに届く結果を反映する。定義ジャンプの応答を除いて本文の表示は
+    /// 変わらないため、表示が変わった場合だけ更新する。IMEの変換を妨げないように、テキスト
+    /// 入力の通知は、入力先かカーソルが変わった場合だけにする。
+    fn apply_background(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut Self),
+    ) {
+        let place = |workspace: &Workspace| {
+            (
+                workspace.overlay(),
+                workspace.active_view_id(),
+                workspace.view().selection(),
+            )
+        };
+        let before = place(&self.workspace);
+        let status = self.workspace.status_message().map(str::to_string);
+        apply(self);
+        self.dispatch_effects(window, cx);
+        if place(&self.workspace) != before {
+            self.sync_scroll();
+            window.notify_text_input_changed(&self.focus_handle);
+            cx.notify();
+        } else if self.workspace.status_message() != status.as_deref() {
             cx.notify();
         }
     }
@@ -342,9 +372,11 @@ impl GleditAppView {
     fn apply_event(&mut self, event: WorkspaceEvent, window: &mut Window, cx: &mut Context<Self>) {
         // 言語サーバーへ送るだけで表示は変わらない。IMEの変換を妨げないように、テキスト入力の
         // 通知もしない。
-        if matches!(event, WorkspaceEvent::LspSyncDue { .. }) {
-            self.workspace.handle_event(event);
-            self.dispatch_effects(window, cx);
+        if matches!(
+            event,
+            WorkspaceEvent::LspSyncDue { .. } | WorkspaceEvent::LspRequestTimedOut { .. }
+        ) {
+            self.apply_background(window, cx, |this| this.workspace.handle_event(event));
             return;
         }
         self.workspace.handle_event(event);
@@ -744,7 +776,7 @@ impl EntityInputHandler for GleditAppView {
 }
 
 impl Render for GleditAppView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.closing {
             return self.closing_view();
         }
@@ -817,7 +849,7 @@ impl Render for GleditAppView {
             EditorCanvasElement { view: cx.entity() }.into_any_element()
         };
 
-        let picker = self.picker_overlay(cx.entity());
+        let picker = self.picker_overlay(window, cx.entity());
 
         div()
             .flex()

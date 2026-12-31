@@ -152,6 +152,7 @@ impl Editor<'_> {
             | EditorCommand::JumpForward
             | EditorCommand::MoveToPane(_)
             | EditorCommand::NextPane
+            | EditorCommand::GoToDefinition
             | EditorCommand::EnterSearch { .. }
             | EditorCommand::ConfirmSearch { .. }
             | EditorCommand::SearchNext { .. }
