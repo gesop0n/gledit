@@ -1,4 +1,5 @@
 mod canvas;
+mod config_file;
 #[cfg(feature = "e2e")]
 pub mod e2e;
 mod formatter;
@@ -13,24 +14,23 @@ use std::ops::Range;
 use std::time::Duration;
 
 use gledit_core::{
-    CommandLineKind, CursorStyle, KeyCode, KeyEvent, KeyModifiers, LaunchTarget, RequestId,
-    SearchDirection, TaskSlot, TextStyleKind, VimMode, VimOutcome, Workspace, WorkspaceEffect,
-    WorkspaceEvent, formatter_input, parse_launch_args,
+    CommandLineKind, CursorStyle, DEFAULT_FONT_FAMILY, KeyCode, KeyEvent, KeyModifiers,
+    LaunchTarget, RequestId, SearchDirection, TaskSlot, TextStyleKind, ThemeColor, ThemeConfig,
+    VimMode, VimOutcome, Workspace, WorkspaceEffect, WorkspaceEvent, formatter_input,
+    parse_launch_args,
 };
 use gpui::{
     App, Bounds, Canvas, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle,
     Focusable, Font, Hsla, KeyBinding, KeyDownEvent, Pixels, QuitMode, ScrollEvent, ShapedLine,
     SharedString, Subscription, Task, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WindowBounds, WindowOptions, actions, canvas, div, fill, point, prelude::*, px, rgb, size,
+    WindowBounds, WindowOptions, actions, canvas, div, fill, point, prelude::*, px, size,
 };
 use gpui_platform::application;
 
 use crate::canvas::EditorCanvasElement;
 use crate::git_view::{GitViewElement, GitViewLayout};
-use crate::layout::{EditorLayout, FONT_SIZE_PX, InputLine, LINE_HEIGHT_PX};
-use crate::theme::{
-    BG_COLOR, GUTTER_FG_COLOR, MODE_LABEL_FG_COLOR, STATUS_BG_COLOR, TEXT_COLOR, mono_font,
-};
+use crate::layout::{EditorLayout, InputLine};
+use crate::theme::Theme;
 
 // OS-level application shortcuts only (ADR-0006). All Vim grammar lives in `gledit-core`.
 actions!(gledit, [Quit, Save, CopySelection, Paste, OpenFilePicker]);
@@ -48,6 +48,9 @@ struct GleditAppView {
     workspace: Workspace,
     layout: EditorLayout,
     git_layout: GitViewLayout,
+    theme: Theme,
+    /// `theme` と `layout` に反映した設定の番号。
+    applied_config_revision: u64,
     /// 置き換え可能な外部処理の、実行中のタスク。破棄するとキャンセルされる。
     tasks: HashMap<TaskSlot, (RequestId, Task<()>)>,
     _activation_sub: Subscription,
@@ -76,28 +79,64 @@ impl GleditAppView {
                 .unwrap_or(true)
         });
 
-        let mut layout = EditorLayout::default();
-        // 横スクロールの位置と描画の位置をそろえるため、1セルの幅はフォントから実測する。
-        let font_id = window.text_system().resolve_font(&mono_font());
-        match window.text_system().em_advance(font_id, px(FONT_SIZE_PX)) {
-            Ok(advance) => layout.cell_width = advance.into(),
-            Err(err) => eprintln!("gle: failed to measure the font: {err:#}"),
-        }
-
         let mut view = Self {
             focus_handle,
             workspace,
-            layout,
+            layout: EditorLayout::default(),
             git_layout: GitViewLayout::default(),
+            theme: Theme::new(&ThemeConfig::default()),
+            applied_config_revision: 0,
             tasks: HashMap::new(),
             _activation_sub: activation_sub,
         };
+        view.apply_appearance(window);
         // 起動前の内容を、起動後の削除より後のコピーとして扱わないように、ここで一度読む。
         view.sync_clipboard(cx);
         // 起動引数で指定したファイルを読み込む。
         view.dispatch_effects(window, cx);
         view.sync_scroll();
         view
+    }
+
+    /// 設定のテーマとフォントを描画へ反映し、1セルの幅をフォントから測り直す（ADR-0018）。
+    /// フォントか寸法が変わった場合は `true` を返す。
+    fn apply_appearance(&mut self, window: &Window) -> bool {
+        self.applied_config_revision = self.workspace.config_revision();
+        let config = self.workspace.config();
+        self.theme = Theme::new(&config.theme);
+        let (font_size, line_height) = (config.editor.font_size, config.editor.line_height);
+        let requested = config.editor.font_family.clone();
+        let family =
+            usable_font_family(window, &requested, px(font_size)).unwrap_or_else(|problem| {
+                self.workspace.add_config_warning(&format!(
+                    "font \"{requested}\" {problem}; using {DEFAULT_FONT_FAMILY}"
+                ));
+                DEFAULT_FONT_FAMILY.to_string()
+            });
+        let font = layout::font(family);
+        // 横スクロールの位置と描画の位置をそろえるため、1セルの幅はフォントから実測する。
+        let font_id = window.text_system().resolve_font(&font);
+        let cell_width = match window.text_system().em_advance(font_id, px(font_size)) {
+            Ok(advance) => advance.into(),
+            Err(err) => {
+                eprintln!("gle: failed to measure the font: {err:#}");
+                self.layout.cell_width
+            }
+        };
+        self.layout
+            .set_metrics(font, font_size, line_height, cell_width)
+    }
+
+    /// 新しい設定が反映されていれば見た目を作り直す。フォントか寸法が変わった場合は、表示して
+    /// いたカーソルを表示し続け、横スクロール位置を内容の幅に収める。配色だけの変更では、
+    /// スクロール位置を動かさない。
+    fn sync_appearance(&mut self, window: &Window) {
+        if self.applied_config_revision == self.workspace.config_revision() {
+            return;
+        }
+        if self.apply_appearance(window) {
+            self.workspace.refit_views();
+        }
     }
 
     /// Workspaceが要求した外部処理をバックグラウンドで実行し、結果をUIスレッドで反映する
@@ -158,6 +197,7 @@ impl GleditAppView {
             TaskSlot::FileFilter => self.workspace.overlay().is_some(),
             // Gitビューを閉じた後の結果は、次に開いたときの表示に使う。
             TaskSlot::GitStatus | TaskSlot::GitDiff => true,
+            TaskSlot::LoadConfig => true,
             TaskSlot::DocumentDiff(document)
             | TaskSlot::Reload(document)
             | TaskSlot::ExternalCheck(document)
@@ -179,6 +219,7 @@ impl GleditAppView {
 
     fn apply_event(&mut self, event: WorkspaceEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace.handle_event(event);
+        self.sync_appearance(window);
         self.dispatch_effects(window, cx);
         if self.workspace.should_quit() {
             cx.quit();
@@ -197,15 +238,15 @@ impl GleditAppView {
                 .flex()
                 .h(px(TAB_BAR_HEIGHT_PX))
                 .overflow_hidden()
-                .bg(rgb(STATUS_BG_COLOR))
+                .bg(self.theme.color(ThemeColor::StatusBackground))
                 .text_xs()
                 .children(tabs.into_iter().map(|tab| {
                     let dirty_flag = if tab.dirty { " [+]" } else { "" };
                     let disk_flag = disk_flag(tab.external_conflict, tab.deleted);
-                    let (bg, fg) = if tab.active {
-                        (BG_COLOR, TEXT_COLOR)
+                    let fg = if tab.active {
+                        ThemeColor::Text
                     } else {
-                        (STATUS_BG_COLOR, GUTTER_FG_COLOR)
+                        ThemeColor::GutterForeground
                     };
                     div()
                         .flex()
@@ -214,8 +255,12 @@ impl GleditAppView {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .px_3()
-                        .bg(rgb(bg))
-                        .text_color(rgb(fg))
+                        // 非アクティブなタブはタブ一覧の背景のままにする。重ねて塗ると、透過する色が
+                        // 濃くなる。
+                        .when(tab.active, |this| {
+                            this.bg(self.theme.color(ThemeColor::Background))
+                        })
+                        .text_color(self.theme.color(fg))
                         .child(format!("{}{dirty_flag}{disk_flag}", tab.title))
                 }))
         })
@@ -336,7 +381,7 @@ impl GleditAppView {
             return;
         }
         // Mouse wheel scrolls the viewport for reading without moving the Vim cursor (ADR-0006).
-        let delta = event.delta.pixel_delta(px(LINE_HEIGHT_PX));
+        let delta = event.delta.pixel_delta(self.layout.line_height());
         let (x, y): (f32, f32) = (delta.x.into(), delta.y.into());
         // トラックパッドの縦の操作に混じる横の移動で本文がずれないように、大きい方の軸だけを使う。
         let (lines, columns) = if x.abs() > y.abs() {
@@ -499,8 +544,8 @@ impl Render for GleditAppView {
         let mode = self.workspace.vim().mode();
         let git_focus = self.workspace.git_view().map(|state| state.focus);
         let (mode_label, mode_bg) = git_focus
-            .and_then(theme::pane_badge)
-            .unwrap_or_else(|| theme::mode_badge(mode));
+            .and_then(|focus| self.theme.pane_badge(focus))
+            .unwrap_or_else(|| self.theme.mode_badge(mode));
         let git_labels = self.git_status_labels();
 
         let file_label = match (self.workspace.file(), self.workspace.working_directory()) {
@@ -537,20 +582,24 @@ impl Render for GleditAppView {
                 format!("Ln {}, Col {}  |  {eol_label}", pt.line + 1, disp_col.0 + 1),
             )
         });
+        // 長いパスや警告で折り返したり右端の表示が押し出されたりしないように、収まらない分は
+        // 切る。
+        let single_line = |text: String| {
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(text)
+                .into_any_element()
+        };
         let center = if mode == VimMode::Command {
             input_line_element(cx.entity(), InputField::CommandLine)
                 .flex_1()
                 .into_any_element()
         } else if let Some(msg) = self.workspace.status_message() {
-            msg.to_string().into_any_element()
+            single_line(msg.to_string())
         } else {
-            // 長いパスで右端の表示が押し出されないように、収まらない分は切る。
-            div()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(location)
-                .into_any_element()
+            single_line(location)
         };
         let content = if git_focus.is_some() {
             GitViewElement { view: cx.entity() }.into_any_element()
@@ -564,7 +613,7 @@ impl Render for GleditAppView {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(BG_COLOR))
+            .bg(self.theme.color(ThemeColor::Background))
             .key_context("Gledit")
             .track_focus(&self.focus_handle(cx))
             .on_action(cx.listener(Self::on_quit))
@@ -591,9 +640,9 @@ impl Render for GleditAppView {
                     .justify_between()
                     .h(px(26.0))
                     .px_3()
-                    .bg(rgb(STATUS_BG_COLOR))
+                    .bg(self.theme.color(ThemeColor::StatusBackground))
                     .text_xs()
-                    .text_color(rgb(TEXT_COLOR))
+                    .text_color(self.theme.color(ThemeColor::Text))
                     .child(
                         div()
                             .flex()
@@ -607,7 +656,7 @@ impl Render for GleditAppView {
                                     .py(px(2.0))
                                     .rounded_sm()
                                     .bg(mode_bg)
-                                    .text_color(rgb(MODE_LABEL_FG_COLOR))
+                                    .text_color(self.theme.color(ThemeColor::ModeForeground))
                                     .child(mode_label),
                             )
                             .child(center),
@@ -618,10 +667,15 @@ impl Render for GleditAppView {
 }
 
 /// Text runs for a line of `len` bytes with the `preedit` bytes underlined.
-fn text_runs(len: usize, preedit: Option<Range<usize>>, font: &Font) -> Vec<TextRun> {
-    let base_color = Hsla::from(theme::text_color(TextStyleKind::Default));
+fn text_runs(
+    len: usize,
+    preedit: Option<Range<usize>>,
+    font: &Font,
+    theme: &Theme,
+) -> Vec<TextRun> {
+    let base_color = Hsla::from(theme.text_color(TextStyleKind::Default));
     let preedit = preedit.unwrap_or(len..len);
-    let marked_color = Hsla::from(theme::text_color(TextStyleKind::Composition));
+    let marked_color = Hsla::from(theme.text_color(TextStyleKind::Composition));
     let marked = TextRun {
         underline: Some(UnderlineStyle {
             color: Some(marked_color),
@@ -667,7 +721,8 @@ fn input_line_element(
     let prepaint_view = view.clone();
     canvas(
         move |_bounds, window, cx| {
-            let workspace = &prepaint_view.read(cx).workspace;
+            let view = prepaint_view.read(cx);
+            let workspace = &view.workspace;
             let prompt = field.prompt(workspace);
             let (content, preedit, cursor) = match field {
                 InputField::CommandLine => {
@@ -689,7 +744,7 @@ fn input_line_element(
             };
             let text = format!("{prompt}{content}");
             let preedit = preedit.map(|r| prompt.len() + r.start..prompt.len() + r.end);
-            let runs = text_runs(text.len(), preedit, &mono_font());
+            let runs = text_runs(text.len(), preedit, &view.layout.font, &view.theme);
             let shaped = window.text_system().shape_line(
                 SharedString::from(text),
                 px(COMMAND_FONT_SIZE_PX),
@@ -711,9 +766,10 @@ fn input_line_element(
                 eprintln!("gle: input line paint error: {err:#}");
             }
             let x = bounds.left() + shaped.x_for_index(cursor);
+            let cursor_color = view.read(cx).theme.cursor_color(CursorStyle::Bar);
             window.paint_quad(fill(
                 Bounds::new(point(x, bounds.top()), size(px(2.0), line_height)),
-                theme::cursor_color(CursorStyle::Bar),
+                cursor_color,
             ));
             view.update(cx, |view, _| {
                 let line = InputLine {
@@ -732,8 +788,53 @@ fn input_line_element(
     .h(px(COMMAND_LINE_HEIGHT_PX))
 }
 
-/// タブ名とステータスバーに付ける、ディスクとの食い違いの表示。
-/// 外部処理を実行する。子プロセスを起動する整形と `git` はここで、それ以外はコアが実行する。
+/// `family` を、本文に使えるフォントの名前にする。使えない場合は理由を返す。
+fn usable_font_family(
+    window: &Window,
+    family: &str,
+    font_size: Pixels,
+) -> Result<String, &'static str> {
+    let name = installed_font_family(window, family).ok_or("is not installed")?;
+    // 本文は固定幅のセルに描画するため（ADR-0012）、送り幅がそろわないフォントは使えない。
+    if name != DEFAULT_FONT_FAMILY && !is_monospace(window, &layout::font(name.clone()), font_size)
+    {
+        return Err("is not monospace");
+    }
+    Ok(name)
+}
+
+/// 幅の広い文字、狭い文字、空白の送り幅がそろうか。
+fn is_monospace(window: &Window, font: &Font, font_size: Pixels) -> bool {
+    let text_system = window.text_system();
+    let font_id = text_system.resolve_font(font);
+    let advance = |ch| {
+        text_system
+            .advance(font_id, font_size, ch)
+            .map(|advance| f32::from(advance.width))
+    };
+    let (Ok(wide), Ok(narrow), Ok(space)) = (advance('m'), advance('i'), advance(' ')) else {
+        return false;
+    };
+    // 丸めによる差は許す。
+    (wide - narrow).abs() < 0.5 && (wide - space).abs() < 0.5
+}
+
+/// `family` を、インストールされているフォントの名前にする。大文字と小文字の違いは許す。
+/// ない場合は `None`。
+fn installed_font_family(window: &Window, family: &str) -> Option<String> {
+    // 一覧の取得には時間がかかるため、既定のフォントと、GPUIが別名として扱う名前は調べない。
+    if family == DEFAULT_FONT_FAMILY || family.starts_with('.') {
+        return Some(family.to_string());
+    }
+    window
+        .text_system()
+        .all_font_names()
+        .into_iter()
+        .find(|name| name.eq_ignore_ascii_case(family))
+}
+
+/// 外部処理を実行する。子プロセスを起動する整形と `git`、設定ファイルの読み込みはここで、
+/// それ以外はコアが実行する。
 fn run_effect(effect: WorkspaceEffect) -> Option<WorkspaceEvent> {
     match effect {
         WorkspaceEffect::FormatDocument {
@@ -746,7 +847,7 @@ fn run_effect(effect: WorkspaceEffect) -> Option<WorkspaceEvent> {
             request,
             document,
             revision,
-            result: formatter::run(spec, &formatter_input(&snapshot)),
+            result: formatter::run(&spec, &formatter_input(&snapshot)),
         }),
         WorkspaceEffect::LoadGitStatus {
             request,
@@ -776,10 +877,15 @@ fn run_effect(effect: WorkspaceEffect) -> Option<WorkspaceEvent> {
             result: git::load_line_marks(&root, &path),
             path,
         }),
+        WorkspaceEffect::LoadConfig { request, path } => Some(WorkspaceEvent::ConfigLoaded {
+            request,
+            result: config_file::read(&path),
+        }),
         effect => effect.run(),
     }
 }
 
+/// タブ名とステータスバーに付ける、ディスクとの食い違いの表示。
 fn disk_flag(external_conflict: bool, deleted: bool) -> &'static str {
     if deleted {
         " [DELETED]"
@@ -863,6 +969,8 @@ pub fn run() {
     if let Ok(directory) = std::env::current_dir() {
         workspace.set_initial_directory(directory);
     }
+    // 既定の見た目で一度描画しないように、ウィンドウを開く前に読み込む。
+    config_file::load_at_startup(&mut workspace, config_file::path_from_env());
 
     // Each process has one window (ADR-0007), so closing it ends the process. macOS keeps an app
     // running without windows unless it is told otherwise.

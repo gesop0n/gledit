@@ -139,6 +139,29 @@ fn an_unchanged_result_does_not_modify_the_document() {
 }
 
 #[test]
+fn an_empty_result_does_not_erase_a_buffer_with_content() {
+    let (_dir, _path, mut ws) = go_file("x:=1\n");
+
+    for output in ["", "\n", "  \r\n"] {
+        format_as(&mut ws, output);
+
+        assert_eq!(text(&ws), "x:=1", "{output:?}");
+        assert_eq!(status(&ws), "Formatter returned empty output", "{output:?}");
+        assert!(!ws.document().is_dirty(), "{output:?}");
+    }
+}
+
+#[test]
+fn a_blank_buffer_accepts_an_empty_result() {
+    let (_dir, _path, mut ws) = go_file("  \n\n");
+
+    format_as(&mut ws, "");
+
+    assert_eq!(text(&ws), "");
+    assert_eq!(status(&ws), "Formatted");
+}
+
+#[test]
 fn a_formatter_error_keeps_the_document_and_is_reported() {
     let (_dir, _path, mut ws) = go_file("func (\n");
 

@@ -1,6 +1,7 @@
-//! 言語の定義と、ファイル名から言語を引く [`LanguageRegistry`]（ADR-0015）。
+//! ファイル名から言語を引く [`language_key_for_path`] と、言語の定義を持つ
+//! [`LanguageRegistry`]（ADR-0015、ADR-0018）。
 //!
-//! 言語ごとの文法、拡張子、ハイライトクエリは [`LanguageDefinition`] にまとめる。外部の文法や
+//! 言語ごとの文法とハイライトクエリは [`LanguageDefinition`] にまとめる。外部の文法や
 //! `highlights.scm` を追加する場合は、定義を作って登録する。
 
 use std::path::Path;
@@ -9,6 +10,50 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use tree_sitter::{Language, Query, QueryError};
 
 use crate::render::TokenKind;
+
+/// 言語キーと、そのファイル名、拡張子。インデント、フォーマッタ、LSP、構文ハイライト、
+/// 括弧の対応は、このキーで言語を引く。
+const LANGUAGE_FILES: &[(&str, &[&str], &[&str])] = &[
+    ("go", &[], &["go"]),
+    (
+        "cpp",
+        &[],
+        &["cpp", "cc", "cxx", "hpp", "hh", "hxx", "h", "c"],
+    ),
+    ("rust", &[], &["rs"]),
+    ("nix", &[], &["nix"]),
+    ("json", &[], &["json"]),
+    ("toml", &["Cargo.lock", "poetry.lock", "uv.lock"], &["toml"]),
+    ("makefile", &["Makefile", "makefile", "GNUmakefile"], &[]),
+    ("yaml", &[], &["yaml", "yml"]),
+    ("markdown", &[], &["md"]),
+    ("javascript", &[], &["js", "jsx"]),
+    ("typescript", &[], &["ts", "tsx"]),
+    ("java", &[], &["java"]),
+];
+
+/// `path` の言語キー。ファイル名が一致する言語を優先し、次に拡張子で選ぶ。対応する言語が
+/// なければ `None`。
+pub fn language_key_for_path(path: &Path) -> Option<&'static str> {
+    let name = path.file_name().and_then(|name| name.to_str());
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    let listed =
+        |list: &[&str], value: Option<&str>| value.is_some_and(|value| list.contains(&value));
+    LANGUAGE_FILES
+        .iter()
+        .find(|(_, names, _)| listed(names, name))
+        .or_else(|| {
+            LANGUAGE_FILES
+                .iter()
+                .find(|(_, _, extensions)| listed(extensions, extension))
+        })
+        .map(|&(key, _, _)| key)
+}
+
+/// 言語キーとして使える名前か。
+pub(crate) fn is_language_key(key: &str) -> bool {
+    LANGUAGE_FILES.iter().any(|&(known, _, _)| known == key)
+}
 
 /// 言語の識別子。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -37,8 +82,6 @@ pub struct HighlightQuery {
 #[derive(Debug)]
 pub struct LanguageDefinition {
     id: LanguageId,
-    extensions: Vec<String>,
-    file_names: Vec<String>,
     grammar: Language,
     query_source: String,
     /// クエリのコンパイルは、使う言語だけ最初の1回に実行する。
@@ -46,19 +89,10 @@ pub struct LanguageDefinition {
 }
 
 impl LanguageDefinition {
-    /// `queries` は順に連結して1つのクエリにする。
-    fn new(
-        id: &str,
-        extensions: &[&str],
-        file_names: &[&str],
-        grammar: Language,
-        queries: &[&str],
-    ) -> Self {
-        let owned = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+    /// `id` は言語キー。`queries` は順に連結して1つのクエリにする。
+    fn new(id: &str, grammar: Language, queries: &[&str]) -> Self {
         Self {
             id: LanguageId::new(id),
-            extensions: owned(extensions),
-            file_names: owned(file_names),
             grammar,
             query_source: queries.join("\n"),
             query: OnceLock::new(),
@@ -139,19 +173,12 @@ impl LanguageRegistry {
         BUILTIN.clone()
     }
 
-    /// ファイル名が一致する言語を優先し、次に拡張子で選ぶ。対応する言語がなければ `None`。
+    /// [`language_key_for_path`] の言語の定義。文法を持たない言語では `None`。
     pub fn language_for_path(&self, path: &Path) -> Option<Arc<LanguageDefinition>> {
-        let name = path.file_name()?.to_str()?;
-        let extension = path.extension().and_then(|extension| extension.to_str());
+        let key = language_key_for_path(path)?;
         self.languages
             .iter()
-            .find(|language| language.file_names.iter().any(|known| known == name))
-            .or_else(|| {
-                let extension = extension?;
-                self.languages
-                    .iter()
-                    .find(|language| language.extensions.iter().any(|known| known == extension))
-            })
+            .find(|language| language.id.as_str() == key)
             .cloned()
     }
 }
@@ -170,16 +197,12 @@ fn builtin_languages() -> Vec<LanguageDefinition> {
     vec![
         LanguageDefinition::new(
             "go",
-            &["go"],
-            &[],
             tree_sitter_go::LANGUAGE.into(),
             &[tree_sitter_go::HIGHLIGHTS_QUERY],
         ),
         // C++の文法はCを含むため、CのクエリにC++固有のクエリを追加してCも色付けする。
         LanguageDefinition::new(
             "cpp",
-            &["cpp", "cc", "cxx", "hpp", "hh", "hxx", "h", "c"],
-            &[],
             tree_sitter_cpp::LANGUAGE.into(),
             &[
                 tree_sitter_c::HIGHLIGHT_QUERY,
@@ -188,8 +211,6 @@ fn builtin_languages() -> Vec<LanguageDefinition> {
         ),
         LanguageDefinition::new(
             "rust",
-            &["rs"],
-            &[],
             tree_sitter_rust::LANGUAGE.into(),
             &[
                 tree_sitter_rust::HIGHLIGHTS_QUERY,
@@ -199,22 +220,16 @@ fn builtin_languages() -> Vec<LanguageDefinition> {
         ),
         LanguageDefinition::new(
             "nix",
-            &["nix"],
-            &[],
             tree_sitter_nix::LANGUAGE.into(),
             &[tree_sitter_nix::HIGHLIGHTS_QUERY],
         ),
         LanguageDefinition::new(
             "json",
-            &["json"],
-            &[],
             tree_sitter_json::LANGUAGE.into(),
             &[tree_sitter_json::HIGHLIGHTS_QUERY],
         ),
         LanguageDefinition::new(
             "toml",
-            &["toml"],
-            &["Cargo.lock", "poetry.lock", "uv.lock"],
             tree_sitter_toml_ng::LANGUAGE.into(),
             &[tree_sitter_toml_ng::HIGHLIGHTS_QUERY],
         ),

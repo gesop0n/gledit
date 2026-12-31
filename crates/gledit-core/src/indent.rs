@@ -1,9 +1,9 @@
-//! 文書ごとのインデント方式（ADR-0014）。
+//! 文書ごとのインデント方式（ADR-0014）。言語や設定による選び方は
+//! [`Config::indent_for_path`](crate::Config::indent_for_path) にある。
 
-use std::path::Path;
-
+/// インデント1段に使う文字と、その表示列数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IndentStyle {
+pub enum IndentStyle {
     Tabs { width: usize },
     Spaces { width: usize },
 }
@@ -15,18 +15,15 @@ impl Default for IndentStyle {
 }
 
 impl IndentStyle {
-    pub(crate) fn for_path(path: &Path) -> Self {
-        let name = path.file_name().and_then(|name| name.to_str());
-        if matches!(name, Some("Makefile" | "makefile" | "GNUmakefile")) {
-            return Self::Tabs { width: 4 };
-        }
-        match path.extension().and_then(|extension| extension.to_str()) {
-            Some("go") => Self::Tabs { width: 4 },
-            Some("rs" | "toml") => Self::Spaces { width: 4 },
-            Some("nix" | "json" | "yaml" | "yml" | "md" | "ts" | "tsx" | "js" | "jsx") => {
-                Self::Spaces { width: 2 }
+    /// 言語キー `key` の組み込みの既定。言語の慣習がない場合は `None`。
+    pub(crate) fn builtin_for_language(key: &str) -> Option<Self> {
+        match key {
+            "go" | "makefile" => Some(Self::Tabs { width: 4 }),
+            "rust" | "toml" => Some(Self::Spaces { width: 4 }),
+            "nix" | "json" | "yaml" | "markdown" | "typescript" | "javascript" => {
+                Some(Self::Spaces { width: 2 })
             }
-            _ => Self::default(),
+            _ => None,
         }
     }
 

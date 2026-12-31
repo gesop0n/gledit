@@ -1,9 +1,7 @@
-use gledit_core::{DisplayLine, Focus, Workspace};
-use gpui::{Bounds, Pixels, Point, ShapedLine, point, px};
+use gledit_core::{DisplayLine, EditorConfig, Focus, Workspace};
+use gpui::{Bounds, Font, Pixels, Point, ShapedLine, SharedString, point, px};
 
-pub const LINE_HEIGHT_PX: f32 = 22.0;
 pub const TEXT_PADDING_LEFT_PX: f32 = 12.0;
-pub const FONT_SIZE_PX: f32 = 14.0;
 /// ガターの左端にある、差分マーカーを描く帯の幅。
 pub const DIFF_STRIP_WIDTH_PX: f32 = 3.0;
 /// 削除があった位置を示すマーカーの幅。
@@ -38,6 +36,12 @@ pub struct EditorLayout {
     pub picker_query: Option<InputLine>,
     /// ピッカーで表示している先頭の行。
     pub picker_scroll_top: usize,
+    /// 本文、ガター、入力欄のフォント。
+    pub font: Font,
+    /// 本文の文字の大きさ。
+    pub font_size: Pixels,
+    /// 本文の1行の高さ（ピクセル）。
+    pub line_height_px: f32,
     /// 本文の表示列1つ分の幅。
     pub cell_width: f32,
     /// Scrolled distance that has not added up to a whole line yet.
@@ -48,12 +52,16 @@ pub struct EditorLayout {
 
 impl Default for EditorLayout {
     fn default() -> Self {
+        let editor = EditorConfig::default();
         Self {
             last_viewport_bounds: None,
             visible_lines: Vec::new(),
             command_line: None,
             picker_query: None,
             picker_scroll_top: 0,
+            font: font(editor.font_family),
+            font_size: px(editor.font_size),
+            line_height_px: editor.line_height,
             cell_width: DEFAULT_CELL_WIDTH_PX,
             pending_scroll_px: 0.0,
             pending_scroll_x_px: 0.0,
@@ -76,9 +84,43 @@ pub struct InputLine {
     pub prompt_len: usize,
 }
 
+/// 設定のフォント名から作るフォント。
+pub fn font(family: impl Into<SharedString>) -> Font {
+    Font {
+        family: family.into(),
+        ..Default::default()
+    }
+}
+
 impl EditorLayout {
-    pub fn line_height() -> Pixels {
-        px(LINE_HEIGHT_PX)
+    pub fn line_height(&self) -> Pixels {
+        px(self.line_height_px)
+    }
+
+    /// フォントと寸法を置き換える。変わった場合は、ためていた1行、1列に満たないスクロール量を
+    /// 捨てて `true` を返す。
+    pub fn set_metrics(
+        &mut self,
+        font: Font,
+        font_size: f32,
+        line_height: f32,
+        cell_width: f32,
+    ) -> bool {
+        let font_size = px(font_size);
+        if self.font == font
+            && self.font_size == font_size
+            && self.line_height_px == line_height
+            && self.cell_width == cell_width
+        {
+            return false;
+        }
+        self.font = font;
+        self.font_size = font_size;
+        self.line_height_px = line_height;
+        self.cell_width = cell_width;
+        self.pending_scroll_px = 0.0;
+        self.pending_scroll_x_px = 0.0;
+        true
     }
 
     /// ガターを除いた本文の表示領域。
@@ -100,16 +142,16 @@ impl EditorLayout {
         body_left + px(TEXT_PADDING_LEFT_PX) - self.column_x(scroll_left)
     }
 
-    pub fn visible_line_capacity(viewport_height: Pixels) -> usize {
+    pub fn visible_line_capacity(&self, viewport_height: Pixels) -> usize {
         let h: f32 = viewport_height.into();
-        ((h / LINE_HEIGHT_PX).floor() as usize).max(1)
+        ((h / self.line_height_px).floor() as usize).max(1)
     }
 
     /// Number of whole lines that fit in the editor area.
     pub fn viewport_line_capacity(&self) -> usize {
         self.last_viewport_bounds
             .map_or(DEFAULT_LINE_CAPACITY, |bounds| {
-                Self::visible_line_capacity(bounds.size.height)
+                self.visible_line_capacity(bounds.size.height)
             })
     }
 
@@ -134,7 +176,7 @@ impl EditorLayout {
     /// Adds `delta_px` (positive scrolls toward the end) and returns the whole lines to scroll,
     /// keeping the remainder so that small trackpad deltas are not lost.
     pub fn consume_scroll_px(&mut self, delta_px: f32) -> isize {
-        consume_steps(&mut self.pending_scroll_px, delta_px, LINE_HEIGHT_PX)
+        consume_steps(&mut self.pending_scroll_px, delta_px, self.line_height_px)
     }
 
     /// [`Self::consume_scroll_px`] の横方向版。正の値は右へ進み、表示列数を返す。
@@ -190,7 +232,7 @@ impl EditorLayout {
             left,
             right,
             rendered.text_origin.y,
-            Self::line_height(),
+            self.line_height(),
         ))
     }
 }
@@ -222,7 +264,7 @@ mod tests {
         // 8px remain; reversing direction has to cancel them first.
         assert_eq!(layout.consume_scroll_px(-20.0), 0);
         assert_eq!(layout.consume_scroll_px(-10.0), -1);
-        assert_eq!(layout.consume_scroll_px(LINE_HEIGHT_PX * 3.0), 3);
+        assert_eq!(layout.consume_scroll_px(layout.line_height_px * 3.0), 3);
     }
 
     #[test]

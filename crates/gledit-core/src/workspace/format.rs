@@ -4,7 +4,6 @@ use super::Workspace;
 use crate::editor::{clamp_normal_cursor, with_line_breaks};
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::file_io::LineEnding;
-use crate::formatter::FormatterSpec;
 use crate::history::TextEdit;
 use crate::position::ByteOffset;
 use crate::selection::Selection;
@@ -20,7 +19,7 @@ impl Workspace {
                 Some("No formatter for an unnamed buffer (:w <path> first)".to_string());
             return;
         };
-        let Some(formatter) = FormatterSpec::for_path(&file.path) else {
+        let Some(formatter) = self.settings.config().formatter_for_path(&file.path) else {
             let name = file.path.file_name().unwrap_or(file.path.as_os_str());
             self.status_message = Some(format!(
                 "No formatter configured for {}",
@@ -89,6 +88,12 @@ impl Workspace {
         let new = with_line_breaks(formatted, eol.as_str());
         let before = entry.document.buffer().clone();
         let old = before.slice_to_string(ByteOffset::ZERO..before.byte_len());
+        // 確認だけをする引数（`gofmt -l` など）を指定すると、成功しても何も出力しないことがある。
+        // 反映すると本文が消える。
+        if new.trim().is_empty() && !old.trim().is_empty() {
+            self.report_unless_save_failed(document, "Formatter returned empty output");
+            return;
+        }
         if old == new {
             self.report_unless_save_failed(document, "Already formatted");
             return;

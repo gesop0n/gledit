@@ -4,28 +4,32 @@ use std::ops::Range;
 
 use gledit_core::{
     DiffLineKind, DiffRow, DiffRowKind, DisplayLine, FileDiff, GitStatusEntry, GitViewState,
-    PaneFocus,
+    PaneFocus, ThemeColor,
 };
 use gpui::{
     App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
-    Hsla, LayoutId, PaintQuad, Pixels, Point, ShapedLine, Style, Window, fill, point, px, rgb,
-    rgba, size,
+    Hsla, LayoutId, PaintQuad, Pixels, Point, ShapedLine, Style, Window, fill, point, px, size,
 };
 
 use crate::GleditAppView;
 use crate::canvas::{LinePainter, paint_text};
 use crate::layout::{DIFF_STRIP_WIDTH_PX, EditorLayout};
-use crate::theme;
+use crate::theme::Theme;
 
 const LIST_WIDTH_RATIO: f32 = 0.3;
 const LIST_MIN_WIDTH_PX: f32 = 220.0;
 const LIST_MAX_WIDTH_PX: f32 = 360.0;
-pub(crate) const HEADER_HEIGHT_PX: f32 = 26.0;
+const MIN_HEADER_HEIGHT_PX: f32 = 26.0;
 const PADDING_PX: f32 = 8.0;
 const DIVIDER_WIDTH_PX: f32 = 1.0;
 /// 状態の2文字と、その後の空白。
 const BADGE_COLUMNS: usize = 3;
 const MIN_NUMBER_DIGITS: u32 = 3;
+
+/// 見出しの高さ。行の高さが大きい場合は、見出しの文字が収まるように広げる。
+pub(crate) fn header_height(layout: &EditorLayout) -> f32 {
+    (layout.line_height_px + 4.0).max(MIN_HEADER_HEIGHT_PX)
+}
 
 /// 前のフレームから引き継ぐ、Gitビューの表示位置。
 #[derive(Default)]
@@ -138,8 +142,9 @@ impl Element for GitViewElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let body_height = (f32::from(bounds.size.height) - HEADER_HEIGHT_PX).max(0.0);
-        let list_rows = EditorLayout::visible_line_capacity(px(body_height));
+        let layout = &self.view.read(cx).layout;
+        let body_height = (f32::from(bounds.size.height) - header_height(layout)).max(0.0);
+        let list_rows = layout.visible_line_capacity(px(body_height));
         let list_top = self.view.update(cx, |view, _| {
             let state = view.workspace.git_view()?;
             let (selected, total) = (state.selected.unwrap_or(0), state.entries.len());
@@ -166,6 +171,7 @@ impl Element for GitViewElement {
 
         let mut painter = Painter {
             layout: &view.layout,
+            theme: &view.theme,
             window,
             prepaint: GitPrepaint {
                 divider_x,
@@ -173,13 +179,13 @@ impl Element for GitViewElement {
                 ..GitPrepaint::default()
             },
         };
-        painter.fill(list, rgb(theme::PANEL_BG_COLOR));
+        painter.fill(list, painter.theme.color(ThemeColor::PanelBackground));
         painter.fill(
             Bounds::new(
                 point(divider_x, bounds.top()),
                 size(px(DIVIDER_WIDTH_PX), bounds.size.height),
             ),
-            rgb(theme::PANEL_BORDER_COLOR),
+            painter.theme.color(ThemeColor::PanelBorder),
         );
         painter.list(list, &state, list_top, list_rows);
         painter.diff(diff, &state, list_rows);
@@ -204,19 +210,20 @@ impl Element for GitViewElement {
             cx,
         );
 
-        window.paint_quad(fill(bounds, rgb(theme::BG_COLOR)));
+        let line_height = self.view.read(cx).layout.line_height();
+        // 差分ペインの背景はルートの要素が塗る。重ねて塗ると、透過する色が濃くなる。
         for quad in prepaint.quads.drain(..) {
             window.paint_quad(quad);
         }
         for (origin, glyphs) in &prepaint.glyphs {
-            paint_text(glyphs, *origin, window, cx);
+            paint_text(glyphs, *origin, line_height, window, cx);
         }
         let mask = ContentMask {
             bounds: prepaint.text_area,
         };
         window.with_content_mask(Some(mask), |window| {
             for (origin, glyphs) in &prepaint.text_glyphs {
-                paint_text(glyphs, *origin, window, cx);
+                paint_text(glyphs, *origin, line_height, window, cx);
             }
         });
 
@@ -238,6 +245,7 @@ impl Element for GitViewElement {
 
 struct Painter<'a> {
     layout: &'a EditorLayout,
+    theme: &'a Theme,
     window: &'a mut Window,
     prepaint: GitPrepaint,
 }
@@ -250,9 +258,9 @@ impl Painter<'_> {
     fn line_painter(&self, body: Bounds<Pixels>, columns: Range<usize>) -> LinePainter<'_> {
         LinePainter {
             layout: self.layout,
+            theme: self.theme,
             body,
             columns,
-            font: theme::mono_font(),
         }
     }
 
@@ -279,17 +287,17 @@ impl Painter<'_> {
         title: impl FnOnce(usize) -> String,
         trailing: &[(String, Hsla)],
     ) {
-        let height = px(HEADER_HEIGHT_PX);
-        let background = if focused {
-            theme::SELECTED_ROW_BG_COLOR
+        let height = px(header_height(self.layout));
+        let background = self.theme.color(if focused {
+            ThemeColor::SelectedRow
         } else {
-            theme::STATUS_BG_COLOR
-        };
+            ThemeColor::StatusBackground
+        });
         self.fill(
             Bounds::new(pane.origin, size(pane.size.width, height)),
-            rgb(background),
+            background,
         );
-        let y = pane.top() + (height - EditorLayout::line_height()) / 2.0;
+        let y = pane.top() + (height - self.layout.line_height()) / 2.0;
         let mut right = pane.right() - px(PADDING_PX);
         for (text, color) in trailing.iter().rev() {
             let x = right - self.layout.column_x(text.chars().count());
@@ -297,10 +305,10 @@ impl Painter<'_> {
             right = x - self.layout.column_x(1);
         }
         let left = pane.left() + px(PADDING_PX);
-        let color = Hsla::from(rgb(if focused {
-            theme::TEXT_COLOR
+        let color = Hsla::from(self.theme.color(if focused {
+            ThemeColor::Text
         } else {
-            theme::GUTTER_FG_COLOR
+            ThemeColor::GutterForeground
         }));
         let title = title(self.columns_in(right - left));
         self.text(&title, point(left, y), right, color);
@@ -308,31 +316,31 @@ impl Painter<'_> {
 
     fn list(&mut self, pane: Bounds<Pixels>, state: &GitViewState, top: usize, rows: usize) {
         let focused = state.focus == PaneFocus::GitChanges;
-        let muted = Hsla::from(rgb(theme::GUTTER_FG_COLOR));
+        let muted = Hsla::from(self.theme.color(ThemeColor::GutterForeground));
         let loading = if state.loading { "Loading…" } else { "" };
         let title = format!("Changes ({})", state.entries.len());
         self.header(pane, focused, |_| title, &[(loading.to_string(), muted)]);
 
         let left = pane.left() + px(PADDING_PX);
         let right = pane.right() - px(PADDING_PX);
-        let body_top = pane.top() + px(HEADER_HEIGHT_PX);
+        let body_top = pane.top() + px(header_height(self.layout));
         if state.entries.is_empty() && !state.loading && state.error.is_none() {
             self.text("No changes", point(left, body_top), right, muted);
         }
         // 下端で一部だけ見える行も描画する。
         let visible = state.entries.iter().enumerate().skip(top).take(rows + 1);
         for (row, (index, entry)) in visible.enumerate() {
-            let y = body_top + EditorLayout::line_height() * row;
+            let y = body_top + self.layout.line_height() * row;
             if state.selected == Some(index) {
-                let color = if focused {
-                    rgb(theme::SELECTED_ROW_BG_COLOR)
+                let color = self.theme.color(if focused {
+                    ThemeColor::SelectedRow
                 } else {
-                    rgba(0x31324480)
-                };
+                    ThemeColor::InactiveSelectedRow
+                });
                 self.fill(
                     Bounds::new(
                         point(pane.left(), y),
-                        size(pane.size.width, EditorLayout::line_height()),
+                        size(pane.size.width, self.layout.line_height()),
                     ),
                     color,
                 );
@@ -343,11 +351,11 @@ impl Painter<'_> {
 
     fn entry(&mut self, entry: &GitStatusEntry, origin: Point<Pixels>, right: Pixels) {
         let badge = format!("{}{}", entry.index, entry.worktree);
-        let color = Hsla::from(theme::git_status_color(entry));
+        let color = Hsla::from(self.theme.git_status_color(entry));
         self.text(&badge, origin, right, color);
         let x = origin.x + self.layout.column_x(BADGE_COLUMNS);
         let path = fit_path(&entry.path.to_string_lossy(), self.columns_in(right - x));
-        let color = Hsla::from(rgb(theme::TEXT_COLOR));
+        let color = Hsla::from(self.theme.color(ThemeColor::Text));
         self.text(&path, point(x, origin.y), right, color);
     }
 
@@ -362,11 +370,11 @@ impl Painter<'_> {
             vec![
                 (
                     format!("+{}", count(DiffRowKind::Added)),
-                    Hsla::from(theme::diff_marker(DiffLineKind::Added)),
+                    Hsla::from(self.theme.diff_marker(DiffLineKind::Added)),
                 ),
                 (
                     format!("-{}", count(DiffRowKind::Removed)),
-                    Hsla::from(theme::diff_marker(DiffLineKind::DeletedBelow)),
+                    Hsla::from(self.theme.diff_marker(DiffLineKind::DeletedBelow)),
                 ),
             ]
         };
@@ -382,10 +390,10 @@ impl Painter<'_> {
         };
         self.header(pane, focused, title, &trailing);
 
-        let body_top = pane.top() + px(HEADER_HEIGHT_PX);
+        let body_top = pane.top() + px(header_height(self.layout));
         if let Some(message) = placeholder(state) {
             let origin = point(pane.left() + px(PADDING_PX * 2.0), body_top + px(4.0));
-            let color = Hsla::from(rgb(theme::GUTTER_FG_COLOR));
+            let color = Hsla::from(self.theme.color(ThemeColor::GutterForeground));
             self.text(&message, origin, pane.right(), color);
         }
 
@@ -415,7 +423,7 @@ impl Painter<'_> {
             .skip(state.scroll_top)
             .take(rows + 1);
         for (row, (index, line)) in visible.enumerate() {
-            let y = body_top + EditorLayout::line_height() * row;
+            let y = body_top + self.layout.line_height() * row;
             let cursor = (index == state.cursor).then_some(focused);
             self.diff_row(pane, state, line, y, &columns, cursor);
         }
@@ -431,9 +439,9 @@ impl Painter<'_> {
         gutter: &Gutter,
         cursor: Option<bool>,
     ) {
-        let line_height = EditorLayout::line_height();
+        let line_height = self.layout.line_height();
         let row = Bounds::new(point(pane.left(), y), size(pane.size.width, line_height));
-        if let Some(color) = theme::diff_row_background(line.kind) {
+        if let Some(color) = self.theme.diff_row_background(line.kind) {
             self.fill(row, color);
         }
         let (sign, marker) = match line.kind {
@@ -442,7 +450,7 @@ impl Painter<'_> {
             DiffRowKind::Context | DiffRowKind::HunkHeader | DiffRowKind::NoNewline => ("", None),
         };
         if let Some(marker) = marker {
-            let color = theme::diff_marker(marker);
+            let color = self.theme.diff_marker(marker);
             self.fill(
                 Bounds::new(row.origin, size(px(DIFF_STRIP_WIDTH_PX), line_height)),
                 color,
@@ -450,13 +458,13 @@ impl Painter<'_> {
             self.text(sign, point(gutter.sign, y), pane.right(), Hsla::from(color));
         }
         if let Some(focused) = cursor {
-            self.fill(row, theme::diff_cursor_color(focused));
+            self.fill(row, self.theme.diff_cursor_color(focused));
         }
 
-        let number_color = Hsla::from(rgb(if cursor.is_some() {
-            theme::ACTIVE_LINE_NUMBER_COLOR
+        let number_color = Hsla::from(self.theme.color(if cursor.is_some() {
+            ThemeColor::ActiveLineNumber
         } else {
-            theme::GUTTER_FG_COLOR
+            ThemeColor::GutterForeground
         }));
         for (number, right) in [
             (line.old_line, gutter.old_right),
@@ -471,17 +479,17 @@ impl Painter<'_> {
 
         // 見出しと改行の注記は、横にスクロールしても読めるように固定する。
         let (scroll_left, color) = match line.kind {
-            DiffRowKind::HunkHeader => (0, 0x89b4fa),
-            DiffRowKind::NoNewline => (0, theme::GUTTER_FG_COLOR),
+            DiffRowKind::HunkHeader => (0, ThemeColor::DiffHunkHeader),
+            DiffRowKind::NoNewline => (0, ThemeColor::GutterForeground),
             DiffRowKind::Context | DiffRowKind::Added | DiffRowKind::Removed => {
-                (state.scroll_left, theme::TEXT_COLOR)
+                (state.scroll_left, ThemeColor::Text)
             }
         };
         let area = self.prepaint.text_area;
         let origin = point(gutter.text - self.layout.column_x(scroll_left), y);
         let display = DisplayLine::expand(&line.text, state.tab_width);
         let columns = scroll_left..scroll_left + self.prepaint.diff_columns + 1;
-        let color = Hsla::from(rgb(color));
+        let color = Hsla::from(self.theme.color(color));
         let mut glyphs = Vec::new();
         self.line_painter(area, columns).push_glyphs(
             &display,

@@ -7,7 +7,6 @@ use super::{DiskState, Workspace, absolute};
 use crate::effect::{LoadResult, RequestId, WorkspaceEffect, WorkspaceEvent};
 use crate::file_io::{ExternalChange, FileFormat, FileIoError, FileMeta};
 use crate::history::HistoryNodeId;
-use crate::indent::IndentStyle;
 use crate::selection::Selection;
 use crate::vim::VimMode;
 use crate::{DocumentId, DocumentRevision, Point, ViewId, editor};
@@ -384,6 +383,11 @@ impl Workspace {
     /// 反映しない。
     pub fn handle_event(&mut self, event: WorkspaceEvent) {
         match event {
+            WorkspaceEvent::ConfigLoaded { request, result } => {
+                self.on_config_loaded(request, result);
+                // タブやディスクの状態は変わらない。
+                return;
+            }
             WorkspaceEvent::SearchCompleted {
                 request,
                 document,
@@ -437,7 +441,10 @@ impl Workspace {
                 request,
                 canonical_path,
                 result,
-            } => self.on_file_loaded(request, canonical_path, result),
+            } => {
+                self.on_file_loaded(request, canonical_path, result);
+                self.keep_startup_config_notice();
+            }
             WorkspaceEvent::FileReloaded {
                 request,
                 document,
@@ -857,7 +864,10 @@ impl Workspace {
         let message = if save.kind == SaveKind::Copy {
             format!("{written} (still editing {})", self.label(document))
         } else {
-            let entry = self.entry_mut(document);
+            let entry = self
+                .documents
+                .get_mut(&document)
+                .expect("the document is open");
             entry.document.mark_saved_at(save.node);
             // 別の表記で保存しても、文書のパスは変えない。
             entry.file = Some(match entry.file.take() {
@@ -869,7 +879,7 @@ impl Workspace {
             });
             // 無名バッファは、名前が付いた時点でインデント方式が決まる。
             if let Some(file) = &entry.file {
-                entry.indent = IndentStyle::for_path(&file.path);
+                entry.indent = self.settings.config().indent_for_path(&file.path);
             }
             entry.disk = DiskState::InSync;
             let message = if entry.document.revision() != revision && entry.document.is_dirty() {

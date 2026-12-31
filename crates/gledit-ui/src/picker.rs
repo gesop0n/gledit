@@ -2,16 +2,13 @@
 
 use std::ops::Range;
 
-use gledit_core::{Overlay, PickerRow, PickerState};
+use gledit_core::{Overlay, PickerRow, PickerState, ThemeColor};
 use gpui::{
     Entity, FontWeight, HighlightStyle, Hsla, IntoElement, ParentElement, Styled, StyledText, div,
-    prelude::*, px, rgb,
+    prelude::*, px,
 };
 
-use crate::theme::{
-    GUTTER_FG_COLOR, MATCH_COLOR, PANEL_BG_COLOR, PANEL_BORDER_COLOR, SELECTED_ROW_BG_COLOR,
-    STATUS_BG_COLOR, TEXT_COLOR, mono_font,
-};
+use crate::theme::Theme;
 use crate::{COMMAND_FONT_SIZE_PX, GleditAppView, InputField, disk_flag, input_line_element};
 
 const PANEL_WIDTH_PX: f32 = 640.0;
@@ -34,6 +31,8 @@ impl GleditAppView {
             .scroll_picker_to(state.selected.unwrap_or(0), capacity, state.matched);
         let top = self.layout.picker_scroll_top;
         let rows = self.workspace.picker_rows(top..top + capacity);
+        let theme = &self.theme;
+        let muted = theme.color(ThemeColor::GutterForeground);
 
         let panel = div()
             .flex()
@@ -42,28 +41,25 @@ impl GleditAppView {
             .max_w_full()
             .py_2()
             .gap_1()
-            .bg(rgb(PANEL_BG_COLOR))
+            .bg(theme.color(ThemeColor::PanelBackground))
             .border_1()
-            .border_color(rgb(PANEL_BORDER_COLOR))
+            .border_color(theme.color(ThemeColor::PanelBorder))
             .rounded_md()
             .shadow_lg()
             .text_size(px(COMMAND_FONT_SIZE_PX))
-            .text_color(rgb(TEXT_COLOR))
-            .font_family(mono_font().family)
+            .text_color(theme.color(ThemeColor::Text))
+            .font_family(self.layout.font.family.clone())
             .occlude()
-            .child(header(overlay, &state))
+            .child(header(overlay, &state, theme))
             .child(
                 div()
                     .px_3()
                     .py_1()
-                    .bg(rgb(STATUS_BG_COLOR))
+                    .bg(theme.color(ThemeColor::StatusBackground))
                     .child(input_line_element(view, InputField::PickerQuery).w_full()),
             )
-            .children(rows.into_iter().map(row_element))
-            .children(
-                footer(&state)
-                    .map(|message| div().px_3().text_color(rgb(GUTTER_FG_COLOR)).child(message)),
-            );
+            .children(rows.into_iter().map(|row| row_element(row, theme)))
+            .children(footer(&state).map(|message| div().px_3().text_color(muted).child(message)));
 
         Some(
             div()
@@ -89,7 +85,7 @@ impl GleditAppView {
     }
 }
 
-fn header(overlay: Overlay, state: &PickerState) -> impl IntoElement + use<> {
+fn header(overlay: Overlay, state: &PickerState, theme: &Theme) -> impl IntoElement + use<> {
     let title = match overlay {
         Overlay::FilePicker => "Files",
         Overlay::BufferPicker => "Tabs",
@@ -100,7 +96,7 @@ fn header(overlay: Overlay, state: &PickerState) -> impl IntoElement + use<> {
         .flex()
         .justify_between()
         .px_3()
-        .text_color(rgb(GUTTER_FG_COLOR))
+        .text_color(theme.color(ThemeColor::GutterForeground))
         .child(title)
         .child(format!(
             "{loading}{truncated}{}/{}",
@@ -115,7 +111,7 @@ fn footer(state: &PickerState) -> Option<String> {
     (state.matched == 0 && !state.loading && !state.filtering).then(|| "No matches".to_string())
 }
 
-fn row_element(row: PickerRow) -> impl IntoElement {
+fn row_element(row: PickerRow, theme: &Theme) -> impl IntoElement + use<> {
     let dirty_flag = if row.dirty { " [+]" } else { "" };
     let flags = format!(
         "{dirty_flag}{}",
@@ -123,7 +119,7 @@ fn row_element(row: PickerRow) -> impl IntoElement {
     );
     let highlights = highlight_ranges(&row.label, &row.highlights);
     let style = HighlightStyle {
-        color: Some(Hsla::from(rgb(MATCH_COLOR))),
+        color: Some(Hsla::from(theme.color(ThemeColor::PickerMatch))),
         font_weight: Some(FontWeight::BOLD),
         ..Default::default()
     };
@@ -134,7 +130,9 @@ fn row_element(row: PickerRow) -> impl IntoElement {
         .px_3()
         .overflow_hidden()
         .whitespace_nowrap()
-        .when(row.selected, |this| this.bg(rgb(SELECTED_ROW_BG_COLOR)))
+        .when(row.selected, |this| {
+            this.bg(theme.color(ThemeColor::SelectedRow))
+        })
         .child(
             StyledText::new(row.label)
                 .with_highlights(highlights.into_iter().map(|range| (range, style))),

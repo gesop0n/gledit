@@ -1,0 +1,594 @@
+//! ユーザー設定の型と、TOMLの解析と検証（ADR-0018）。
+//!
+//! このクレートはファイルを読まないため、呼び出し側がファイルの内容を渡す。色は `0xRRGGBBAA`
+//! の値で持ち、描画に使う型への変換は呼び出し側が行う。
+
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+use crate::formatter::{FormatterSpec, builtin_formatter};
+use crate::indent::IndentStyle;
+use crate::language::{is_language_key, language_key_for_path};
+
+/// 設定がない場合のフォント。
+pub const DEFAULT_FONT_FAMILY: &str = "Menlo";
+const DEFAULT_FONT_SIZE: f32 = 14.0;
+const DEFAULT_LINE_HEIGHT: f32 = 22.0;
+const FONT_SIZE_RANGE: RangeInclusive<f32> = 6.0..=72.0;
+const LINE_HEIGHT_RANGE: RangeInclusive<f32> = 8.0..=144.0;
+const INDENT_WIDTH_RANGE: RangeInclusive<usize> = 1..=16;
+
+/// 組み込みの既定値へ、設定ファイルの指定を重ねた設定。
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Config {
+    pub editor: EditorConfig,
+    pub theme: ThemeConfig,
+    /// 言語キーごとの上書き。
+    pub languages: BTreeMap<String, LanguageConfig>,
+}
+
+/// `[editor]`。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditorConfig {
+    pub font_family: String,
+    /// フォントの大きさ（ピクセル）。
+    pub font_size: f32,
+    /// 行の高さ（ピクセル）。
+    pub line_height: f32,
+    /// 言語の慣習がないファイルと、無名バッファのインデント。
+    pub indent: IndentOverride,
+}
+
+impl Default for EditorConfig {
+    fn default() -> Self {
+        Self {
+            font_family: DEFAULT_FONT_FAMILY.to_string(),
+            font_size: DEFAULT_FONT_SIZE,
+            line_height: DEFAULT_LINE_HEIGHT,
+            indent: IndentOverride::default(),
+        }
+    }
+}
+
+/// インデントに使う文字。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IndentKind {
+    Tabs,
+    Spaces,
+}
+
+/// インデントの指定。`None` の項目は、重ねる先の値を使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IndentOverride {
+    pub style: Option<IndentKind>,
+    pub width: Option<usize>,
+}
+
+impl IndentOverride {
+    fn apply(self, base: IndentStyle) -> IndentStyle {
+        let (kind, width) = match base {
+            IndentStyle::Tabs { width } => (IndentKind::Tabs, width),
+            IndentStyle::Spaces { width } => (IndentKind::Spaces, width),
+        };
+        // 幅0はインデントの計算で除算に失敗するため、直接組み立てた値も範囲内にする。
+        let width = self
+            .width
+            .unwrap_or(width)
+            .clamp(*INDENT_WIDTH_RANGE.start(), *INDENT_WIDTH_RANGE.end());
+        match self.style.unwrap_or(kind) {
+            IndentKind::Tabs => IndentStyle::Tabs { width },
+            IndentKind::Spaces => IndentStyle::Spaces { width },
+        }
+    }
+}
+
+/// 外部コマンドの指定。`None` の項目は、組み込みの定義を使う。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommandOverride {
+    pub program: Option<String>,
+    pub args: Option<Vec<String>>,
+    /// `Some(false)` は、組み込みの定義があっても使わない。
+    pub enabled: Option<bool>,
+}
+
+impl CommandOverride {
+    fn resolve(&self, builtin: Option<(&str, &[&str])>) -> Option<(String, Vec<String>)> {
+        if self.enabled == Some(false) {
+            return None;
+        }
+        let program = self
+            .program
+            .clone()
+            .or_else(|| builtin.map(|(program, _)| program.to_string()))?;
+        let args = self.args.clone().unwrap_or_else(|| {
+            builtin.map_or_else(Vec::new, |(_, args)| {
+                args.iter().map(ToString::to_string).collect()
+            })
+        });
+        Some((program, args))
+    }
+}
+
+/// `[languages.<id>]`。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LanguageConfig {
+    pub indent: IndentOverride,
+    pub formatter: CommandOverride,
+    pub lsp: CommandOverride,
+}
+
+/// 言語サーバーを起動するコマンド。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LspSpec {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+/// 組み込みの配色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ThemePreset {
+    #[default]
+    CatppuccinMocha,
+    CatppuccinLatte,
+}
+
+/// `[theme.colors]` で上書きできる色。設定ファイルのキーは、名前をsnake_caseにしたもの。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeColor {
+    Background,
+    GutterBackground,
+    GutterForeground,
+    ActiveLineNumber,
+    Text,
+    StatusBackground,
+    ModeForeground,
+    PanelBackground,
+    PanelBorder,
+    SelectedRow,
+    InactiveSelectedRow,
+    PickerMatch,
+    CurrentLine,
+    MatchingBracket,
+    SearchMatch,
+    ActiveSearchMatch,
+    Selection,
+    Composition,
+    CursorBlock,
+    CursorBar,
+    DiffAddedLine,
+    DiffModifiedLine,
+    DiffAdded,
+    DiffModified,
+    DiffDeleted,
+    DiffAddedRow,
+    DiffRemovedRow,
+    DiffHunkRow,
+    DiffHunkHeader,
+    DiffCursor,
+    InactiveDiffCursor,
+    GitUnmerged,
+    GitDeleted,
+    GitAdded,
+    GitRenamed,
+    GitModified,
+    DiagnosticWarning,
+    DiagnosticError,
+    ModeNormal,
+    ModeInsert,
+    ModeVisual,
+    ModeCommand,
+    PaneGitChanges,
+    PaneDiffView,
+    Keyword,
+    Type,
+    Function,
+    String,
+    Number,
+    Comment,
+    Operator,
+    Variable,
+    Constant,
+    Punctuation,
+}
+
+/// `[theme]`。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ThemeConfig {
+    pub preset: ThemePreset,
+    /// プリセットから上書きする色。値は `0xRRGGBBAA`。
+    pub colors: BTreeMap<ThemeColor, u32>,
+}
+
+impl Config {
+    /// `path` のファイルのインデント。`[languages.<id>]`、言語の慣習、`[editor]` の順に優先する。
+    pub fn indent_for_path(&self, path: &Path) -> IndentStyle {
+        let Some(key) = language_key_for_path(path) else {
+            return self.default_indent();
+        };
+        let base = IndentStyle::builtin_for_language(key).unwrap_or_else(|| self.default_indent());
+        self.languages
+            .get(key)
+            .map_or(base, |language| language.indent.apply(base))
+    }
+
+    /// 言語の慣習がないファイルと、無名バッファのインデント。
+    pub fn default_indent(&self) -> IndentStyle {
+        self.editor.indent.apply(IndentStyle::default())
+    }
+
+    /// `path` のファイルを整形するコマンド。定義がないか、無効にした場合は `None`。
+    pub fn formatter_for_path(&self, path: &Path) -> Option<FormatterSpec> {
+        let key = language_key_for_path(path)?;
+        let command = self.languages.get(key).map(|language| &language.formatter);
+        let (program, args) = command
+            .unwrap_or(&CommandOverride::default())
+            .resolve(builtin_formatter(key))?;
+        Some(FormatterSpec { program, args })
+    }
+
+    /// `path` のファイルの言語サーバー。指定がないか、無効にした場合は `None`。
+    pub fn lsp_for_path(&self, path: &Path) -> Option<LspSpec> {
+        let language = self.languages.get(language_key_for_path(path)?)?;
+        let (program, args) = language.lsp.resolve(None)?;
+        Some(LspSpec { program, args })
+    }
+}
+
+/// 設定ファイルのパス。`var` は環境変数の値を返す。`GLEDIT_CONFIG`、
+/// `$XDG_CONFIG_HOME/gledit/config.toml`、`$HOME/.config/gledit/config.toml` の順に選ぶ。
+pub fn config_path(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let set = |name| {
+        var(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    set("GLEDIT_CONFIG").or_else(|| {
+        set("XDG_CONFIG_HOME")
+            // XDG Base Directoryの仕様では、相対パスの指定は無視する。
+            .filter(|path| path.is_absolute())
+            .or_else(|| set("HOME").map(|home| home.join(".config")))
+            .map(|base| base.join("gledit").join("config.toml"))
+    })
+}
+
+/// [`parse_config`] の結果。
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConfigLoadOutcome {
+    /// 適用できる設定。無効な項目は既定値にして、`warnings` に理由を入れる。
+    Loaded {
+        config: Config,
+        warnings: Vec<String>,
+    },
+    /// TOMLとして解析できない。呼び出し側は直前の設定を使い続ける。
+    Invalid { message: String },
+}
+
+/// 設定ファイルの内容を解析する。指定していない項目は、組み込みの既定値になる。
+pub fn parse_config(input: &str) -> ConfigLoadOutcome {
+    match toml::from_str::<toml::Table>(input) {
+        Ok(root) => {
+            let mut validator = Validator::default();
+            let config = validator.config(root);
+            ConfigLoadOutcome::Loaded {
+                config,
+                warnings: validator.warnings,
+            }
+        }
+        Err(err) => ConfigLoadOutcome::Invalid {
+            message: syntax_error(input, &err),
+        },
+    }
+}
+
+/// ステータスバーに収まるように、行番号と説明を1行にする。
+fn syntax_error(input: &str, err: &toml::de::Error) -> String {
+    let message = err
+        .message()
+        .lines()
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(", ");
+    match err.span() {
+        Some(span) => {
+            let before = &input.as_bytes()[..span.start.min(input.len())];
+            let line = before.iter().filter(|&&byte| byte == b'\n').count() + 1;
+            format!("line {line}: {message}")
+        }
+        None => message,
+    }
+}
+
+/// 解析したTOMLを項目ごとに確かめる。読み取った項目はテーブルから取り除き、残った項目を
+/// 未知のキーとして知らせる。
+#[derive(Default)]
+struct Validator {
+    warnings: Vec<String>,
+}
+
+impl Validator {
+    fn warn(&mut self, message: String) {
+        // 引用符付きのキーは改行を含められる。
+        self.warnings.push(message.replace(char::is_control, " "));
+    }
+
+    fn unknown_keys(&mut self, path: &str, table: &toml::Table) {
+        for key in table.keys() {
+            self.warn(format!("unknown key {}", join(path, key)));
+        }
+    }
+
+    /// `table` の `key` を取り出して `read` で変換する。変換できなければ `expected` を知らせる。
+    fn field<T>(
+        &mut self,
+        table: &mut toml::Table,
+        path: &str,
+        key: &str,
+        expected: &str,
+        read: impl FnOnce(toml::Value) -> Option<T>,
+    ) -> Option<T> {
+        let value = read(table.remove(key)?);
+        if value.is_none() {
+            self.warn(format!("{} must be {expected}", join(path, key)));
+        }
+        value
+    }
+
+    /// `table` の `key` のテーブル。ないか、テーブルではない場合は空。
+    fn table(&mut self, table: &mut toml::Table, path: &str, key: &str) -> toml::Table {
+        self.field(table, path, key, "a table", into_table)
+            .unwrap_or_default()
+    }
+
+    fn config(&mut self, mut root: toml::Table) -> Config {
+        let editor = self.table(&mut root, "", "editor");
+        let editor = self.editor(editor);
+        let theme = self.table(&mut root, "", "theme");
+        let theme = self.theme(theme);
+        let languages = self.table(&mut root, "", "languages");
+        let languages = self.languages(languages);
+        self.unknown_keys("", &root);
+        Config {
+            editor,
+            theme,
+            languages,
+        }
+    }
+
+    fn editor(&mut self, mut table: toml::Table) -> EditorConfig {
+        const PATH: &str = "editor";
+        let default = EditorConfig::default();
+        let font_family = self.field(&mut table, PATH, "font_family", "a font name", text);
+        let font_size = self.field(
+            &mut table,
+            PATH,
+            "font_size",
+            &expected_number(&FONT_SIZE_RANGE),
+            |value| number_in(&value, &FONT_SIZE_RANGE),
+        );
+        let line_height = self.field(
+            &mut table,
+            PATH,
+            "line_height",
+            &expected_number(&LINE_HEIGHT_RANGE),
+            |value| number_in(&value, &LINE_HEIGHT_RANGE),
+        );
+        let indent = self.indent(&mut table, PATH);
+        self.unknown_keys(PATH, &table);
+
+        let font_size = font_size.unwrap_or(default.font_size);
+        // 行の高さが文字より小さいと、上下の行が重なって描画される。
+        let line_height = match line_height {
+            Some(height) if height < font_size => {
+                self.warn(format!(
+                    "{PATH}.line_height must be at least the font size ({font_size})"
+                ));
+                None
+            }
+            other => other,
+        };
+        // 行の高さを指定せずに文字を大きくした場合は、行が重ならないように比率を保って広げる。
+        let line_height = line_height.unwrap_or_else(|| {
+            (font_size * default.line_height / default.font_size)
+                .round()
+                .max(default.line_height)
+        });
+        EditorConfig {
+            font_family: font_family.unwrap_or(default.font_family),
+            font_size,
+            line_height,
+            indent,
+        }
+    }
+
+    /// `parent` の `indent`。
+    fn indent(&mut self, parent: &mut toml::Table, parent_path: &str) -> IndentOverride {
+        let path = join(parent_path, "indent");
+        let mut table = self.table(parent, parent_path, "indent");
+        let style = self.field(
+            &mut table,
+            &path,
+            "style",
+            r#""tabs" or "spaces""#,
+            |value| value.try_into().ok(),
+        );
+        let width = self.field(
+            &mut table,
+            &path,
+            "width",
+            "an integer from 1 to 16",
+            |value| {
+                usize::try_from(value.as_integer()?)
+                    .ok()
+                    .filter(|width| INDENT_WIDTH_RANGE.contains(width))
+            },
+        );
+        self.unknown_keys(&path, &table);
+        IndentOverride { style, width }
+    }
+
+    fn theme(&mut self, mut table: toml::Table) -> ThemeConfig {
+        const PATH: &str = "theme";
+        let preset = self.field(
+            &mut table,
+            PATH,
+            "preset",
+            r#""catppuccin-mocha" or "catppuccin-latte""#,
+            |value| value.try_into().ok(),
+        );
+        let overrides = self.table(&mut table, PATH, "colors");
+        self.unknown_keys(PATH, &table);
+
+        let mut colors = BTreeMap::new();
+        for (key, value) in overrides {
+            let path = join("theme.colors", &key);
+            let Ok(name) = toml::Value::String(key).try_into::<ThemeColor>() else {
+                self.warn(format!("unknown key {path}"));
+                continue;
+            };
+            match value.as_str().and_then(parse_color) {
+                Some(color) => {
+                    colors.insert(name, color);
+                }
+                None => self.warn(format!(r##"{path} must be "#RRGGBB" or "#RRGGBBAA""##)),
+            }
+        }
+        ThemeConfig {
+            preset: preset.unwrap_or_default(),
+            colors,
+        }
+    }
+
+    fn languages(&mut self, table: toml::Table) -> BTreeMap<String, LanguageConfig> {
+        let mut languages = BTreeMap::new();
+        for (key, value) in table {
+            let path = join("languages", &key);
+            if !is_language_key(&key) {
+                self.warn(format!("unknown language {path}"));
+                continue;
+            }
+            let Some(mut table) = into_table(value) else {
+                self.warn(format!("{path} must be a table"));
+                continue;
+            };
+            let indent = self.indent(&mut table, &path);
+            let formatter = self.command(
+                &mut table,
+                &path,
+                "formatter",
+                builtin_formatter(&key).is_some(),
+            );
+            let lsp = self.command(&mut table, &path, "lsp", false);
+            self.unknown_keys(&path, &table);
+            languages.insert(
+                key,
+                LanguageConfig {
+                    indent,
+                    formatter,
+                    lsp,
+                },
+            );
+        }
+        languages
+    }
+
+    /// `parent` の `key` にある外部コマンドの指定。`builtin` は組み込みの定義があるか。
+    fn command(
+        &mut self,
+        parent: &mut toml::Table,
+        parent_path: &str,
+        key: &str,
+        builtin: bool,
+    ) -> CommandOverride {
+        let path = join(parent_path, key);
+        let mut table = self.table(parent, parent_path, key);
+        let specified = !table.is_empty();
+        let program = self.field(&mut table, &path, "program", "a command name", text);
+        let args = self.field(&mut table, &path, "args", "an array of strings", strings);
+        let enabled = self.field(&mut table, &path, "enabled", "true or false", |value| {
+            value.as_bool()
+        });
+        self.unknown_keys(&path, &table);
+        if specified && !builtin && program.is_none() && enabled != Some(false) {
+            self.warn(format!("{path}.program is required"));
+        }
+        CommandOverride {
+            program,
+            args,
+            enabled,
+        }
+    }
+}
+
+fn join(path: &str, key: &str) -> String {
+    if path.is_empty() {
+        key.to_string()
+    } else {
+        format!("{path}.{key}")
+    }
+}
+
+fn into_table(value: toml::Value) -> Option<toml::Table> {
+    match value {
+        toml::Value::Table(table) => Some(table),
+        _ => None,
+    }
+}
+
+/// 空ではない文字列。
+fn text(value: toml::Value) -> Option<String> {
+    match value {
+        toml::Value::String(text) if !text.trim().is_empty() => Some(text),
+        _ => None,
+    }
+}
+
+fn strings(value: toml::Value) -> Option<Vec<String>> {
+    match value {
+        toml::Value::Array(values) => values
+            .into_iter()
+            .map(|value| match value {
+                toml::Value::String(text) => Some(text),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+fn number_in(value: &toml::Value, range: &RangeInclusive<f32>) -> Option<f32> {
+    let number = match value {
+        toml::Value::Integer(number) => *number as f32,
+        toml::Value::Float(number) => *number as f32,
+        _ => return None,
+    };
+    range.contains(&number).then_some(number)
+}
+
+fn expected_number(range: &RangeInclusive<f32>) -> String {
+    format!("a number from {} to {}", range.start(), range.end())
+}
+
+/// `#RRGGBB` か `#RRGGBBAA` を `0xRRGGBBAA` にする。
+fn parse_color(text: &str) -> Option<u32> {
+    let digits = text.strip_prefix('#')?;
+    // `from_str_radix` は先頭の `+` も受け付ける。
+    if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let value = u32::from_str_radix(digits, 16).ok()?;
+    match digits.len() {
+        6 => Some((value << 8) | 0xff),
+        8 => Some(value),
+        _ => None,
+    }
+}

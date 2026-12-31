@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::path::Path;
 
 use crate::buffer::TextBuffer;
+use crate::language::language_key_for_path;
 use crate::position::ByteOffset;
 
 const BRACKETS: [(u8, u8); 3] = [(b'(', b')'), (b'{', b'}'), (b'[', b']')];
@@ -28,10 +29,10 @@ pub(crate) enum Syntax {
 
 impl Syntax {
     pub(crate) fn for_path(path: &Path) -> Self {
-        match path.extension().and_then(|extension| extension.to_str()) {
+        match language_key_for_path(path) {
             Some("go") => Self::Go,
-            Some("js" | "jsx" | "ts" | "tsx") => Self::Js,
-            Some("rs" | "c" | "h" | "cc" | "cpp" | "hpp" | "java") => Self::SlashComments,
+            Some("javascript" | "typescript") => Self::Js,
+            Some("rust" | "cpp" | "java") => Self::SlashComments,
             Some("nix") => Self::Nix,
             _ => Self::Plain,
         }

@@ -55,6 +55,8 @@ pub enum TaskSlot {
     GitDiff,
     /// 本文の行差分の取得。
     DocumentDiff(DocumentId),
+    /// 設定ファイルの読み込み。
+    LoadConfig,
 }
 
 #[derive(Debug)]
@@ -137,6 +139,11 @@ pub enum WorkspaceEffect {
     },
     /// システムクリップボードへの書き込み。呼び出し側はすぐに実行する。結果のイベントはない。
     WriteClipboard(String),
+    /// 設定ファイル `path` を読み込み、[`WorkspaceEvent::ConfigLoaded`] で返す（ADR-0018）。
+    LoadConfig {
+        request: RequestId,
+        path: PathBuf,
+    },
     LoadFile {
         request: RequestId,
         path: PathBuf,
@@ -173,8 +180,15 @@ pub enum WorkspaceEffect {
 /// 読み込んだ本文とファイル情報。
 pub type LoadResult = Result<(String, FileMeta), FileIoError>;
 
+/// 設定ファイルの内容。`Ok(None)` はファイルがない場合で、`Err` は読み込めない理由。
+pub type ConfigFileResult = Result<Option<String>, String>;
+
 #[derive(Debug)]
 pub enum WorkspaceEvent {
+    ConfigLoaded {
+        request: RequestId,
+        result: ConfigFileResult,
+    },
     FilesListed {
         request: RequestId,
         result: Result<FileListing, FileIoError>,
@@ -272,7 +286,8 @@ impl WorkspaceEffect {
             | Self::ParseSyntax { request, .. }
             | Self::LoadGitStatus { request, .. }
             | Self::LoadGitDiff { request, .. }
-            | Self::LoadDocumentDiff { request, .. } => Some(*request),
+            | Self::LoadDocumentDiff { request, .. }
+            | Self::LoadConfig { request, .. } => Some(*request),
             Self::WriteClipboard(_) => None,
         }
     }
@@ -291,16 +306,19 @@ impl WorkspaceEffect {
             Self::LoadGitStatus { .. } => Some(TaskSlot::GitStatus),
             Self::LoadGitDiff { .. } => Some(TaskSlot::GitDiff),
             Self::LoadDocumentDiff { document, .. } => Some(TaskSlot::DocumentDiff(*document)),
+            Self::LoadConfig { .. } => Some(TaskSlot::LoadConfig),
             Self::SaveFile { .. } | Self::WriteClipboard(_) => None,
         }
     }
 
     /// ファイルI/O、絞り込み、検索、構文解析を実行して結果を返す。時間がかかるため、UIスレッドの
-    /// 外で呼ぶ。[`Self::WriteClipboard`]、[`Self::FormatDocument`]、`git` を実行する要求は
-    /// 呼び出し側が実行するため、`None` を返す。打ち切られた構文解析も `None` を返す。
+    /// 外で呼ぶ。[`Self::WriteClipboard`]、[`Self::FormatDocument`]、[`Self::LoadConfig`]、
+    /// `git` を実行する要求は呼び出し側が実行するため、`None` を返す。打ち切られた構文解析も
+    /// `None` を返す。
     pub fn run(self) -> Option<WorkspaceEvent> {
         let event = match self {
             Self::WriteClipboard(_)
+            | Self::LoadConfig { .. }
             | Self::FormatDocument { .. }
             | Self::LoadGitStatus { .. }
             | Self::LoadGitDiff { .. }

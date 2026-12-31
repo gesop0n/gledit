@@ -3,6 +3,7 @@
 //! ファイルI/Oは実行せず、[`WorkspaceEffect`] として呼び出し側へ渡し、結果を
 //! [`Workspace::handle_event`] で受け取る（ADR-0009）。
 
+mod config;
 mod files;
 mod focus;
 mod format;
@@ -20,6 +21,8 @@ mod tabs;
 mod bracket_tests;
 #[cfg(test)]
 mod clipboard_tests;
+#[cfg(test)]
+mod config_tests;
 #[cfg(test)]
 mod editing_tests;
 #[cfg(test)]
@@ -52,6 +55,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::composition::Composition;
+use crate::config::Config;
 use crate::editor::{Editor, clamp_normal_cursor};
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::file_io::{FileMeta, LineEnding};
@@ -66,6 +70,7 @@ use crate::vim::{
 };
 use crate::{DisplayColumn, Document, DocumentId, EditorView, ViewId};
 
+use config::Settings;
 use files::{DiskStatus, InFlightSave, PendingReload, SaveKind, SaveRequest, SaveTarget};
 use git::GitState;
 use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
@@ -117,7 +122,7 @@ struct DocumentEntry {
     check: Option<RequestId>,
     /// 実行できなかった外部変更確認がある。
     pending_check: bool,
-    /// ファイル名で決まるインデント方式。
+    /// ファイル名と設定で決まるインデント方式。
     indent: IndentStyle,
     /// ファイルがない文書の改行コード。
     unnamed_line_ending: LineEnding,
@@ -131,11 +136,17 @@ struct DocumentEntry {
     diff_request: Option<RequestId>,
 }
 
+/// `file` の文書に使うインデント方式。
+fn indent_for(config: &Config, file: Option<&FileMeta>) -> IndentStyle {
+    file.map_or_else(
+        || config.default_indent(),
+        |file| config.indent_for_path(&file.path),
+    )
+}
+
 impl DocumentEntry {
-    fn new(document: Document, file: Option<FileMeta>) -> Self {
-        let indent = file.as_ref().map_or_else(IndentStyle::default, |file| {
-            IndentStyle::for_path(&file.path)
-        });
+    fn new(document: Document, file: Option<FileMeta>, config: &Config) -> Self {
+        let indent = indent_for(config, file.as_ref());
         Self {
             document,
             file,
@@ -198,6 +209,7 @@ pub struct Workspace {
     registers: Registers,
     search: SearchState,
     languages: Arc<LanguageRegistry>,
+    settings: Settings,
     /// IME preedit of the command line. The document's preedit lives on [`EditorView`].
     command_composition: Option<Composition>,
     pane_focus: PaneFocus,
@@ -241,7 +253,9 @@ impl Workspace {
     pub fn from_text(text: &str) -> Self {
         let document = DocumentId(1);
         let view = ViewId(1);
-        let mut entry = DocumentEntry::new(Document::from_text(document, text), None);
+        let settings = Settings::default();
+        let mut entry =
+            DocumentEntry::new(Document::from_text(document, text), None, settings.config());
         entry.unnamed_line_ending = LineEnding::detect(text);
         Self {
             documents: HashMap::from([(document, entry)]),
@@ -253,6 +267,7 @@ impl Workspace {
             registers: Registers::default(),
             search: SearchState::default(),
             languages: LanguageRegistry::builtin(),
+            settings,
             command_composition: None,
             pane_focus: PaneFocus::default(),
             picker: None,
@@ -454,12 +469,14 @@ impl Workspace {
         let line_count = self.document().buffer().line_count();
         let view = self.active_view_mut();
         let follows = view.seen_cursor.replace(cursor) != Some(cursor);
-        let edited = std::mem::replace(&mut view.seen_revision, revision) != revision;
+        view.seen_viewport = Some((viewport_lines, viewport_columns));
+        let recheck = view.seen_revision.replace(revision) != Some(revision);
         if follows {
             view.ensure_line_visible(line, viewport_lines, line_count);
         }
-        // 編集や再読み込みで内容が短くなった場合は、表示する行の幅に収める。
-        if edited && view.scroll_left_column() > DisplayColumn::ZERO {
+        // 編集、再読み込み、タブ幅や文字の大きさの変更で内容の幅が合わなくなった場合は、表示する
+        // 行の幅に収める。
+        if recheck && view.scroll_left_column() > DisplayColumn::ZERO {
             let content_width = self.visible_width(viewport_lines);
             self.active_view_mut()
                 .clamp_scroll_left(content_width, viewport_columns);
@@ -604,6 +621,7 @@ impl Workspace {
             ExCommand::AlternateTab => self.switch_to_previous_tab(),
             ExCommand::NoHighlight => self.clear_search_highlight(),
             ExCommand::Format => self.format_document(),
+            ExCommand::ReloadConfig => self.reload_config(),
             ExCommand::Unknown(cmd) => {
                 self.status_message = Some(format!("Unknown command: :{cmd}"));
             }
@@ -738,6 +756,8 @@ impl Workspace {
     }
 
     fn clear_status(&mut self) {
+        // 利用者が操作した後は、起動時の設定の警告を出し直さない。
+        self.settings.keep_notice = false;
         self.status_message = None;
         self.showing_save_error = false;
         self.disk_status = None;
@@ -765,8 +785,8 @@ impl Workspace {
     fn insert_document(&mut self, text: &str, file: Option<FileMeta>) -> DocumentId {
         let id = self.alloc_document_id();
         let document = Document::from_text(id, text);
-        self.documents
-            .insert(id, DocumentEntry::new(document, file));
+        let entry = DocumentEntry::new(document, file, self.settings.config());
+        self.documents.insert(id, entry);
         id
     }
 }

@@ -3,20 +3,21 @@
 use std::ops::Range;
 
 use gledit_core::{
-    BackgroundKind, CursorStyle, DiffLineKind, DisplayCell, DisplayLine, TextStyleKind, VisibleLine,
+    BackgroundKind, CursorStyle, DiffLineKind, DisplayCell, DisplayLine, TextStyleKind, ThemeColor,
+    VisibleLine,
 };
 use gpui::{
-    App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, Font,
-    GlobalElementId, Hsla, LayoutId, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style,
-    TextRun, UnderlineStyle, Window, fill, point, px, rgb, size, underline_y_offset,
+    App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
+    Hsla, LayoutId, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun,
+    UnderlineStyle, Window, fill, point, px, size, underline_y_offset,
 };
 
 use crate::GleditAppView;
 use crate::layout::{
-    DELETED_MARKER_WIDTH_PX, DIFF_STRIP_WIDTH_PX, EditorLayout, FONT_SIZE_PX,
-    GUTTER_PADDING_RIGHT_PX, RenderedLine, TEXT_PADDING_LEFT_PX, gutter_width,
+    DELETED_MARKER_WIDTH_PX, DIFF_STRIP_WIDTH_PX, EditorLayout, GUTTER_PADDING_RIGHT_PX,
+    RenderedLine, TEXT_PADDING_LEFT_PX, gutter_width,
 };
-use crate::theme;
+use crate::theme::Theme;
 
 pub struct EditorCanvasElement {
     pub view: Entity<GleditAppView>,
@@ -69,15 +70,18 @@ impl Element for EditorCanvasElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let view = self.view.read(cx);
+        // フォーカスがない間はカーソルを描かないため、下の文字の色も変えない。
+        let focused = view.focus_handle.is_focused(window);
         let workspace = &view.workspace;
         let layout = &view.layout;
+        let theme = &view.theme;
         let line_count = workspace.document().buffer().line_count();
         let scroll_top = workspace
             .view()
             .scroll_top_line()
             .min(line_count.saturating_sub(1));
         let scroll_left = workspace.view().scroll_left_column().0;
-        let row_count = EditorLayout::visible_line_capacity(bounds.size.height) + 1;
+        let row_count = layout.visible_line_capacity(bounds.size.height) + 1;
 
         let body = layout.body_bounds(bounds, line_count);
         let text_x = layout.text_origin_x(body.left(), scroll_left);
@@ -89,35 +93,38 @@ impl Element for EditorCanvasElement {
             scroll_left.saturating_sub(padding_columns + 1)..scroll_left + body_columns + 1;
         let painter = LinePainter {
             layout,
+            theme,
             body,
             columns,
-            font: theme::mono_font(),
         };
         let number_right = bounds.left() + px(gutter_width(line_count, layout.cell_width))
             - px(GUTTER_PADDING_RIGHT_PX);
 
         let mut prepaint = CanvasPrepaint::default();
-        for (row, line) in workspace
+        for (row, mut line) in workspace
             .visible_lines(scroll_top..scroll_top.saturating_add(row_count))
             .into_iter()
             .enumerate()
         {
-            let origin = point(text_x, bounds.top() + EditorLayout::line_height() * row);
+            if !focused {
+                line.cursor = None;
+            }
+            let origin = point(text_x, bounds.top() + layout.line_height() * row);
 
             if let Some(kind) = line.line_diff {
                 prepaint
                     .diff_markers
-                    .push(diff_marker(kind, point(bounds.left(), origin.y)));
+                    .push(painter.diff_marker(kind, point(bounds.left(), origin.y)));
             }
 
-            let number_color = if line.is_current_line {
-                theme::ACTIVE_LINE_NUMBER_COLOR
+            let number_color = theme.color(if line.is_current_line {
+                ThemeColor::ActiveLineNumber
             } else {
-                theme::GUTTER_FG_COLOR
-            };
+                ThemeColor::GutterForeground
+            });
             let number = painter.shape(
                 (line.line_index + 1).to_string(),
-                Hsla::from(rgb(number_color)),
+                Hsla::from(number_color),
                 window,
             );
             let number_origin = point(number_right - number.width, origin.y);
@@ -149,40 +156,43 @@ impl Element for EditorCanvasElement {
             ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
-        let body = {
+        let (body, line_height, gutter_background) = {
             let view = self.view.read(cx);
             let line_count = view.workspace.document().buffer().line_count();
-            view.layout.body_bounds(bounds, line_count)
+            (
+                view.layout.body_bounds(bounds, line_count),
+                view.layout.line_height(),
+                view.theme.color(ThemeColor::GutterBackground),
+            )
         };
 
-        window.paint_quad(fill(bounds, rgb(theme::BG_COLOR)));
+        // 本文の背景はルートの要素が塗る。重ねて塗ると、透過する色が濃くなる。
         window.paint_quad(fill(
             Bounds::new(
                 bounds.origin,
                 size(body.left() - bounds.left(), bounds.size.height),
             ),
-            rgb(theme::GUTTER_BG_COLOR),
+            gutter_background,
         ));
         for quad in prepaint.diff_markers.drain(..) {
             window.paint_quad(quad);
         }
         for (origin, number) in &prepaint.line_numbers {
-            paint_text(number, *origin, window, cx);
+            paint_text(number, *origin, line_height, window, cx);
         }
 
-        let focused = focus_handle.is_focused(window);
         // 横スクロールした本文がガターに重ならないように、本文の領域で切り抜く。
         window.with_content_mask(Some(ContentMask { bounds: body }), |window| {
             for quad in prepaint.backgrounds.drain(..) {
                 window.paint_quad(quad);
             }
             for (origin, glyphs) in &prepaint.glyphs {
-                paint_text(glyphs, *origin, window, cx);
+                paint_text(glyphs, *origin, line_height, window, cx);
             }
             for (origin, width, style) in &prepaint.underlines {
                 window.paint_underline(*origin, *width, style);
             }
-            if focused && let Some(cursor) = prepaint.cursor.take() {
+            if let Some(cursor) = prepaint.cursor.take() {
                 window.paint_quad(cursor);
             }
         });
@@ -202,59 +212,58 @@ impl Element for EditorCanvasElement {
 pub(crate) fn paint_text(
     line: &ShapedLine,
     origin: Point<Pixels>,
+    line_height: Pixels,
     window: &mut Window,
     cx: &mut App,
 ) {
-    if let Err(err) = line.paint(
-        origin,
-        EditorLayout::line_height(),
-        gpui::TextAlign::Left,
-        None,
-        window,
-        cx,
-    ) {
+    if let Err(err) = line.paint(origin, line_height, gpui::TextAlign::Left, None, window, cx) {
         eprintln!("gle: line paint error: {err:#}");
     }
-}
-
-fn diff_marker(kind: DiffLineKind, row_origin: Point<Pixels>) -> PaintQuad {
-    let line_height = EditorLayout::line_height();
-    // 行の下で削除された場合は行の下端だけに印を付けるため、横に広げて見つけやすくする。
-    let (top, width, height) = match kind {
-        DiffLineKind::DeletedBelow => (line_height - px(3.0), DELETED_MARKER_WIDTH_PX, px(3.0)),
-        DiffLineKind::Added | DiffLineKind::Modified => (px(0.), DIFF_STRIP_WIDTH_PX, line_height),
-    };
-    fill(
-        Bounds::new(
-            point(row_origin.x, row_origin.y + top),
-            size(px(width), height),
-        ),
-        theme::diff_marker(kind),
-    )
 }
 
 /// 本文の1行を、表示列の位置へ配置する。
 pub(crate) struct LinePainter<'a> {
     pub(crate) layout: &'a EditorLayout,
+    pub(crate) theme: &'a Theme,
     pub(crate) body: Bounds<Pixels>,
     /// 描画する表示列。長い行は、この範囲だけを整形する。
     pub(crate) columns: Range<usize>,
-    pub(crate) font: Font,
 }
 
 impl LinePainter<'_> {
+    fn diff_marker(&self, kind: DiffLineKind, row_origin: Point<Pixels>) -> PaintQuad {
+        let line_height = self.layout.line_height();
+        // 行の下で削除された場合は行の下端だけに印を付けるため、横に広げて見つけやすくする。
+        let (top, width, height) = match kind {
+            DiffLineKind::DeletedBelow => (line_height - px(3.0), DELETED_MARKER_WIDTH_PX, px(3.0)),
+            DiffLineKind::Added | DiffLineKind::Modified => {
+                (px(0.), DIFF_STRIP_WIDTH_PX, line_height)
+            }
+        };
+        fill(
+            Bounds::new(
+                point(row_origin.x, row_origin.y + top),
+                size(px(width), height),
+            ),
+            self.theme.diff_marker(kind),
+        )
+    }
+
     pub(crate) fn shape(&self, text: String, color: Hsla, window: &Window) -> ShapedLine {
         let run = TextRun {
             len: text.len(),
-            font: self.font.clone(),
+            font: self.layout.font.clone(),
             color,
             background_color: None,
             underline: None,
             strikethrough: None,
         };
-        window
-            .text_system()
-            .shape_line(SharedString::from(text), px(FONT_SIZE_PX), &[run], None)
+        window.text_system().shape_line(
+            SharedString::from(text),
+            self.layout.font_size,
+            &[run],
+            None,
+        )
     }
 
     fn push_line(
@@ -265,7 +274,7 @@ impl LinePainter<'_> {
         prepaint: &mut CanvasPrepaint,
         window: &Window,
     ) {
-        let line_height = EditorLayout::line_height();
+        let line_height = self.layout.line_height();
         let x = |byte: usize| origin.x + self.layout.column_x(line.display.column_of(byte));
         let cell = px(self.layout.cell_width);
 
@@ -282,7 +291,7 @@ impl LinePainter<'_> {
             };
             prepaint.backgrounds.push(fill(
                 Bounds::from_corners(point(left, origin.y), point(right, origin.y + line_height)),
-                theme::background(highlight.kind),
+                self.theme.background(highlight.kind),
             ));
         }
 
@@ -294,10 +303,21 @@ impl LinePainter<'_> {
                 .get(index)
                 .map_or(TextStyleKind::Default, |span| span.style)
         };
+        let under_block = line
+            .cursor
+            .as_ref()
+            .filter(|cursor| cursor.style == CursorStyle::Block)
+            .map(|cursor| {
+                let color = self.theme.block_cursor_text_color();
+                (cursor.range.clone(), Hsla::from(color))
+            });
         self.push_glyphs(
             &line.display,
             origin,
-            |cell| Hsla::from(theme::text_color(style_of(cell))),
+            |cell| match &under_block {
+                Some((range, color)) if range.contains(&cell.range.start) => *color,
+                _ => Hsla::from(self.theme.text_color(style_of(cell))),
+            },
             &mut prepaint.glyphs,
             window,
         );
@@ -306,12 +326,12 @@ impl LinePainter<'_> {
             origin.y + underline_y_offset(line_height, metrics.ascent, metrics.descent);
         for span in &line.style_spans {
             let composition = (span.style == TextStyleKind::Composition).then(|| UnderlineStyle {
-                color: Some(Hsla::from(theme::text_color(span.style))),
+                color: Some(Hsla::from(self.theme.text_color(span.style))),
                 thickness: px(1.0),
                 wavy: false,
             });
             let diagnostic = span.underline.map(|underline| UnderlineStyle {
-                color: Some(Hsla::from(theme::underline_color(underline))),
+                color: Some(Hsla::from(self.theme.underline_color(underline))),
                 thickness: px(1.0),
                 wavy: true,
             });
@@ -331,10 +351,15 @@ impl LinePainter<'_> {
                 CursorStyle::Bar => px(2.0),
                 CursorStyle::Block => (x(cursor.range.end) - left).max(cell),
             };
-            prepaint.cursor = Some(fill(
+            let quad = fill(
                 Bounds::new(point(left, origin.y), size(width, line_height)),
-                theme::cursor_color(cursor.style),
-            ));
+                self.theme.cursor_color(cursor.style),
+            );
+            match cursor.style {
+                // 不透明な色を指定しても下の文字が読めるように、文字より先に塗る。
+                CursorStyle::Block => prepaint.backgrounds.push(quad),
+                CursorStyle::Bar => prepaint.cursor = Some(quad),
+            }
         }
     }
 

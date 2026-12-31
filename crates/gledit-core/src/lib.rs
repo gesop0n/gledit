@@ -1,6 +1,7 @@
 pub mod buffer;
 pub mod cli;
 pub mod composition;
+pub mod config;
 pub mod display;
 mod editor;
 pub mod effect;
@@ -10,7 +11,7 @@ pub mod formatter;
 mod fuzzy;
 pub mod git;
 pub mod history;
-mod indent;
+pub mod indent;
 pub mod language;
 mod pair;
 pub mod position;
@@ -29,8 +30,15 @@ use std::collections::BTreeMap;
 pub use buffer::{TextBuffer, TextSnapshot};
 pub use cli::{LaunchTarget, parse_launch_args};
 pub use composition::Composition;
+pub use config::{
+    CommandOverride, Config, ConfigLoadOutcome, DEFAULT_FONT_FAMILY, EditorConfig, IndentKind,
+    IndentOverride, LanguageConfig, LspSpec, ThemeColor, ThemeConfig, ThemePreset, config_path,
+    parse_config,
+};
 pub use display::{DisplayCell, DisplayLine};
-pub use effect::{LoadResult, RequestId, TaskSlot, WorkspaceEffect, WorkspaceEvent};
+pub use effect::{
+    ConfigFileResult, LoadResult, RequestId, TaskSlot, WorkspaceEffect, WorkspaceEvent,
+};
 pub use file_io::{
     ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, FinalNewline, LineEnding,
     check_external_change, load_utf8_file, save_file_atomic,
@@ -43,7 +51,10 @@ pub use git::{
     hunk_marks, new_file_diff, new_file_marks, parse_git_status, parse_unified_diff,
 };
 pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};
-pub use language::{HighlightQuery, LanguageDefinition, LanguageId, LanguageRegistry};
+pub use indent::IndentStyle;
+pub use language::{
+    HighlightQuery, LanguageDefinition, LanguageId, LanguageRegistry, language_key_for_path,
+};
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
 pub use render::{
     BackgroundHighlight, BackgroundKind, CursorDraw, CursorStyle, Decorations, DiagnosticUnderline,
@@ -344,8 +355,11 @@ pub struct EditorView {
     /// 利用者が最後に見たカーソルの `(行, 表示列, 表示列数)`。現在の位置と違う場合と `None` の
     /// 場合は、次の追従でカーソルを表示範囲に入れる。
     seen_cursor: Option<(usize, usize, usize)>,
-    /// 横スクロール位置が内容の幅に収まることを確かめた時点の、文書のバージョン。
-    seen_revision: DocumentRevision,
+    /// 最後に追従したときの表示範囲の `(行数, 表示列数)`。追従していない場合は `None`。
+    seen_viewport: Option<(usize, usize)>,
+    /// 横スクロール位置が内容の幅に収まることを確かめた時点の、文書のバージョン。まだ確かめて
+    /// いない場合と、表示の寸法が変わった場合は `None`。
+    seen_revision: Option<DocumentRevision>,
 }
 
 impl EditorView {
@@ -359,7 +373,8 @@ impl EditorView {
             scroll_top_line: 0,
             scroll_left_column: DisplayColumn::ZERO,
             seen_cursor: None,
-            seen_revision: DocumentRevision::default(),
+            seen_viewport: None,
+            seen_revision: None,
         }
     }
 
@@ -388,6 +403,16 @@ impl EditorView {
         } else if line >= self.scroll_top_line + capacity {
             self.scroll_top_line = line + 1 - capacity;
         }
+    }
+
+    /// 最後に追従したときの大きさの表示範囲に、`(行, 左端の表示列, 表示列数)` のカーソルが
+    /// 一部でも入るか。
+    fn shows(&self, (line, column, width): (usize, usize, usize)) -> bool {
+        self.seen_viewport.is_some_and(|(lines, columns)| {
+            let top = self.scroll_top_line;
+            let left = self.scroll_left_column.0;
+            (top..top + lines).contains(&line) && column < left + columns && column + width > left
+        })
     }
 
     /// 本文の表示範囲の左端の表示列。

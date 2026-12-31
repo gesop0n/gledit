@@ -300,6 +300,8 @@ pub enum ExCommand {
     NoHighlight,
     /// `:fmt` / `:format`。
     Format,
+    /// `:reload-config`。
+    ReloadConfig,
     Unknown(String),
 }
 
@@ -1377,6 +1379,7 @@ fn parse_ex_command(raw: &str) -> ExCommand {
         ("b#", None) => ExCommand::AlternateTab,
         ("b", Some(path)) if path == "#" => ExCommand::AlternateTab,
         ("fmt" | "format", None) => ExCommand::Format,
+        ("reload-config", None) => ExCommand::ReloadConfig,
         (name, None) if name.len() >= 3 && "nohlsearch".starts_with(name) => ExCommand::NoHighlight,
         _ => ExCommand::Unknown(command.to_string()),
     }

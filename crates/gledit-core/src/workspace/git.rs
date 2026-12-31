@@ -10,7 +10,6 @@ use crate::DocumentId;
 use crate::display::display_width;
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::git::{DiffRow, DiffRowKind, FileDiff, GitDiffKind, GitStatus, GitStatusEntry};
-use crate::indent::IndentStyle;
 use crate::render::DiffLineKind;
 use crate::vim::{KeyCode, KeyEvent, VimOutcome};
 
@@ -380,14 +379,21 @@ impl Workspace {
         let last = diff.rows().len().saturating_sub(1);
         diff.cursor = diff.cursor.min(last);
         diff.scroll_top = diff.scroll_top.min(last);
-        // 行が短くなった差分で、本文がすべて表示範囲の左に出ないようにする。内容が同じ再取得では
-        // 位置を変えない。
-        if changed && self.git.diff.scroll_left > 0 {
-            let (rows, columns) = self.git_viewport();
-            let widest = self.widest_diff_row(self.git.diff.scroll_top, rows);
-            let diff = &mut self.git.diff;
-            diff.scroll_left = diff.scroll_left.min(widest.saturating_sub(columns));
+        // 内容が同じ再取得では位置を変えない。
+        if changed {
+            self.clamp_diff_scroll_left();
         }
+    }
+
+    /// 行が短くなった差分で、本文がすべて表示範囲の左に出ないように、横スクロール位置を戻す。
+    pub(super) fn clamp_diff_scroll_left(&mut self) {
+        if self.git.diff.scroll_left == 0 {
+            return;
+        }
+        let (rows, columns) = self.git_viewport();
+        let widest = self.widest_diff_row(self.git.diff.scroll_top, rows);
+        let diff = &mut self.git.diff;
+        diff.scroll_left = diff.scroll_left.min(widest.saturating_sub(columns));
     }
 
     /// Gitのペインにフォーカスがある場合のキー入力（ADR-0010）。
@@ -563,14 +569,16 @@ impl Workspace {
         self.show_diff_cursor();
     }
 
-    fn diff_tab_width(&self) -> usize {
+    pub(super) fn diff_tab_width(&self) -> usize {
+        let config = self.settings.config();
         self.git
             .diff
             .key
             .as_ref()
-            .map_or_else(IndentStyle::default, |(path, _)| {
-                IndentStyle::for_path(path)
-            })
+            .map_or_else(
+                || config.default_indent(),
+                |(path, _)| config.indent_for_path(path),
+            )
             .width()
     }
 

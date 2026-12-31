@@ -14,6 +14,7 @@ use crate::render::{
 };
 use crate::selection::SelectionGranularity;
 use crate::vim::VimMode;
+use crate::{EditorView, ViewId};
 
 /// 変換中の文字列を差し込んだ1行と、文書のバイト位置から表示位置への対応。
 pub(super) struct ComposedLine {
@@ -116,6 +117,40 @@ impl ComposedLine {
 }
 
 /// 外部から受け取った範囲を、文字の境界にそろえる。
+fn cursor_line(buffer: &TextBuffer, view: &EditorView) -> usize {
+    let at = view
+        .composition()
+        .map_or(view.selection().head, |c| c.replace_range.start);
+    buffer.byte_to_point(at).line
+}
+
+/// `mode` で表示する場合の、`head` にあるカーソルの範囲と形。
+fn cursor_in(
+    buffer: &TextBuffer,
+    head: ByteOffset,
+    composed: &ComposedLine,
+    mode: VimMode,
+) -> CursorDraw {
+    let style = if mode == VimMode::Insert {
+        CursorStyle::Bar
+    } else {
+        CursorStyle::Block
+    };
+    let range = if let Some(splice) = composed.splice {
+        let at = composed.display.to_display(splice.start + splice.cursor);
+        at..at
+    } else {
+        let start = composed.display_start(head);
+        let end = if style == CursorStyle::Block && head < composed.end {
+            composed.display_end(buffer.next_grapheme_boundary(head))
+        } else {
+            start
+        };
+        start..end
+    };
+    CursorDraw { range, style }
+}
+
 fn snap(buffer: &TextBuffer, range: &Range<ByteOffset>) -> Range<ByteOffset> {
     buffer.floor_char_boundary(range.start)..buffer.floor_char_boundary(range.end)
 }
@@ -258,7 +293,14 @@ impl Workspace {
         let style_spans = normalize_style_spans(len, &syntax, composed.preedit(), &diagnostics);
 
         let cursor = (is_current_line && self.active_focus() == Focus::Pane(PaneFocus::Editor))
-            .then(|| self.cursor_in(&composed));
+            .then(|| {
+                cursor_in(
+                    self.document().buffer(),
+                    self.view().selection().head,
+                    &composed,
+                    self.vim.mode(),
+                )
+            });
 
         VisibleLine {
             line_index: line,
@@ -282,40 +324,30 @@ impl Workspace {
 
     /// カーソルを描画する行。変換中は、変換中の文字列がある行。
     fn cursor_line(&self) -> usize {
-        let at = self
-            .view()
-            .composition()
-            .map_or(self.view().selection().head, |c| c.replace_range.start);
-        self.document().buffer().byte_to_point(at).line
+        cursor_line(self.document().buffer(), self.view())
     }
 
-    fn cursor_in(&self, composed: &ComposedLine) -> CursorDraw {
-        let style = if self.vim.mode() == VimMode::Insert {
-            CursorStyle::Bar
-        } else {
-            CursorStyle::Block
-        };
-        let range = if let Some(splice) = composed.splice {
-            let at = composed.display.to_display(splice.start + splice.cursor);
-            at..at
-        } else {
-            let head = self.view().selection().head;
-            let start = composed.display_start(head);
-            let end = if style == CursorStyle::Block && head < composed.end {
-                composed.display_end(self.document().buffer().next_grapheme_boundary(head))
-            } else {
-                start
-            };
-            start..end
-        };
-        CursorDraw { range, style }
-    }
-
-    /// カーソルの `(行, 左端の表示列, 表示列数)`。
+    /// アクティブなビューのカーソルの `(行, 左端の表示列, 表示列数)`。
     pub(super) fn cursor_columns(&self) -> (usize, usize, usize) {
-        let line = self.cursor_line();
-        let composed = self.composed_line(line);
-        let range = self.cursor_in(&composed).range;
+        self.cursor_columns_of(self.active_view)
+    }
+
+    /// `id` のビューのカーソルの `(行, 左端の表示列, 表示列数)`。変換中は、変換中の文字列内の
+    /// カーソル。
+    pub(super) fn cursor_columns_of(&self, id: ViewId) -> (usize, usize, usize) {
+        let view = &self.views[&id];
+        let entry = &self.documents[&view.document_id()];
+        let buffer = entry.document.buffer();
+        let head = view.selection().head;
+        let line = cursor_line(buffer, view);
+        let composed = ComposedLine::new(buffer, line, view.composition(), entry.indent.width());
+        // 表示していないビューは、表示に戻るときにはNormalモードになる。
+        let mode = if id == self.active_view {
+            self.vim.mode()
+        } else {
+            VimMode::Normal
+        };
+        let range = cursor_in(buffer, head, &composed, mode).range;
         let column = composed.display.column_of(range.start);
         let width = (composed.display.column_of(range.end) - column).max(1);
         (line, column, width)

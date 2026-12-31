@@ -11,17 +11,18 @@ use std::time::Duration;
 
 use gledit_core::{
     BackgroundKind, ByteOffset, DiffLineKind, DiffRowKind, DisplayColumn, PaneFocus, TextStyleKind,
-    TokenKind, VimMode, Workspace,
+    ThemeColor, TokenKind, VimMode, Workspace,
 };
 use gpui::{
     App, AppContext as _, ClipboardItem, Entity, EntityInputHandler, HeadlessAppContext,
     KeyBinding, KeyDownEvent, Keystroke, Modifiers, PlatformInput, Rgba, ScrollDelta, ScrollEvent,
-    ScrollSource, TouchPhase, WindowHandle, point, px, size,
+    ScrollSource, TouchPhase, WindowHandle, point, px, rgba, size,
 };
 
-use crate::git_view::HEADER_HEIGHT_PX;
-use crate::layout::{LINE_HEIGHT_PX, gutter_width};
-use crate::{CopySelection, GleditAppView, OpenFilePicker, Paste, Quit, Save, theme};
+use crate::git_view::header_height;
+use crate::layout::gutter_width;
+use crate::theme::Theme;
+use crate::{CopySelection, GleditAppView, OpenFilePicker, Paste, Quit, Save, config_file};
 
 struct E2eHarness {
     cx: HeadlessAppContext,
@@ -173,6 +174,50 @@ impl E2eHarness {
             .update(|app| app.read_from_clipboard().and_then(|item| item.text()))
     }
 
+    /// `:` に続けて `command` を入力して実行する。
+    fn command(&mut self, command: &str) {
+        self.press_key(":", Some(":"), Modifiers::shift());
+        self.type_text(command);
+        self.press_key("enter", None, Modifiers::none());
+    }
+
+    /// 反映中の配色。
+    fn theme(&self) -> Theme {
+        self.cx
+            .read_entity(&self.view, |view, _| view.theme.clone())
+    }
+
+    /// 反映中のフォント名、文字の大きさ、行の高さ、1セルの幅。
+    fn metrics(&self) -> (String, f32, f32, f32) {
+        self.cx.read_entity(&self.view, |view, _| {
+            let layout = &view.layout;
+            (
+                layout.font.family.to_string(),
+                layout.font_size.into(),
+                layout.line_height_px,
+                layout.cell_width,
+            )
+        })
+    }
+
+    fn line_height(&self) -> f32 {
+        self.metrics().2
+    }
+
+    /// 描画した `line` 行目の上端。
+    fn line_top(&self, line: usize) -> f32 {
+        self.cx.read_entity(&self.view, |view, _| {
+            view.layout
+                .visible_lines
+                .iter()
+                .find(|rendered| rendered.line_index == line)
+                .expect("rendered line")
+                .text_origin
+                .y
+                .into()
+        })
+    }
+
     /// テストプラットフォームのクリップボードはメモリ上にあり、OSのものは変わらない。
     fn set_clipboard(&mut self, text: &str) {
         let item = ClipboardItem::new_string(text.to_string());
@@ -241,7 +286,7 @@ impl E2eHarness {
         let scale = image_width as f32 / self.width;
         let pixels = |from: f32, to: f32| (from * scale) as usize..(to * scale) as usize;
         let target = [color.r, color.g, color.b].map(|channel| (channel * 255.0).round() as i32);
-        pixels(top, top + LINE_HEIGHT_PX).any(|y| {
+        pixels(top, top + self.line_height()).any(|y| {
             pixels(left, right).any(|x| {
                 let at = (y * image_width + x) * 4;
                 raw[at..at + 3]
@@ -250,6 +295,40 @@ impl E2eHarness {
                     .all(|(&channel, target)| (i32::from(channel) - target).abs() <= 24)
             })
         })
+    }
+
+    /// 撮影した画像の、`line` 行目の表示列 `column` のセルから縁を除いた内側に、`color` に近い
+    /// 画素があるか。
+    fn paints_inside_cell(
+        &self,
+        image: &(u32, u32, Vec<u8>),
+        line: usize,
+        column: usize,
+        color: Rgba,
+    ) -> bool {
+        let (left, top, width) = self.cx.read_entity(&self.view, |view, _| {
+            let rendered = view
+                .layout
+                .visible_lines
+                .iter()
+                .find(|rendered| rendered.line_index == line)
+                .expect("rendered line");
+            let x: f32 = (rendered.text_origin.x + view.layout.column_x(column)).into();
+            let y: f32 = rendered.text_origin.y.into();
+            (x, y, view.layout.cell_width)
+        });
+        let mut x = left + 1.0;
+        while x < left + width - 1.0 {
+            let mut y = top + 1.0;
+            while y < top + self.line_height() - 1.0 {
+                if self.is_painted(image, x, y, color) {
+                    return true;
+                }
+                y += 0.5;
+            }
+            x += 0.5;
+        }
+        false
     }
 
     /// 撮影した画像の、ウィンドウ上の位置 `(x, y)` の色が `color` に近いか。
@@ -282,10 +361,10 @@ impl E2eHarness {
             (f32::from(bounds.left()), f32::from(rendered.text_origin.y))
         });
         let y = match kind {
-            DiffLineKind::DeletedBelow => top + LINE_HEIGHT_PX - 1.5,
-            DiffLineKind::Added | DiffLineKind::Modified => top + LINE_HEIGHT_PX / 2.0,
+            DiffLineKind::DeletedBelow => top + self.line_height() - 1.5,
+            DiffLineKind::Added | DiffLineKind::Modified => top + self.line_height() / 2.0,
         };
-        self.is_painted(image, x + 1.5, y, theme::diff_marker(kind))
+        self.is_painted(image, x + 1.5, y, self.theme().diff_marker(kind))
     }
 
     /// 差分ビューの `row` 行目の左端に、`kind` の色の印があるか。
@@ -299,14 +378,15 @@ impl E2eHarness {
             let bounds = view.layout.last_viewport_bounds.expect("painted viewport");
             let scroll_top = view.workspace.git_view().expect("git view").scroll_top;
             let x: f32 = view.git_layout.divider_x.into();
-            let top = f32::from(bounds.top()) + HEADER_HEIGHT_PX;
-            (x, top + (row - scroll_top) as f32 * LINE_HEIGHT_PX)
+            let top = f32::from(bounds.top()) + header_height(&view.layout);
+            let offset = (row - scroll_top) as f32 * view.layout.line_height_px;
+            (x, top + offset)
         });
         self.is_painted(
             image,
             x + 2.5,
-            y + LINE_HEIGHT_PX / 2.0,
-            theme::diff_marker(kind),
+            y + self.line_height() / 2.0,
+            self.theme().diff_marker(kind),
         )
     }
 
@@ -346,7 +426,7 @@ impl E2eHarness {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 11] = [
+    let cases: [(&str, fn()); 14] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -381,6 +461,15 @@ pub fn run_all() {
         (
             "e2e_git_changes_diff_view_and_gutter",
             e2e_git_changes_diff_view_and_gutter,
+        ),
+        ("e2e_user_config_and_reload", e2e_user_config_and_reload),
+        (
+            "e2e_reload_keeps_the_cursor_visible",
+            e2e_reload_keeps_the_cursor_visible,
+        ),
+        (
+            "e2e_block_cursor_and_translucent_background",
+            e2e_block_cursor_and_translucent_background,
         ),
     ];
 
@@ -748,17 +837,21 @@ fn e2e_syntax_highlighting() {
         let (columns, actual) = harness.token(line, needle);
         assert_eq!(actual, style, "line {line}: {needle}");
         assert!(
-            harness.paints_color(&image, line, columns, theme::text_color(style)),
+            harness.paints_color(&image, line, columns, harness.theme().text_color(style)),
             "line {line}: {needle} is not painted in its color"
         );
     }
     let (columns, _) = harness.token(4, "sum");
-    assert!(!harness.paints_color(
-        &image,
-        4,
-        columns,
-        theme::text_color(TextStyleKind::Syntax(TokenKind::Keyword))
-    ));
+    assert!(
+        !harness.paints_color(
+            &image,
+            4,
+            columns,
+            harness
+                .theme()
+                .text_color(TextStyleKind::Syntax(TokenKind::Keyword))
+        )
+    );
 
     // 入力後の解析はデバウンスするため、時計を進める。
     harness.press_key("g", Some("G"), Modifiers::shift());
@@ -889,6 +982,265 @@ fn e2e_git_changes_diff_view_and_gutter() {
             "line {line}: {kind:?} is not marked"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn e2e_user_config_and_reload() {
+    let temp = std::env::temp_dir().join(format!("gledit_e2e_config_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).expect("create temp project");
+    let source = temp.join("main.go");
+    std::fs::write(
+        &source,
+        "package main\n\nfunc total() int {\n\treturn 1\n}\n",
+    )
+    .expect("write main.go");
+    let config = temp.join("config.toml");
+    let write_config =
+        |content: &str| std::fs::write(&config, content).expect("write the config file");
+    write_config(
+        r##"
+[editor]
+font_family = "Courier New"
+font_size = 18
+
+[theme]
+preset = "catppuccin-latte"
+
+[theme.colors]
+keyword = "#ff00ff"
+gutter_background = "#102030"
+
+[languages.go]
+indent = { width = 8 }
+formatter = { program = "sed", args = ["s/total/sum/"] }
+"##,
+    );
+
+    let mut workspace = Workspace::new();
+    workspace.open_path(&source, None, None);
+    // `gle` の起動と同じ方法で読み込む。
+    config_file::load_at_startup(&mut workspace, Some(config.clone()));
+    let mut harness = E2eHarness::open(workspace, 640.0, 300.0);
+
+    let (family, font_size, line_height, cell_width) = harness.metrics();
+    assert_eq!(
+        (family.as_str(), font_size, line_height),
+        ("Courier New", 18.0, 28.0)
+    );
+    assert!(cell_width > 10.0, "{cell_width}");
+    assert_eq!(harness.line_top(1) - harness.line_top(0), 28.0);
+    assert_eq!(harness.token(3, "return").0, 8..14);
+    assert_eq!(harness.status(), "");
+
+    let image = harness.capture("13_config_latte_theme");
+    assert!(harness.is_painted(&image, 600.0, 220.0, rgba(0xeff1f5ff)));
+    assert!(harness.is_painted(&image, 5.0, 220.0, rgba(0x102030ff)));
+    let (columns, _) = harness.token(2, "func");
+    assert!(harness.paints_color(&image, 2, columns, rgba(0xff00ffff)));
+
+    harness.command("fmt");
+    assert_eq!(harness.status(), "Formatted");
+    assert!(harness.text().contains("func sum() int {"));
+
+    write_config(
+        r#"
+[editor]
+font_size = 12
+line_height = 18
+tab_size = 2
+
+[languages.go]
+formatter = { enabled = false }
+"#,
+    );
+    harness.command("reload-config");
+
+    assert_eq!(harness.status(), "Config: unknown key editor.tab_size");
+    let (family, font_size, line_height, cell_width) = harness.metrics();
+    assert_eq!(
+        (family.as_str(), font_size, line_height),
+        ("Menlo", 12.0, 18.0)
+    );
+    assert!(cell_width < 8.0, "{cell_width}");
+    assert_eq!(harness.line_top(1) - harness.line_top(0), 18.0);
+    assert_eq!(harness.token(3, "return").0, 4..10);
+
+    let image = harness.capture("14_config_reloaded_mocha_theme");
+    assert!(harness.is_painted(&image, 600.0, 220.0, rgba(0x1e1e2eff)));
+    let (columns, _) = harness.token(2, "func");
+    let keyword = harness.theme().color(ThemeColor::Keyword);
+    assert_eq!(keyword, rgba(0xcba6f7ff));
+    assert!(harness.paints_color(&image, 2, columns, keyword));
+
+    harness.command("fmt");
+    assert_eq!(harness.status(), "No formatter configured for main.go");
+
+    write_config("[editor\n");
+    harness.command("reload-config");
+    let status = harness.status();
+    assert!(status.starts_with("Config error: line 1: "), "{status}");
+    assert_eq!(harness.metrics().1, 12.0);
+
+    write_config("[editor]\nfont_family = \"Gledit No Such Font\"\n");
+    harness.command("reload-config");
+    assert_eq!(
+        harness.status(),
+        "Config: font \"Gledit No Such Font\" is not installed; using Menlo"
+    );
+    assert_eq!(harness.metrics().0, "Menlo");
+
+    write_config("[editor]\nfont_family = \"Helvetica\"\n");
+    harness.command("reload-config");
+    assert_eq!(
+        harness.status(),
+        "Config: font \"Helvetica\" is not monospace; using Menlo"
+    );
+    assert_eq!(harness.metrics().0, "Menlo");
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn e2e_reload_keeps_the_cursor_visible() {
+    let temp = std::env::temp_dir().join(format!("gledit_e2e_reload_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).expect("create temp project");
+    let config = temp.join("config.toml");
+    let write_config =
+        |content: &str| std::fs::write(&config, content).expect("write the config file");
+    write_config("[editor]\nfont_family = \"Gledit No Such Font\"\n");
+    let long_lines = format!("{}\n", "x".repeat(60)).repeat(100);
+    let scroll = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            let view = view.workspace.view();
+            (view.scroll_top_line(), view.scroll_left_column().0)
+        })
+    };
+    let assert_cursor_line_shown = |harness: &E2eHarness| {
+        let capacity = harness.cx.read_entity(&harness.view, |view, _| {
+            view.layout.viewport_line_capacity()
+        });
+        let (top, line) = (scroll(harness).0, harness.cursor().0);
+        assert!(
+            (top..top + capacity).contains(&line),
+            "line {line} is outside {top}..+{capacity}"
+        );
+    };
+
+    let mut workspace = Workspace::from_text(&long_lines);
+    config_file::load_at_startup(&mut workspace, Some(config.clone()));
+    let mut harness = E2eHarness::open(workspace, 640.0, 300.0);
+    assert_eq!(
+        harness.status(),
+        "Config: font \"Gledit No Such Font\" is not installed; using Menlo"
+    );
+
+    for _ in 0..11 {
+        harness.press_key("j", Some("j"), Modifiers::none());
+    }
+    write_config("[editor]\nfont_size = 40\n");
+    harness.command("reload-config");
+
+    assert_eq!(harness.status(), "Config reloaded");
+    assert_cursor_line_shown(&harness);
+    harness.capture("15_config_large_font");
+
+    // 配色だけの変更では、カーソルから離れて読んでいる位置を動かさない。
+    harness.scroll_pixels(-300.0, 0.0);
+    let position = scroll(&harness);
+    assert!(position.1 > 0, "{position:?}");
+    write_config("[editor]\nfont_size = 40\n\n[theme]\npreset = \"catppuccin-latte\"\n");
+    harness.command("reload-config");
+
+    assert_eq!(
+        harness.theme().color(ThemeColor::Background),
+        rgba(0xeff1f5ff)
+    );
+    assert_eq!(scroll(&harness), position);
+
+    // 別のタブを表示している間に文字を大きくしても、戻ったタブはカーソルを表示する。
+    write_config("");
+    harness.command("reload-config");
+    let other = temp.join("other.txt");
+    std::fs::write(&other, &long_lines).expect("write other.txt");
+    harness.command(&format!("e {}", other.display()));
+    for _ in 0..8 {
+        harness.press_key("j", Some("j"), Modifiers::none());
+    }
+    let switch_tab = |harness: &mut E2eHarness| {
+        harness.press_key("g", Some("g"), Modifiers::none());
+        harness.press_key("t", Some("t"), Modifiers::none());
+    };
+    switch_tab(&mut harness);
+    write_config("[editor]\nfont_size = 40\n");
+    harness.command("reload-config");
+    switch_tab(&mut harness);
+
+    assert_eq!(harness.cursor().0, 8);
+    assert_cursor_line_shown(&harness);
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn e2e_block_cursor_and_translucent_background() {
+    let temp = std::env::temp_dir().join(format!("gledit_e2e_colors_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).expect("create temp project");
+    let source = temp.join("a.txt");
+    std::fs::write(&source, "MMMM\n").expect("write a.txt");
+    let config = temp.join("config.toml");
+    let write_config =
+        |content: &str| std::fs::write(&config, content).expect("write the config file");
+    write_config("");
+
+    // Gitビューがテストを実行するディレクトリの変更を表示しないように、作業ディレクトリを指定する。
+    let mut workspace = Workspace::new_in_directory(&temp);
+    workspace.open_path(&source, None, None);
+    config_file::load_at_startup(&mut workspace, Some(config.clone()));
+    let mut harness = E2eHarness::open(workspace, 640.0, 300.0);
+
+    for (name, content) in [
+        ("16_cursor_mocha", ""),
+        (
+            "17_cursor_latte",
+            "[theme]\npreset = \"catppuccin-latte\"\n",
+        ),
+        (
+            "18_cursor_opaque_red",
+            "[theme.colors]\ncursor_block = \"#ff0000\"\n",
+        ),
+    ] {
+        write_config(content);
+        harness.command("reload-config");
+        let image = harness.capture(name);
+        let theme = harness.theme();
+        let cursor = theme
+            .color(ThemeColor::Background)
+            .blend(theme.color(ThemeColor::CurrentLine))
+            .blend(theme.color(ThemeColor::CursorBlock));
+
+        // カーソルの色と、その上に描いた文字の色の両方がある。
+        assert!(harness.paints_inside_cell(&image, 0, 0, cursor), "{name}");
+        let text = theme.block_cursor_text_color();
+        assert!(harness.paints_inside_cell(&image, 0, 0, text), "{name}");
+    }
+
+    // 透過する背景を重ねて塗ると、赤が濃くなる。
+    write_config("[theme.colors]\nbackground = \"#ff000080\"\n");
+    harness.command("reload-config");
+    let painted_once = rgba(0x800000ff);
+    let image = harness.capture("19_translucent_background");
+    assert!(harness.is_painted(&image, 600.0, 220.0, painted_once));
+
+    harness.press_key("space", Some(" "), Modifiers::none());
+    harness.press_key("g", Some("g"), Modifiers::none());
+    let git_view_open = harness
+        .cx
+        .read_entity(&harness.view, |view, _| view.workspace.git_view().is_some());
+    assert!(git_view_open);
+    let image = harness.capture("20_translucent_background_git_view");
+    assert!(harness.is_painted(&image, 600.0, 220.0, painted_once));
 
     let _ = std::fs::remove_dir_all(&temp);
 }
