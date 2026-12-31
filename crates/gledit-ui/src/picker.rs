@@ -1,4 +1,4 @@
-//! ファイル名検索とタブ一覧のオーバーレイの描画（ADR-0010、ADR-0011）。
+//! ファイル名検索、タブ一覧、プロジェクトGrepのオーバーレイの描画（ADR-0010、ADR-0011、ADR-0019）。
 
 use std::ops::Range;
 
@@ -59,7 +59,10 @@ impl GleditAppView {
                     .child(input_line_element(view, InputField::PickerQuery).w_full()),
             )
             .children(rows.into_iter().map(|row| row_element(row, theme)))
-            .children(footer(&state).map(|message| div().px_3().text_color(muted).child(message)));
+            .children(
+                footer(overlay, &state)
+                    .map(|message| div().px_3().text_color(muted).child(message)),
+            );
 
         Some(
             div()
@@ -89,26 +92,42 @@ fn header(overlay: Overlay, state: &PickerState, theme: &Theme) -> impl IntoElem
     let title = match overlay {
         Overlay::FilePicker => "Files",
         Overlay::BufferPicker => "Tabs",
+        Overlay::GrepPicker => "Grep",
     };
     let loading = if state.loading { "Loading…  " } else { "" };
     let truncated = if state.truncated { "Truncated  " } else { "" };
+    let count = match overlay {
+        // Grepには絞り込み前の件数がない。
+        Overlay::GrepPicker if state.filtering => "Searching…".to_string(),
+        Overlay::GrepPicker => state.matched.to_string(),
+        Overlay::FilePicker | Overlay::BufferPicker => {
+            format!("{}/{}", state.matched, state.total)
+        }
+    };
     div()
         .flex()
         .justify_between()
         .px_3()
         .text_color(theme.color(ThemeColor::GutterForeground))
         .child(title)
-        .child(format!(
-            "{loading}{truncated}{}/{}",
-            state.matched, state.total
-        ))
+        .child(format!("{loading}{truncated}{count}"))
 }
 
-fn footer(state: &PickerState) -> Option<String> {
+fn footer(overlay: Overlay, state: &PickerState) -> Option<String> {
     if let Some(error) = &state.error {
         return Some(error.clone());
     }
-    (state.matched == 0 && !state.loading && !state.filtering).then(|| "No matches".to_string())
+    if state.matched > 0 || state.loading || state.filtering {
+        return None;
+    }
+    // 変換中の文字列は、まだ検索語ではない。
+    let preedit_len = state.preedit.as_ref().map_or(0, |range| range.len());
+    let message = if overlay == Overlay::GrepPicker && state.query.len() == preedit_len {
+        "Type to search the project"
+    } else {
+        "No matches"
+    };
+    Some(message.to_string())
 }
 
 fn row_element(row: PickerRow, theme: &Theme) -> impl IntoElement + use<> {

@@ -477,6 +477,8 @@ pub enum EditorCommand {
     OpenBufferPicker,
     /// `<Space>g`。
     OpenGitView,
+    /// `<Space>/`。
+    OpenGrepPicker,
     /// `Ctrl+o`。移動履歴を1つ戻る。
     JumpBack,
     /// `Ctrl+i`。移動履歴を1つ進む。
@@ -970,6 +972,7 @@ impl VimState {
             KeyCode::Char('f') => EditorCommand::OpenFilePicker,
             KeyCode::Char('b') => EditorCommand::OpenBufferPicker,
             KeyCode::Char('g') => EditorCommand::OpenGitView,
+            KeyCode::Char('/') => EditorCommand::OpenGrepPicker,
             KeyCode::Char(' ') => EditorCommand::AlternateTab,
             _ => return VimOutcome::Ignored,
         };

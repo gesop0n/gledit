@@ -11,6 +11,7 @@ mod file_walk;
 pub mod formatter;
 mod fuzzy;
 pub mod git;
+mod grep;
 pub mod history;
 pub mod indent;
 pub mod jump;
@@ -39,7 +40,7 @@ pub use config::{
     IndentOverride, LanguageConfig, LspSpec, ThemeColor, ThemeConfig, ThemePreset, config_path,
     parse_config,
 };
-pub use display::{DisplayCell, DisplayLine};
+pub use display::{DisplayCell, DisplayLine, fit_path};
 pub use effect::{
     ConfigFileResult, LoadResult, RequestId, TaskSlot, WorkspaceEffect, WorkspaceEvent,
 };
@@ -54,6 +55,7 @@ pub use git::{
     DIFF_LINE_LIMIT, DiffRow, DiffRowKind, FileDiff, GitDiffKind, GitStatus, GitStatusEntry,
     hunk_marks, new_file_diff, new_file_marks, parse_git_status, parse_unified_diff,
 };
+pub use grep::{GREP_HIT_LIMIT, GrepHit, GrepOverlay, GrepResult};
 pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};
 pub use indent::IndentStyle;
 pub use jump::TargetPosition;

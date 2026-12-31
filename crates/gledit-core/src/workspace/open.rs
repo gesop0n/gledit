@@ -171,8 +171,8 @@ impl Workspace {
         }
     }
 
-    /// Gitの変更一覧と差分ビューから、ディスクにあるファイルを開く。ファイルがなくなって
-    /// いた場合は、新しいファイルとして開かない。
+    /// Gitの変更一覧、差分ビュー、Grepの結果から、ディスクか開いている文書にあるファイルを開く。
+    /// ファイルがなくなっていた場合は、新しいファイルとして開かない。
     pub(super) fn open_existing(&mut self, path: PathBuf, position: Option<TargetPosition>) {
         let active = self.view().document_id();
         let existing = self.find_document(&path);

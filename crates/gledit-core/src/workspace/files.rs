@@ -338,6 +338,8 @@ impl Workspace {
             self.check_document(document);
         }
         self.refresh_git_view();
+        // 開いていないファイルも変更されている可能性があるため、本文の変化を待たずに検索し直す。
+        self.rerun_grep();
     }
 
     pub(super) fn check_document(&mut self, document: DocumentId) {
@@ -448,6 +450,9 @@ impl Workspace {
             }
             WorkspaceEvent::FilesFiltered { request, matches } => {
                 self.on_files_filtered(request, matches);
+            }
+            WorkspaceEvent::ProjectGrepped { request, result } => {
+                self.on_project_grepped(request, result);
             }
             WorkspaceEvent::FileLoaded {
                 request,

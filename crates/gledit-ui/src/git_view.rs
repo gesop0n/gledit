@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use gledit_core::{
     DiffLineKind, DiffRow, DiffRowKind, DisplayLine, FileDiff, GitStatusEntry, GitViewState,
-    PaneFocus, ThemeColor,
+    PaneFocus, ThemeColor, fit_path,
 };
 use gpui::{
     App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
@@ -539,33 +539,9 @@ fn printable(text: &str) -> String {
     text.replace(|ch: char| ch.is_control() && ch != '\t', "\u{fffd}")
 }
 
-/// 表示列に収まらないパスは、ファイル名が残るように前を省略する。
-fn fit_path(path: &str, columns: usize) -> String {
-    let display = DisplayLine::expand(&printable(path), 1);
-    if display.width() <= columns {
-        return display.text().to_string();
-    }
-    let cut = display.width() - columns.saturating_sub(1);
-    let start = display
-        .cells()
-        .iter()
-        .find(|cell| cell.column >= cut)
-        .map_or(display.text().len(), |cell| cell.range.start);
-    format!("…{}", &display.text()[start..])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_long_path_keeps_its_end_within_the_columns() {
-        assert_eq!(fit_path("src/main.rs", 20), "src/main.rs");
-        assert_eq!(fit_path("crates/core/src/main.rs", 10), "…c/main.rs");
-        // 全角の文字は、途中で分けずに省略する。
-        assert_eq!(fit_path("日本語/ファイル.txt", 10), "…イル.txt");
-        assert_eq!(fit_path("a\nb", 5), "a\u{fffd}b");
-    }
 
     #[test]
     fn the_list_follows_the_selection_only_when_it_moves() {

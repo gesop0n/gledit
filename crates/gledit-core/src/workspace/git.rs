@@ -481,6 +481,7 @@ impl Workspace {
             (Prefix::Leader, 'f') => self.open_picker(Overlay::FilePicker),
             (Prefix::Leader, 'b') => self.open_picker(Overlay::BufferPicker),
             (Prefix::Leader, 'g') => self.open_git_view(),
+            (Prefix::Leader, '/') => self.open_picker(Overlay::GrepPicker),
             (Prefix::Leader, ' ') => self.switch_tab_from_git(Self::switch_to_previous_tab),
             (Prefix::G, 'g') => self.move_git_cursor_to(0),
             (Prefix::G, 't') => self.switch_tab_from_git(|ws| ws.cycle_tabs(1)),

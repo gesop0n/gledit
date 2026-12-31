@@ -17,9 +17,9 @@ use std::time::Duration;
 
 use gledit_core::{
     CommandLineKind, CursorStyle, DEFAULT_FONT_FAMILY, KeyCode, KeyEvent, KeyModifiers,
-    LaunchTarget, LspEvent, ProjectScope, RequestId, SearchDirection, TaskSlot, TextStyleKind,
-    ThemeColor, ThemeConfig, VimMode, VimOutcome, Workspace, WorkspaceEffect, WorkspaceEvent,
-    formatter_input, parse_launch_args,
+    LaunchTarget, LspEvent, Overlay, ProjectScope, RequestId, SearchDirection, TaskSlot,
+    TextStyleKind, ThemeColor, ThemeConfig, VimMode, VimOutcome, Workspace, WorkspaceEffect,
+    WorkspaceEvent, formatter_input, parse_launch_args,
 };
 use gpui::{
     AnyElement, App, Bounds, Canvas, ClipboardItem, Context, Entity, EntityInputHandler,
@@ -54,6 +54,8 @@ const QUIT_TIMEOUT: Duration = Duration::from_secs(1);
 const INPUT_DEBOUNCE: Duration = Duration::from_millis(25);
 /// 連続する編集の間は、構文解析を始めないための待ち時間（ADR-0015）。
 const SYNTAX_DEBOUNCE: Duration = Duration::from_millis(40);
+/// 検索語の入力が続く間は、プロジェクト全体の走査を始めないための待ち時間（ADR-0019）。
+const GREP_DEBOUNCE: Duration = Duration::from_millis(100);
 
 struct GleditAppView {
     focus_handle: FocusHandle,
@@ -202,6 +204,7 @@ impl GleditAppView {
                 | WorkspaceEffect::SearchDocument { debounce: true, .. }
                 | WorkspaceEffect::LoadGitDiff { .. } => Some(INPUT_DEBOUNCE),
                 WorkspaceEffect::ParseSyntax { debounce: true, .. } => Some(SYNTAX_DEBOUNCE),
+                WorkspaceEffect::GrepProject { .. } => Some(GREP_DEBOUNCE),
                 _ => None,
             };
             let executor = cx.background_executor().clone();
@@ -239,6 +242,7 @@ impl GleditAppView {
             // 文書内検索も、Workspaceが打ち切りフラグで停止する。
             TaskSlot::DocumentSearch => true,
             TaskSlot::FileFilter => self.workspace.overlay().is_some(),
+            TaskSlot::ProjectGrep => self.workspace.overlay() == Some(Overlay::GrepPicker),
             // Gitビューを閉じた後の結果は、次に開いたときの表示に使う。
             TaskSlot::GitStatus | TaskSlot::GitDiff => true,
             TaskSlot::LoadConfig => true,

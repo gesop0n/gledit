@@ -21,6 +21,7 @@ use crate::file_walk::{FileListing, list_files};
 use crate::formatter::FormatterSpec;
 use crate::fuzzy::{Candidates, FuzzyMatcher};
 use crate::git::{FileDiff, GitDiffKind, GitStatus};
+use crate::grep::{GrepOverlay, GrepResult, grep_project};
 use crate::language::{LanguageDefinition, LanguageId};
 use crate::lsp::{LspCommand, LspEvent};
 use crate::position::ByteOffset;
@@ -44,6 +45,8 @@ pub enum TaskSlot {
     FileIndex,
     /// ファイル名検索の候補の絞り込み。
     FileFilter,
+    /// プロジェクトGrep。
+    ProjectGrep,
     /// 文書内検索。
     DocumentSearch,
     /// 外部フォーマッタでの整形。
@@ -77,6 +80,19 @@ pub enum WorkspaceEffect {
         request: RequestId,
         query: String,
         candidates: Candidates,
+    },
+    /// `root` 以下のファイルから `query` を検索する（ADR-0019）。連続する入力で要求が増えるため、
+    /// 呼び出し側は短く待ってから実行してよい。
+    GrepProject {
+        request: RequestId,
+        root: PathBuf,
+        query: String,
+        /// 開いている未保存の文書。
+        overlays: Vec<GrepOverlay>,
+        /// 返す一致の上限。
+        limit: usize,
+        /// Workspaceが結果を使わなくなると `true` にする。
+        cancel: Arc<AtomicBool>,
     },
     SearchDocument {
         request: RequestId,
@@ -219,6 +235,10 @@ pub enum WorkspaceEvent {
         /// 一致した候補の位置。順位の高い順。
         matches: Vec<usize>,
     },
+    ProjectGrepped {
+        request: RequestId,
+        result: Result<GrepResult, FileIoError>,
+    },
     SearchCompleted {
         request: RequestId,
         document: DocumentId,
@@ -298,6 +318,7 @@ impl WorkspaceEffect {
         match self {
             Self::ListFiles { request, .. }
             | Self::FilterFiles { request, .. }
+            | Self::GrepProject { request, .. }
             | Self::SearchDocument { request, .. }
             | Self::LoadFile { request, .. }
             | Self::ReloadFile { request, .. }
@@ -319,6 +340,7 @@ impl WorkspaceEffect {
         match self {
             Self::ListFiles { .. } => Some(TaskSlot::FileIndex),
             Self::FilterFiles { .. } => Some(TaskSlot::FileFilter),
+            Self::GrepProject { .. } => Some(TaskSlot::ProjectGrep),
             Self::SearchDocument { .. } => Some(TaskSlot::DocumentSearch),
             Self::LoadFile { .. } => Some(TaskSlot::OpenFile),
             Self::ReloadFile { document, .. } => Some(TaskSlot::Reload(*document)),
@@ -396,6 +418,17 @@ impl WorkspaceEffect {
             } => WorkspaceEvent::FilesFiltered {
                 request,
                 matches: FuzzyMatcher::new().rank(&query, candidates.iter()),
+            },
+            Self::GrepProject {
+                request,
+                root,
+                query,
+                overlays,
+                limit,
+                cancel,
+            } => WorkspaceEvent::ProjectGrepped {
+                request,
+                result: grep_project(&root, &query, &overlays, limit, &cancel),
             },
             Self::LoadFile { request, path } => WorkspaceEvent::FileLoaded {
                 request,

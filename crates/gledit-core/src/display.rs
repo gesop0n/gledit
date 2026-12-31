@@ -112,6 +112,23 @@ pub(crate) fn display_width(source: &str, tab_width: usize) -> usize {
         .map_or(0, |(_, column, width)| column + width)
 }
 
+/// `path` を `columns` 表示列に収める。収まらない場合は、ファイル名が残るように前を `…` で
+/// 省略する。改行などの制御文字は、整形できないため置き換える。
+pub fn fit_path(path: &str, columns: usize) -> String {
+    let path = path.replace(|ch: char| ch.is_control() && ch != '\t', "\u{fffd}");
+    let display = DisplayLine::expand(&path, 1);
+    if display.width() <= columns {
+        return display.text().to_string();
+    }
+    let cut = display.width() - columns.saturating_sub(1);
+    let start = display
+        .cells()
+        .iter()
+        .find(|cell| cell.column >= cut)
+        .map_or(display.text().len(), |cell| cell.range.start);
+    format!("…{}", &display.text()[start..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,6 +151,15 @@ mod tests {
         }
         assert_eq!(line.to_display(source.len()), line.text().len());
         assert_eq!(line.width(), 13);
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_end_within_the_columns() {
+        assert_eq!(fit_path("src/main.rs", 20), "src/main.rs");
+        assert_eq!(fit_path("crates/core/src/main.rs", 10), "…c/main.rs");
+        // 全角の文字は、途中で分けずに省略する。
+        assert_eq!(fit_path("日本語/ファイル.txt", 10), "…イル.txt");
+        assert_eq!(fit_path("a\nb", 5), "a\u{fffd}b");
     }
 
     #[test]

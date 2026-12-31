@@ -34,6 +34,8 @@ mod format_tests;
 #[cfg(test)]
 mod git_tests;
 #[cfg(test)]
+mod grep_tests;
+#[cfg(test)]
 mod indent_tests;
 #[cfg(test)]
 mod jump_tests;
@@ -421,6 +423,8 @@ impl Workspace {
         self.start_pending_checks();
         // 編集、再読み込み、タブの切り替えのどれで表示中の本文が変わっても、ここで検索し直す。
         self.refresh_search();
+        // Grepの結果も、開いている文書の本文が変わればここで検索し直す。
+        self.refresh_grep();
         // 同じく、本文や言語が変わった文書の解析をここで要求する。
         self.refresh_syntax();
         self.sync_language_servers();
@@ -634,6 +638,7 @@ impl Workspace {
             EditorCommand::OpenFilePicker => self.open_picker(Overlay::FilePicker),
             EditorCommand::OpenBufferPicker => self.open_picker(Overlay::BufferPicker),
             EditorCommand::OpenGitView => self.open_git_view(),
+            EditorCommand::OpenGrepPicker => self.open_picker(Overlay::GrepPicker),
             EditorCommand::NextTab { index: None } => self.cycle_tabs(1),
             EditorCommand::NextTab { index: Some(index) } => self.go_to_tab(index),
             EditorCommand::PreviousTab { count } => self.cycle_tabs(-(count as isize)),

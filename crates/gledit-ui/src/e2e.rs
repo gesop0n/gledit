@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gledit_core::{
-    BackgroundKind, ByteOffset, DiffLineKind, DiffRowKind, DisplayColumn, PaneFocus, TextStyleKind,
-    ThemeColor, TokenKind, VimMode, Workspace,
+    BackgroundKind, ByteOffset, DiffLineKind, DiffRowKind, DisplayColumn, Overlay, PaneFocus,
+    TextStyleKind, ThemeColor, TokenKind, VimMode, Workspace,
 };
 use gpui::{
     App, AppContext as _, ClipboardItem, Entity, EntityInputHandler, HeadlessAppContext,
@@ -437,7 +437,7 @@ impl E2eHarness {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 16] = [
+    let cases: [(&str, fn()); 17] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -487,6 +487,7 @@ pub fn run_all() {
             "e2e_language_server_runs_with_the_app",
             e2e_language_server_runs_with_the_app,
         ),
+        ("e2e_project_grep_picker", e2e_project_grep_picker),
     ];
 
     for (name, case) in cases {
@@ -902,6 +903,79 @@ fn e2e_language_server_runs_with_the_app() {
     );
     assert!(position("initialized") < position("shutdown"), "{received}");
     assert!(position("shutdown") < position("exit"), "{received}");
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn e2e_project_grep_picker() {
+    let temp = std::env::temp_dir().join(format!("gledit_e2e_grep_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(temp.join("src")).expect("create temp project");
+    std::fs::write(
+        temp.join("README.md"),
+        "# gledit\n\nFind the Needle here.\n",
+    )
+    .expect("write README.md");
+    std::fs::write(
+        temp.join("src/main.rs"),
+        "fn main() {\n    let needle = 1;\n\tprintln!(\"針は {needle} です\");\n}\n",
+    )
+    .expect("write main.rs");
+
+    let mut workspace = Workspace::new_in_directory(&temp);
+    workspace.open_path(&temp.join("README.md"), None, None);
+    let mut harness = E2eHarness::open(workspace, 760.0, 420.0);
+    harness.press_key("l", Some("l"), Modifiers::none());
+    harness.press_key("l", Some("l"), Modifiers::none());
+
+    harness.press_key("space", Some(" "), Modifiers::none());
+    harness.press_key("/", Some("/"), Modifiers::none());
+    harness.type_text("needle");
+    let grep_state = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            let picker = view.workspace.picker().expect("grep picker");
+            (
+                view.workspace.overlay(),
+                picker.query,
+                picker.filtering,
+                picker.matched,
+            )
+        })
+    };
+    // 走査はデバウンスするため、時計を進めるまで結果は出ない。
+    assert_eq!(
+        grep_state(&harness),
+        (Some(Overlay::GrepPicker), "needle".to_string(), true, 0)
+    );
+    harness.cx.advance_clock(Duration::from_millis(150));
+    harness.settle();
+    assert_eq!(
+        grep_state(&harness),
+        (Some(Overlay::GrepPicker), "needle".to_string(), false, 3)
+    );
+    harness.capture("21_grep_picker");
+
+    // 3件目は、タブと日本語の後ろにある。
+    harness.press_key("n", None, Modifiers::control());
+    harness.press_key("n", None, Modifiers::control());
+    harness.press_key("enter", None, Modifiers::none());
+    let active_file = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            let file = view.workspace.file().expect("a file is open");
+            file.path
+                .file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .into_owned()
+        })
+    };
+    assert_eq!(active_file(&harness), "main.rs");
+    let column = "\tprintln!(\"針は {".len();
+    assert_eq!(harness.cursor(), (2, column));
+
+    harness.press_key("o", None, Modifiers::control());
+    assert_eq!(active_file(&harness), "README.md");
+    assert_eq!(harness.cursor(), (0, 2));
     let _ = std::fs::remove_dir_all(&temp);
 }
 

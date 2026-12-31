@@ -15,7 +15,7 @@ use crate::word::is_word_char;
 pub const SEARCH_MATCH_LIMIT: usize = 10_000;
 
 /// 打ち切りの要求を確認する行の間隔。
-const CANCEL_CHECK_LINES: usize = 256;
+pub(crate) const CANCEL_CHECK_LINES: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SearchDirection {
@@ -180,9 +180,7 @@ pub(crate) fn find_matches(
         if number % CANCEL_CHECK_LINES == 0 && cancel.load(Ordering::Relaxed) {
             break;
         }
-        let line = raw
-            .strip_suffix('\n')
-            .map_or(&*raw, |line| line.strip_suffix('\r').unwrap_or(line));
+        let line = line_content(&raw);
         let mut at = 0;
         while let Some(range) = matcher.find_at(line, at) {
             let matched = ByteOffset(line_start + range.start)..ByteOffset(line_start + range.end);
@@ -213,14 +211,21 @@ pub(crate) fn find_matches(
     }
 }
 
-enum Matcher<'a> {
+/// 改行を含む行から、改行を除いた部分。
+pub(crate) fn line_content(raw: &str) -> &str {
+    raw.strip_suffix('\n')
+        .map_or(raw, |line| line.strip_suffix('\r').unwrap_or(line))
+}
+
+/// 固定文字列のスマートケース照合。文書内検索とプロジェクトGrepで共有する。
+pub(crate) enum Matcher<'a> {
     Exact(&'a str),
     /// 小文字にそろえた検索語。
     IgnoreCase(Vec<char>),
 }
 
 impl<'a> Matcher<'a> {
-    fn new(pattern: &'a str) -> Self {
+    pub(crate) fn new(pattern: &'a str) -> Self {
         if pattern.chars().any(char::is_uppercase) {
             Self::Exact(pattern)
         } else {
@@ -229,7 +234,7 @@ impl<'a> Matcher<'a> {
     }
 
     /// `line` の `at` バイト目以降にある、最初の一致のバイト範囲。
-    fn find_at(&self, line: &str, at: usize) -> Option<Range<usize>> {
+    pub(crate) fn find_at(&self, line: &str, at: usize) -> Option<Range<usize>> {
         let rest = &line[at..];
         match self {
             Self::Exact(pattern) => rest

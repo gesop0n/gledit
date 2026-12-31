@@ -1,4 +1,4 @@
-//! ファイル名検索とタブ一覧で共通のピッカー（ADR-0010、ADR-0011）。
+//! ファイル名検索、タブ一覧、プロジェクトGrepで共通のピッカー（ADR-0010、ADR-0011、ADR-0019）。
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -7,15 +7,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{DiskState, Overlay, PaneFocus, Workspace, absolute};
 use crate::composition::Composition;
+use crate::display::fit_path;
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::file_io::FileIoError;
 use crate::file_walk::FileListing;
 use crate::fuzzy::{Candidates, FuzzyMatcher};
+use crate::grep::{GREP_HIT_LIMIT, GrepHit, GrepOverlay, GrepResult};
+use crate::jump::TargetPosition;
 use crate::vim::{KeyCode, KeyEvent, VimOutcome};
-use crate::{ViewId, VirtualText};
+use crate::{DocumentId, DocumentRevision, ViewId, VirtualText};
 
 /// ファイル名検索の候補にするファイル数の上限。
 pub const FILE_LIMIT: usize = 50_000;
+
+/// Grepの行の `相対パス:行番号` に使う表示列数の上限。超える分はパスの前を省略して、一致行が
+/// 一覧に収まるようにする。
+const HIT_LOCATION_COLUMNS: usize = 40;
 
 /// ピッカーの表示に使う状態。候補の行は [`Workspace::picker_rows`] で取得する。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,9 +40,9 @@ pub struct PickerState {
     pub total: usize,
     /// ファイルを列挙している。
     pub loading: bool,
-    /// 現在の検索語の絞り込み結果を待っている。候補の行は直前の結果のままになる。
+    /// 現在の検索語の絞り込みかGrepの結果を待っている。候補の行は直前の結果のままになる。
     pub filtering: bool,
-    /// ファイル数の上限に達して、一部のファイルが候補にない。
+    /// ファイル数かGrepの一致の上限に達して、残りを列挙か検索していない。
     pub truncated: bool,
     pub error: Option<String>,
 }
@@ -56,6 +63,7 @@ pub struct PickerRow {
 enum Target {
     File(PathBuf),
     Tab(ViewId),
+    Hit(GrepHit),
 }
 
 /// 実行中のファイル列挙。破棄すると走査を打ち切らせる。
@@ -72,7 +80,22 @@ impl Drop for Listing {
     }
 }
 
-/// 候補の列挙や絞り込みの結果を待つ間に受け付けた操作。
+/// 実行中のプロジェクトGrep。破棄すると走査を打ち切らせる。
+#[derive(Debug)]
+struct GrepRun {
+    request: RequestId,
+    cancel: Arc<AtomicBool>,
+    /// 検索語を変えずに検索し直している。結果が届いたら、選択していた一致を選び直す。
+    keep_selection: bool,
+}
+
+impl Drop for GrepRun {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// 候補の列挙、絞り込み、Grepの結果を待つ間に受け付けた操作。
 #[derive(Debug, Default)]
 struct Deferred {
     /// 結果が届いた後に適用する、選択の移動量。
@@ -87,7 +110,7 @@ pub(super) struct Picker {
     pub(super) query: String,
     pub(super) composition: Option<Composition>,
     candidates: Candidates,
-    /// `candidates` と同じ順に並ぶ、確定したときの移動先。
+    /// 確定したときの移動先。Grep以外では `candidates` と同じ順に並ぶ。
     targets: Vec<Target>,
     /// 検索語に一致した候補の位置。順位の高い順。
     matches: Vec<usize>,
@@ -97,6 +120,10 @@ pub(super) struct Picker {
     listing: Option<Listing>,
     /// 結果を待っている絞り込み。
     filter: Option<RequestId>,
+    /// 結果を待っているGrep。
+    grep: Option<GrepRun>,
+    /// 最新のGrepを要求した時点の、開いている文書の本文のバージョン。
+    searched: Vec<(DocumentId, DocumentRevision)>,
     deferred: Deferred,
     truncated: bool,
     error: Option<String>,
@@ -115,6 +142,8 @@ impl Picker {
             matcher: FuzzyMatcher::new(),
             listing: None,
             filter: None,
+            grep: None,
+            searched: Vec::new(),
             deferred: Deferred::default(),
             truncated: false,
             error: None,
@@ -126,6 +155,53 @@ impl Picker {
         self.candidates = Candidates::new(labels);
         self.targets = targets;
         self.matches.clear();
+    }
+
+    /// Grepの一致は、絞り込まずにすべて候補にする。
+    fn set_hits(&mut self, hits: Vec<GrepHit>) {
+        self.matches = (0..hits.len()).collect();
+        self.targets = hits.into_iter().map(Target::Hit).collect();
+        self.selected = 0;
+    }
+
+    /// Grepの結果を反映する。
+    fn apply_hits(&mut self, hits: Vec<GrepHit>, keep_selection: bool) {
+        let previous = match self.selected_target() {
+            Some(Target::Hit(hit)) if keep_selection => Some((hit.clone(), self.selected)),
+            _ => None,
+        };
+        self.set_hits(hits);
+        let Some((previous, row)) = previous else {
+            return;
+        };
+        match self.row_of_hit(&previous) {
+            Some(found) => self.selected = found,
+            None => {
+                self.selected = row.min(self.matches.len().saturating_sub(1));
+                // 選んでいた一致がなくなったため、待っていた確定で別の一致へ移らない。
+                self.deferred.accept = false;
+            }
+        }
+    }
+
+    /// `previous` と同じ一致の行。行の増減に備えて、同じファイルの同じ内容のうち、最も近い行を
+    /// 選ぶ。未保存になるとパスの表記が変わるため、ファイルはラベルで比べる。
+    fn row_of_hit(&self, previous: &GrepHit) -> Option<usize> {
+        self.targets
+            .iter()
+            .enumerate()
+            .filter_map(|(row, target)| match target {
+                Target::Hit(hit)
+                    if hit.label == previous.label
+                        && hit.snippet == previous.snippet
+                        && hit.highlight == previous.highlight =>
+                {
+                    Some((hit.line.abs_diff(previous.line), row))
+                }
+                _ => None,
+            })
+            .min()
+            .map(|(_, row)| row)
     }
 
     /// その場で絞り込む。実行中の絞り込みの結果は使わなくなる。
@@ -173,7 +249,7 @@ impl Picker {
 
     /// 現在の検索語に対する候補が、まだそろっていないか。
     fn is_waiting(&self) -> bool {
-        self.listing.is_some() || self.filter.is_some()
+        self.listing.is_some() || self.filter.is_some() || self.grep.is_some()
     }
 
     /// 利用者の選択の移動。結果を待っている間は、届いた候補に対して適用する。
@@ -255,6 +331,8 @@ impl Workspace {
         match kind {
             Overlay::FilePicker => self.start_listing(),
             Overlay::BufferPicker => self.refresh_buffer_picker(),
+            // 検索語を入力するまで検索しない。
+            Overlay::GrepPicker => {}
         }
     }
 
@@ -378,7 +456,114 @@ impl Workspace {
         if let Some(picker) = &mut self.picker {
             picker.deferred = Deferred::default();
         }
-        self.refilter_picker();
+        match self.overlay() {
+            Some(Overlay::GrepPicker) => self.start_grep(false),
+            _ => self.refilter_picker(),
+        }
+    }
+
+    /// Grepのピッカーが開いていれば、検索語を変えずに検索し直す。選択と、結果を待つ操作は保つ。
+    pub(super) fn rerun_grep(&mut self) {
+        if self.overlay() == Some(Overlay::GrepPicker) {
+            self.start_grep(true);
+        }
+    }
+
+    /// 外部の変更の再読み込みや整形で、Grepの後に本文が変わると結果の行がずれるため、検索し直す。
+    pub(super) fn refresh_grep(&mut self) {
+        let Some(picker) = &self.picker else {
+            return;
+        };
+        let changed = picker.searched.iter().any(|(id, revision)| {
+            self.documents
+                .get(id)
+                .is_none_or(|entry| entry.document.revision() != *revision)
+        });
+        if changed {
+            self.rerun_grep();
+        }
+    }
+
+    /// 現在の検索語のGrepを要求する。実行中のGrepは打ち切る。
+    fn start_grep(&mut self, keep_selection: bool) {
+        let root = self.workspace_root();
+        let overlays = self.grep_overlays();
+        let searched = self
+            .document_ids()
+            .into_iter()
+            .map(|id| (id, self.documents[&id].document.revision()))
+            .collect();
+        let request = self.alloc_request_id();
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        // 前の検索語の結果が届く前なら、表示中の行の選択は引き継がない。
+        let keep_selection =
+            keep_selection && picker.grep.as_ref().is_none_or(|grep| grep.keep_selection);
+        picker.searched = searched;
+        picker.grep = None;
+        picker.error = None;
+        if picker.query.is_empty() {
+            picker.set_hits(Vec::new());
+            picker.truncated = false;
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        picker.grep = Some(GrepRun {
+            request,
+            cancel: cancel.clone(),
+            keep_selection,
+        });
+        self.effects.push(WorkspaceEffect::GrepProject {
+            request,
+            root,
+            query: picker.query.clone(),
+            overlays,
+            limit: GREP_HIT_LIMIT,
+            cancel,
+        });
+    }
+
+    /// Grepでディスクの代わりに検索する、未保存の名前付き文書。
+    fn grep_overlays(&self) -> Vec<GrepOverlay> {
+        self.document_ids()
+            .into_iter()
+            .filter_map(|id| {
+                let entry = &self.documents[&id];
+                let file = entry.file.as_ref()?;
+                entry.document.is_dirty().then(|| GrepOverlay {
+                    canonical_path: file.canonical_path.clone(),
+                    label: self.relative_to_workspace_root(&file.path),
+                    snapshot: entry.document.snapshot(),
+                })
+            })
+            .collect()
+    }
+
+    pub(super) fn on_project_grepped(
+        &mut self,
+        request: RequestId,
+        result: Result<GrepResult, FileIoError>,
+    ) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        let Some(run) = picker.grep.take_if(|grep| grep.request == request) else {
+            return;
+        };
+        match result {
+            Ok(found) => {
+                picker.truncated = found.truncated;
+                picker.apply_hits(found.hits, run.keep_selection);
+                self.apply_deferred();
+            }
+            Err(err) => {
+                picker.deferred = Deferred::default();
+                picker.set_hits(Vec::new());
+                picker.truncated = false;
+                picker.error = Some(format!("Failed to search: {err}"));
+            }
+        }
     }
 
     pub(super) fn replace_picker_query(&mut self, range: Range<usize>, text: &str) {
@@ -476,6 +661,14 @@ impl Workspace {
                 }
                 self.open_path(&path, None, None);
             }
+            Target::Hit(hit) => {
+                let position = TargetPosition::Byte {
+                    line: hit.line,
+                    byte_col: hit.byte_col,
+                };
+                // 検索の後に削除されたファイルは、空の新しいファイルとして開かない。
+                self.open_existing(hit.path, Some(position));
+            }
         }
     }
 
@@ -500,9 +693,9 @@ impl Workspace {
             cursor,
             selected: (!picker.matches.is_empty()).then_some(picker.selected),
             matched: picker.matches.len(),
-            total: picker.candidates.len(),
+            total: picker.targets.len(),
             loading: picker.listing.is_some(),
-            filtering: picker.filter.is_some(),
+            filtering: picker.filter.is_some() || picker.grep.is_some(),
             truncated: picker.truncated,
             error: picker.error.clone(),
         })
@@ -517,14 +710,15 @@ impl Workspace {
         (range.start.min(end)..end)
             .map(|row| {
                 let index = picker.matches[row];
-                let candidate = picker.candidates.get(index);
-                let entry = match picker.targets[index] {
+                let entry = match &picker.targets[index] {
                     Target::Tab(view) => self
                         .views
-                        .get(&view)
+                        .get(view)
                         .map(|view| &self.documents[&view.document_id()]),
                     Target::File(_) => None,
+                    Target::Hit(hit) => return hit_row(hit, row == picker.selected),
                 };
+                let candidate = picker.candidates.get(index);
                 PickerRow {
                     label: candidate.text().to_string(),
                     highlights: picker.matcher.positions(&picker.query, candidate),
@@ -535,5 +729,22 @@ impl Workspace {
                 }
             })
             .collect()
+    }
+}
+
+/// Grepの一致の行。`相対パス:行番号  一致行` の形にして、一致した文字を強調する。
+fn hit_row(hit: &GrepHit, selected: bool) -> PickerRow {
+    let line = format!(":{}", hit.line + 1);
+    let path_columns = HIT_LOCATION_COLUMNS.saturating_sub(line.len());
+    let prefix = format!("{}{line}  ", fit_path(&hit.label, path_columns));
+    let start = prefix.chars().count() + hit.snippet[..hit.highlight.start].chars().count();
+    let end = start + hit.snippet[hit.highlight.clone()].chars().count();
+    PickerRow {
+        label: prefix + &hit.snippet,
+        highlights: (start..end).collect(),
+        selected,
+        dirty: false,
+        external_conflict: false,
+        deleted: false,
     }
 }

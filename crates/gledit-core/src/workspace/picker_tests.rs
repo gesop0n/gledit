@@ -11,7 +11,7 @@ use super::{Overlay, Workspace};
 use crate::{KeyEvent, Point, VimMode, WorkspaceEffect};
 
 /// `.git` を持つディレクトリに `files` を作る。
-fn project(files: &[&str]) -> TempDir {
+pub(super) fn project(files: &[&str]) -> TempDir {
     let dir = TempDir::new();
     fs::create_dir(dir.0.join(".git")).unwrap();
     for file in files {
@@ -20,20 +20,20 @@ fn project(files: &[&str]) -> TempDir {
     dir
 }
 
-fn write(dir: &TempDir, name: &str, content: &str) -> PathBuf {
+pub(super) fn write(dir: &TempDir, name: &str, content: &str) -> PathBuf {
     let path = dir.0.join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     dir.file(name, content)
 }
 
-fn labels(ws: &mut Workspace) -> Vec<String> {
+pub(super) fn labels(ws: &mut Workspace) -> Vec<String> {
     ws.picker_rows(0..usize::MAX)
         .into_iter()
         .map(|row| row.label)
         .collect()
 }
 
-fn selected_label(ws: &mut Workspace) -> String {
+pub(super) fn selected_label(ws: &mut Workspace) -> String {
     ws.picker_rows(0..usize::MAX)
         .into_iter()
         .find(|row| row.selected)
