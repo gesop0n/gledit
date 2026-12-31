@@ -146,6 +146,7 @@ impl Editor<'_> {
             | EditorCommand::AlternateTab
             | EditorCommand::OpenFilePicker
             | EditorCommand::OpenBufferPicker
+            | EditorCommand::OpenGitView
             | EditorCommand::EnterSearch { .. }
             | EditorCommand::ConfirmSearch { .. }
             | EditorCommand::SearchNext { .. }

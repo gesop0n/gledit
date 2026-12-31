@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use super::{Focus, PaneFocus, Workspace};
+use super::{Focus, Workspace};
 use crate::buffer::TextBuffer;
 use crate::composition::Composition;
 use crate::position::ByteOffset;
@@ -26,7 +26,8 @@ impl Workspace {
         match self.active_focus() {
             Focus::Overlay(_) => InputTarget::PickerQuery,
             Focus::CommandLine => InputTarget::CommandLine,
-            Focus::Pane(PaneFocus::Editor) => InputTarget::Document,
+            // Gitのペインはテキスト入力を受け付けないため、入力先は本文のままになる。
+            Focus::Pane(_) => InputTarget::Document,
         }
     }
 

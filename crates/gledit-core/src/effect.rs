@@ -2,9 +2,10 @@
 //!
 //! Workspaceは必要な外部処理を [`WorkspaceEffect`] として返し、呼び出し側が実行した結果を
 //! [`WorkspaceEvent`] として受け取る。このクレートはスレッドも非同期ランタイムも持たないため、
-//! どのExecutorで実行するかは呼び出し側が決める。子プロセスも起動しないため、クリップボードと
-//! 外部フォーマッタは呼び出し側が実行する。
+//! どのExecutorで実行するかは呼び出し側が決める。子プロセスも起動しないため、クリップボード、
+//! 外部フォーマッタ、`git` は呼び出し側が実行する。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -19,8 +20,10 @@ use crate::file_io::{
 use crate::file_walk::{FileListing, list_files};
 use crate::formatter::FormatterSpec;
 use crate::fuzzy::{Candidates, FuzzyMatcher};
+use crate::git::{FileDiff, GitDiffKind, GitStatus};
 use crate::language::{LanguageDefinition, LanguageId};
 use crate::position::ByteOffset;
+use crate::render::DiffLineKind;
 use crate::search::{SearchMatches, SearchQuery, find_matches};
 use crate::syntax;
 use crate::{DocumentId, DocumentRevision};
@@ -46,6 +49,12 @@ pub enum TaskSlot {
     Format(DocumentId),
     /// 構文解析。
     SyntaxParse(DocumentId),
+    /// Gitの変更一覧の取得。
+    GitStatus,
+    /// 差分ビューの1ファイルの差分の取得。
+    GitDiff,
+    /// 本文の行差分の取得。
+    DocumentDiff(DocumentId),
 }
 
 #[derive(Debug)]
@@ -101,6 +110,30 @@ pub enum WorkspaceEffect {
         debounce: bool,
         /// Workspaceが結果を使わなくなると `true` にする。
         cancel: Arc<AtomicBool>,
+    },
+    /// `root` を含むリポジトリの変更一覧を `git status` で取得する（ADR-0016）。`root` が
+    /// リポジトリになければ `fallback` を使う。結果は [`WorkspaceEvent::GitStatusLoaded`] で返す。
+    LoadGitStatus {
+        request: RequestId,
+        root: PathBuf,
+        fallback: Option<PathBuf>,
+    },
+    /// 作業ツリーのルート `root` からの相対パス `path` の差分を取得し、
+    /// [`WorkspaceEvent::GitDiffLoaded`] で返す。連続する選択の移動で要求が増えるため、
+    /// 呼び出し側は短く待ってから実行してよい。
+    LoadGitDiff {
+        request: RequestId,
+        root: PathBuf,
+        path: PathBuf,
+        kind: GitDiffKind,
+    },
+    /// ファイル `path` の、`HEAD` と保存済みの内容の行差分を取得し、
+    /// [`WorkspaceEvent::DocumentDiffLoaded`] で返す。`root` は `path` の親ディレクトリ。
+    LoadDocumentDiff {
+        request: RequestId,
+        document: DocumentId,
+        root: PathBuf,
+        path: PathBuf,
     },
     /// システムクリップボードへの書き込み。呼び出し側はすぐに実行する。結果のイベントはない。
     WriteClipboard(String),
@@ -174,6 +207,24 @@ pub enum WorkspaceEvent {
         /// フォーマッタの出力。失敗した場合は、表示する説明。
         result: Result<String, String>,
     },
+    GitStatusLoaded {
+        request: RequestId,
+        /// 失敗した場合は、表示する説明。
+        result: Result<GitStatus, String>,
+    },
+    GitDiffLoaded {
+        request: RequestId,
+        /// 失敗した場合は、表示する説明。
+        result: Result<FileDiff, String>,
+    },
+    DocumentDiffLoaded {
+        request: RequestId,
+        document: DocumentId,
+        /// 差分を取得したファイル。
+        path: PathBuf,
+        /// 変更した行（0始まり）の印。リポジトリの外では空。
+        result: Result<BTreeMap<usize, DiffLineKind>, String>,
+    },
     FileLoaded {
         request: RequestId,
         /// 要求したパスを解決した表記。ファイルがない場合も設定する。
@@ -218,7 +269,10 @@ impl WorkspaceEffect {
             | Self::CheckExternalChange { request, .. }
             | Self::SaveFile { request, .. }
             | Self::FormatDocument { request, .. }
-            | Self::ParseSyntax { request, .. } => Some(*request),
+            | Self::ParseSyntax { request, .. }
+            | Self::LoadGitStatus { request, .. }
+            | Self::LoadGitDiff { request, .. }
+            | Self::LoadDocumentDiff { request, .. } => Some(*request),
             Self::WriteClipboard(_) => None,
         }
     }
@@ -234,16 +288,23 @@ impl WorkspaceEffect {
             Self::CheckExternalChange { document, .. } => Some(TaskSlot::ExternalCheck(*document)),
             Self::FormatDocument { document, .. } => Some(TaskSlot::Format(*document)),
             Self::ParseSyntax { document, .. } => Some(TaskSlot::SyntaxParse(*document)),
+            Self::LoadGitStatus { .. } => Some(TaskSlot::GitStatus),
+            Self::LoadGitDiff { .. } => Some(TaskSlot::GitDiff),
+            Self::LoadDocumentDiff { document, .. } => Some(TaskSlot::DocumentDiff(*document)),
             Self::SaveFile { .. } | Self::WriteClipboard(_) => None,
         }
     }
 
     /// ファイルI/O、絞り込み、検索、構文解析を実行して結果を返す。時間がかかるため、UIスレッドの
-    /// 外で呼ぶ。[`Self::WriteClipboard`] と [`Self::FormatDocument`] は呼び出し側が実行するため、
-    /// `None` を返す。打ち切られた構文解析も `None` を返す。
+    /// 外で呼ぶ。[`Self::WriteClipboard`]、[`Self::FormatDocument`]、`git` を実行する要求は
+    /// 呼び出し側が実行するため、`None` を返す。打ち切られた構文解析も `None` を返す。
     pub fn run(self) -> Option<WorkspaceEvent> {
         let event = match self {
-            Self::WriteClipboard(_) | Self::FormatDocument { .. } => return None,
+            Self::WriteClipboard(_)
+            | Self::FormatDocument { .. }
+            | Self::LoadGitStatus { .. }
+            | Self::LoadGitDiff { .. }
+            | Self::LoadDocumentDiff { .. } => return None,
             Self::ParseSyntax {
                 request,
                 document,

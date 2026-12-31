@@ -1,0 +1,488 @@
+//! `git` の出力を解釈する純粋な関数とデータモデル（ADR-0016）。
+//!
+//! このモジュールは子プロセスを起動しない。`git` は呼び出し側が実行し、標準出力のバイト列を
+//! 渡す（ADR-0009）。
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use crate::history::{AppliedEdit, EditHistory, HistoryNodeId};
+use crate::render::DiffLineKind;
+
+/// 差分ビューに表示する行数（ハンク見出しを除く）の上限。超える差分は表示を省略する。
+pub const DIFF_LINE_LIMIT: usize = 10_000;
+
+const NO_NEWLINE: &str = "\\ No newline at end of file";
+
+/// 変更一覧の1件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitStatusEntry {
+    /// リポジトリのルートからの相対パス。
+    pub path: PathBuf,
+    /// 名前の変更やコピーの元。
+    pub orig_path: Option<PathBuf>,
+    /// porcelain形式の1文字目（インデックス側の状態）。
+    pub index: char,
+    /// porcelain形式の2文字目（作業ツリー側の状態）。
+    pub worktree: char,
+    /// 未追跡の入れ子のリポジトリのように、ファイルではなくディレクトリを指す。
+    pub directory: bool,
+}
+
+impl GitStatusEntry {
+    pub fn is_untracked(&self) -> bool {
+        self.index == '?'
+    }
+
+    /// マージの競合が解決されていない。
+    pub fn is_unmerged(&self) -> bool {
+        self.index == 'U'
+            || self.worktree == 'U'
+            || matches!((self.index, self.worktree), ('A', 'A') | ('D', 'D'))
+    }
+
+    /// 作業ツリーにファイルがない。
+    pub fn is_deleted(&self) -> bool {
+        match (self.index, self.worktree) {
+            ('D', 'D') => true,
+            // 片方だけが削除した競合では、残した側の内容が作業ツリーにある。
+            _ if self.is_unmerged() => false,
+            (index, worktree) => worktree == 'D' || (index == 'D' && worktree == ' '),
+        }
+    }
+}
+
+/// リポジトリの変更の一覧。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitStatus {
+    /// 作業ツリーのルート。
+    pub root: PathBuf,
+    pub entries: Vec<GitStatusEntry>,
+}
+
+/// `git status --porcelain=v1 -z` の出力を解釈する。
+pub fn parse_git_status(output: &[u8]) -> Vec<GitStatusEntry> {
+    let mut fields = output.split(|&byte| byte == 0);
+    let mut entries = Vec::new();
+    while let Some(field) = fields.next() {
+        let [index, worktree, b' ', path @ ..] = field else {
+            continue;
+        };
+        let renamed = [index, worktree]
+            .iter()
+            .any(|&&code| matches!(code, b'R' | b'C'));
+        // `-z` では、移動先の次の要素が移動元になる。
+        let orig_path = if renamed {
+            fields.next().map(path_from_bytes)
+        } else {
+            None
+        };
+        // 無視しているファイル。
+        if *index == b'!' || path.is_empty() {
+            continue;
+        }
+        entries.push(GitStatusEntry {
+            path: path_from_bytes(path),
+            orig_path,
+            index: char::from(*index),
+            worktree: char::from(*worktree),
+            directory: path.ends_with(b"/"),
+        });
+    }
+    entries
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+}
+
+/// 差分の取り方。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitDiffKind {
+    /// 追跡しているファイル。`HEAD` と作業ツリーを比べる。
+    Tracked { orig_path: Option<PathBuf> },
+    /// 未追跡のファイル。内容全体を追加として扱う。
+    Untracked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffRowKind {
+    HunkHeader,
+    Context,
+    Added,
+    Removed,
+    /// `\ No newline at end of file`。
+    NoNewline,
+}
+
+/// ユニファイド差分の1行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffRow {
+    pub kind: DiffRowKind,
+    /// 変更前の行番号（1始まり）。
+    pub old_line: Option<usize>,
+    /// 変更後の行番号（1始まり）。
+    pub new_line: Option<usize>,
+    /// この行から本文を開くときに移動する、変更後の行番号（1始まり）。削除した行とハンク見出しは
+    /// ハンクの変更後の先頭行になる。
+    pub target_line: usize,
+    /// 行頭の記号と改行を除いた内容。ハンク見出しは行全体。
+    pub text: String,
+}
+
+/// 1ファイルの差分。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileDiff {
+    Text(Vec<DiffRow>),
+    /// バイナリファイルのため表示しない。
+    Binary,
+    /// 大きすぎるため表示しない。
+    TooLarge,
+    /// 内容の変更がない（モードの変更や名前の変更だけの場合など）。
+    Empty,
+}
+
+impl FileDiff {
+    pub fn rows(&self) -> &[DiffRow] {
+        match self {
+            Self::Text(rows) => rows,
+            Self::Binary | Self::TooLarge | Self::Empty => &[],
+        }
+    }
+}
+
+/// `@@ -a,b +c,d @@` の範囲。
+struct HunkRange {
+    old_start: usize,
+    old_len: usize,
+    new_start: usize,
+    new_len: usize,
+}
+
+fn parse_hunk_header(line: &str) -> Option<HunkRange> {
+    let body = line.strip_prefix("@@ -")?;
+    let (old, rest) = body.split_once(" +")?;
+    let (new, _) = rest.split_once(" @@")?;
+    let range = |range: &str| -> Option<(usize, usize)> {
+        match range.split_once(',') {
+            Some((start, len)) => Some((start.parse().ok()?, len.parse().ok()?)),
+            None => Some((range.parse().ok()?, 1)),
+        }
+    };
+    let (old_start, old_len) = range(old)?;
+    let (new_start, new_len) = range(new)?;
+    Some(HunkRange {
+        old_start,
+        old_len,
+        new_start,
+        new_len,
+    })
+}
+
+/// 読んでいるハンクの、次の行番号と残りの行数。
+struct Hunk {
+    old_line: usize,
+    new_line: usize,
+    old_left: usize,
+    new_left: usize,
+    /// 削除した行から移動する、変更後の行番号。
+    target: usize,
+}
+
+impl Hunk {
+    fn new(range: &HunkRange) -> Self {
+        Self {
+            old_line: range.old_start,
+            new_line: range.new_start,
+            old_left: range.old_len,
+            new_left: range.new_len,
+            target: range.new_start.max(1),
+        }
+    }
+
+    fn expects_lines(&self) -> bool {
+        self.old_left > 0 || self.new_left > 0
+    }
+
+    fn row(&mut self, line: &str) -> DiffRow {
+        let (kind, content) = match line.as_bytes().first() {
+            Some(b'+') => (DiffRowKind::Added, &line[1..]),
+            Some(b'-') => (DiffRowKind::Removed, &line[1..]),
+            Some(b'\\') => (DiffRowKind::NoNewline, line),
+            Some(b' ') => (DiffRowKind::Context, &line[1..]),
+            // `diff.suppressBlankEmpty` を設定していると、空の行には空白が付かない。
+            _ => (DiffRowKind::Context, line),
+        };
+        let mut row = DiffRow {
+            kind,
+            old_line: None,
+            new_line: None,
+            target_line: self.target,
+            text: content.strip_suffix('\r').unwrap_or(content).to_string(),
+        };
+        if matches!(kind, DiffRowKind::Removed | DiffRowKind::Context) {
+            row.old_line = Some(self.old_line);
+            self.old_line += 1;
+            self.old_left = self.old_left.saturating_sub(1);
+        }
+        if matches!(kind, DiffRowKind::Added | DiffRowKind::Context) {
+            row.new_line = Some(self.new_line);
+            row.target_line = self.new_line;
+            self.new_line += 1;
+            self.new_left = self.new_left.saturating_sub(1);
+        }
+        row
+    }
+}
+
+/// `git diff` のユニファイド差分を解釈する。ハンク見出しを除く行が `max_lines` を超える場合は
+/// [`FileDiff::TooLarge`] を返す。
+pub fn parse_unified_diff(output: &[u8], max_lines: usize) -> FileDiff {
+    let text = String::from_utf8_lossy(output);
+    let mut rows: Vec<DiffRow> = Vec::new();
+    let mut hunk: Option<Hunk> = None;
+    let mut binary = false;
+    let mut lines = 0usize;
+    for line in text.split('\n') {
+        match &mut hunk {
+            // 行数を数えて読むため、`--- ` で始まる削除行をファイル見出しと取り違えない。
+            Some(current) if current.expects_lines() || line.starts_with('\\') => {
+                let mut row = current.row(line);
+                if row.kind == DiffRowKind::NoNewline {
+                    row.target_line = rows.last().map_or(row.target_line, |last| last.target_line);
+                } else {
+                    lines += 1;
+                    if lines > max_lines {
+                        return FileDiff::TooLarge;
+                    }
+                }
+                rows.push(row);
+            }
+            _ => match parse_hunk_header(line) {
+                Some(range) => {
+                    let next = Hunk::new(&range);
+                    rows.push(DiffRow {
+                        kind: DiffRowKind::HunkHeader,
+                        old_line: None,
+                        new_line: None,
+                        target_line: next.target,
+                        text: line.strip_suffix('\r').unwrap_or(line).to_string(),
+                    });
+                    hunk = Some(next);
+                }
+                None => {
+                    hunk = None;
+                    binary |= line.starts_with("Binary files ") || line == "GIT binary patch";
+                }
+            },
+        }
+    }
+    if binary {
+        FileDiff::Binary
+    } else if rows.is_empty() {
+        FileDiff::Empty
+    } else {
+        FileDiff::Text(rows)
+    }
+}
+
+/// 内容の行数。NULを含むバイナリでは `None`。
+fn text_line_count(content: &[u8]) -> Option<usize> {
+    if content.contains(&0) {
+        return None;
+    }
+    let newlines = content.iter().filter(|&&byte| byte == b'\n').count();
+    let unterminated = !content.is_empty() && !content.ends_with(b"\n");
+    Some(newlines + usize::from(unterminated))
+}
+
+/// 全体が追加されたファイル（未追跡など）の内容を、差分にする。NULを含む内容はバイナリとして
+/// 扱い、`max_lines` 行を超える場合は [`FileDiff::TooLarge`] を返す。
+pub fn new_file_diff(content: &[u8], max_lines: usize) -> FileDiff {
+    let Some(count) = text_line_count(content) else {
+        return FileDiff::Binary;
+    };
+    if count == 0 {
+        return FileDiff::Empty;
+    }
+    if count > max_lines {
+        return FileDiff::TooLarge;
+    }
+    let terminated = content.ends_with(b"\n");
+    let text = String::from_utf8_lossy(content);
+    let header = DiffRow {
+        kind: DiffRowKind::HunkHeader,
+        old_line: None,
+        new_line: None,
+        target_line: 1,
+        text: format!("@@ -0,0 +1,{count} @@"),
+    };
+    let added = text.split_inclusive('\n').zip(1..).map(|(line, number)| {
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        DiffRow {
+            kind: DiffRowKind::Added,
+            old_line: None,
+            new_line: Some(number),
+            target_line: number,
+            text: line.strip_suffix('\r').unwrap_or(line).to_string(),
+        }
+    });
+    let no_newline = (!terminated).then(|| DiffRow {
+        kind: DiffRowKind::NoNewline,
+        old_line: None,
+        new_line: None,
+        target_line: count,
+        text: NO_NEWLINE.to_string(),
+    });
+    FileDiff::Text(
+        std::iter::once(header)
+            .chain(added)
+            .chain(no_newline)
+            .collect(),
+    )
+}
+
+/// `git diff -U0` の出力のハンク見出しから、変更後の本文の行（0始まり）に付ける印を求める。
+/// 削除した行と置き換えた追加行は [`DiffLineKind::Modified`]、それ以外の追加行は
+/// [`DiffLineKind::Added`]、追加のない削除は直前の行の [`DiffLineKind::DeletedBelow`] になる。
+/// 差分の本文は読み込まない。印が `max_lines` 行を超える場合は、一部の印だけを返さずに空にする。
+pub fn hunk_marks(output: &[u8], max_lines: usize) -> BTreeMap<usize, DiffLineKind> {
+    let mut marks = BTreeMap::new();
+    // 内容の行は記号で始まるため、見出しと取り違えない。
+    let headers = output
+        .split(|&byte| byte == b'\n')
+        .filter(|line| line.starts_with(b"@@ -"))
+        .filter_map(|line| parse_hunk_header(&String::from_utf8_lossy(line)));
+    for range in headers {
+        if marks.len().saturating_add(range.new_len.max(1)) > max_lines {
+            return BTreeMap::new();
+        }
+        // 追加のないハンクの開始位置は、削除の直前の行を指す。先頭の行より前の削除は、上に
+        // 行がないため先頭の行に付ける。
+        if range.new_len == 0 {
+            if range.old_len > 0 {
+                marks
+                    .entry(range.new_start.saturating_sub(1))
+                    .or_insert(DiffLineKind::DeletedBelow);
+            }
+            continue;
+        }
+        for offset in 0..range.new_len {
+            let kind = if offset < range.old_len {
+                DiffLineKind::Modified
+            } else {
+                DiffLineKind::Added
+            };
+            marks.insert(range.new_start.saturating_sub(1) + offset, kind);
+        }
+    }
+    marks
+}
+
+/// 全体が追加されたファイル（未追跡など）の内容の印。バイナリと、`max_lines` 行を超える内容では
+/// 空にする。
+pub fn new_file_marks(content: &[u8], max_lines: usize) -> BTreeMap<usize, DiffLineKind> {
+    match text_line_count(content) {
+        Some(count) if count <= max_lines => {
+            (0..count).map(|line| (line, DiffLineKind::Added)).collect()
+        }
+        Some(_) | None => BTreeMap::new(),
+    }
+}
+
+/// 文書の行差分の印。保存済みの内容に対して取得し、その内容から現在の本文までの行の追加と
+/// 削除に合わせて移動する。編集中の本文と `HEAD` の差分は計算しない。
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LineMarks {
+    saved: BTreeMap<usize, DiffLineKind>,
+    /// `saved` が対応する本文を指す、履歴の位置。
+    saved_node: HistoryNodeId,
+    shown: BTreeMap<usize, DiffLineKind>,
+}
+
+impl LineMarks {
+    /// 現在の本文の行に対応する印。
+    pub(crate) fn get(&self) -> &BTreeMap<usize, DiffLineKind> {
+        &self.shown
+    }
+
+    /// `saved_node` の本文に対する印 `marks` に置き換える。
+    pub(crate) fn set(
+        &mut self,
+        marks: BTreeMap<usize, DiffLineKind>,
+        saved_node: HistoryNodeId,
+        history: &EditHistory,
+    ) {
+        if marks.is_empty() {
+            self.shown.clear();
+        } else if history.edits_since(saved_node).is_none() {
+            // 現在の本文の行へ対応づけられないため、表示中の印を残す。
+            return;
+        }
+        self.saved = marks;
+        self.saved_node = saved_node;
+        self.replay(history);
+    }
+
+    /// 印を取得した内容から現在の本文まで履歴をたどり、印の位置を計算し直す。削除した行の印は、
+    /// Undoするとこれで戻る。たどれない場合は、[`Self::follow_edit`] で移動した位置を残す。
+    pub(crate) fn replay(&mut self, history: &EditHistory) {
+        if self.saved.is_empty() {
+            return;
+        }
+        if let Some(edits) = history.edits_since(self.saved_node) {
+            self.shown.clone_from(&self.saved);
+            for (edit, inverted) in edits {
+                shift_marks(&mut self.shown, edit, inverted);
+            }
+        }
+    }
+
+    /// 新しい編集を記録する前に呼ぶ。Redoが捨てられて印を取得した内容へ進めなくなる場合は、
+    /// 現在の位置と表示中の印を、以後の基準にする。
+    pub(crate) fn rebase_before_edit(&mut self, history: &EditHistory) {
+        if history.can_redo_to(self.saved_node) {
+            self.saved.clone_from(&self.shown);
+            self.saved_node = history.current_node();
+        }
+    }
+
+    /// 本文に適用した `edit` に合わせて、印の行を動かす。`inverted` の場合は、`edit` を
+    /// 打ち消した。
+    pub(crate) fn follow_edit(&mut self, edit: &AppliedEdit, inverted: bool) {
+        shift_marks(&mut self.shown, edit, inverted);
+    }
+}
+
+/// `edit` の行の追加と削除に合わせて印の行を動かす。`inverted` の場合は、`edit` を打ち消す。
+fn shift_marks(marks: &mut BTreeMap<usize, DiffLineKind>, edit: &AppliedEdit, inverted: bool) {
+    let newlines = |text: &str| text.bytes().filter(|&byte| byte == b'\n').count();
+    let (mut removed, mut added) = (newlines(&edit.old_text), newlines(&edit.new_text));
+    if inverted {
+        std::mem::swap(&mut removed, &mut added);
+    }
+    if removed == added || marks.is_empty() {
+        return;
+    }
+    let first = edit.first_moved_line;
+    *marks = std::mem::take(marks)
+        .into_iter()
+        .filter_map(|(line, kind)| {
+            if line >= first + removed {
+                Some((line - removed + added, kind))
+            } else {
+                (line < first + added).then_some((line, kind))
+            }
+        })
+        .collect();
+}
+
+#[cfg(test)]
+mod tests;

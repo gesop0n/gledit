@@ -6,6 +6,8 @@ pub const TEXT_PADDING_LEFT_PX: f32 = 12.0;
 pub const FONT_SIZE_PX: f32 = 14.0;
 /// ガターの左端にある、差分マーカーを描く帯の幅。
 pub const DIFF_STRIP_WIDTH_PX: f32 = 3.0;
+/// 削除があった位置を示すマーカーの幅。
+pub const DELETED_MARKER_WIDTH_PX: f32 = 8.0;
 pub const GUTTER_PADDING_RIGHT_PX: f32 = 14.0;
 const GUTTER_PADDING_LEFT_PX: f32 = 8.0;
 const MIN_LINE_NUMBER_DIGITS: u32 = 4;

@@ -41,6 +41,9 @@ pub struct AppliedEdit {
     pub range: Range<ByteOffset>,
     pub old_text: String,
     pub new_text: String,
+    /// この編集で行が増減する場合に、位置が変わり始める行。打ち消す向きに適用する場合も
+    /// 同じ行になる。
+    pub first_moved_line: usize,
 }
 
 impl AppliedEdit {
@@ -167,6 +170,40 @@ impl EditHistory {
 
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty() && !self.has_uncommitted_edits()
+    }
+
+    /// `node` の状態の本文を現在の本文にする編集を、適用する順に返す。2つ目の値が `true` の
+    /// 編集は、打ち消す向きに適用する。`node` が今の履歴からたどれない場合は `None`。
+    pub(crate) fn edits_since(&self, node: HistoryNodeId) -> Option<Vec<(&AppliedEdit, bool)>> {
+        let done = if node == self.current_node {
+            Some(self.undo_stack.len())
+        } else {
+            self.undo_stack
+                .iter()
+                .position(|entry| entry.before_node == node)
+        };
+        if let Some(from) = done {
+            let open = self.open_transaction.iter().flat_map(|tx| &tx.edits);
+            let edits = self.undo_stack[from..]
+                .iter()
+                .flat_map(|entry| &entry.edits)
+                .chain(open);
+            return Some(edits.map(|edit| (edit, false)).collect());
+        }
+        // `node` より前まで戻っている。Redoの並びは、`node` に近い側が先頭になる。
+        let from = self
+            .redo_stack
+            .iter()
+            .position(|entry| entry.after_node == node)?;
+        let edits = self.redo_stack[from..]
+            .iter()
+            .flat_map(|entry| entry.edits.iter().rev());
+        Some(edits.map(|edit| (edit, true)).collect())
+    }
+
+    /// Redoで `node` の状態へ進めるか。
+    pub(crate) fn can_redo_to(&self, node: HistoryNodeId) -> bool {
+        self.redo_stack.iter().any(|entry| entry.after_node == node)
     }
 
     pub fn begin_transaction(&mut self, selection_before: Selection) {
@@ -346,10 +383,21 @@ pub(crate) fn apply_text_edit(buffer: &mut TextBuffer, edit: TextEdit) -> Applie
     let end = buffer.floor_char_boundary(edit.range.end).max(start);
     let clamped_range = start..end;
     let old_text = buffer.slice_to_string(clamped_range.clone());
+    let point = buffer.byte_to_point(start);
+    let line_was_empty = point.byte_col == 0 && buffer.line_end_byte(point.line) == Some(start);
     buffer.replace(clamped_range.clone(), &edit.new_text);
+    // 行の途中から編集した行は残る。空行の後ろへの行の追加と削除（末尾の行の `dd`、空行への
+    // 行の貼り付け）も、編集の前後で空行が残る。改行で終わる内容は、空行自体を削除または
+    // 追加している。
+    let keeps_start_line = point.byte_col > 0
+        || (line_was_empty
+            && buffer.line_end_byte(point.line) == Some(start)
+            && !old_text.ends_with('\n')
+            && !edit.new_text.ends_with('\n'));
     AppliedEdit {
         range: clamped_range,
         old_text,
         new_text: edit.new_text,
+        first_moved_line: point.line + usize::from(keeps_start_line),
     }
 }

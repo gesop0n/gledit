@@ -463,6 +463,8 @@ pub enum EditorCommand {
     OpenFilePicker,
     /// `<Space>b`。
     OpenBufferPicker,
+    /// `<Space>g`。
+    OpenGitView,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -951,6 +953,7 @@ impl VimState {
         let command = match key.code {
             KeyCode::Char('f') => EditorCommand::OpenFilePicker,
             KeyCode::Char('b') => EditorCommand::OpenBufferPicker,
+            KeyCode::Char('g') => EditorCommand::OpenGitView,
             KeyCode::Char(' ') => EditorCommand::AlternateTab,
             _ => return VimOutcome::Ignored,
         };

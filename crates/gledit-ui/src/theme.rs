@@ -1,8 +1,8 @@
 //! 配色と、コアの描画データの種類から色への対応。
 
 use gledit_core::{
-    BackgroundKind, CursorStyle, DiagnosticUnderline, DiffLineKind, TextStyleKind, TokenKind,
-    VimMode,
+    BackgroundKind, CursorStyle, DiagnosticUnderline, DiffLineKind, DiffRowKind, GitStatusEntry,
+    PaneFocus, TextStyleKind, TokenKind, VimMode,
 };
 use gpui::{Font, Rgba, SharedString, rgb, rgba};
 
@@ -29,7 +29,8 @@ pub fn background(kind: BackgroundKind) -> Rgba {
     match kind {
         BackgroundKind::DiffLine(DiffLineKind::Added) => rgba(0xa6e3a11f),
         BackgroundKind::DiffLine(DiffLineKind::Modified) => rgba(0x89b4fa1f),
-        BackgroundKind::DiffLine(DiffLineKind::DeletedBelow) => rgba(0xf38ba81f),
+        // 削除されたのはこの行ではないため、行の背景は塗らずガターの印だけで示す。
+        BackgroundKind::DiffLine(DiffLineKind::DeletedBelow) => rgba(0x00000000),
         BackgroundKind::CurrentLine => rgba(0x31324480),
         BackgroundKind::MatchingBracket => rgba(0x9399b24d),
         BackgroundKind::SearchMatch => rgba(0xf9e2af40),
@@ -44,6 +45,45 @@ pub fn diff_marker(kind: DiffLineKind) -> Rgba {
         DiffLineKind::Modified => 0x89b4fa,
         DiffLineKind::DeletedBelow => 0xf38ba8,
     })
+}
+
+/// 差分ビューの追加行と削除行の背景色。
+pub fn diff_row_background(kind: DiffRowKind) -> Option<Rgba> {
+    match kind {
+        DiffRowKind::Added => Some(rgba(0xa6e3a126)),
+        DiffRowKind::Removed => Some(rgba(0xf38ba826)),
+        DiffRowKind::HunkHeader => Some(rgba(0x89b4fa1a)),
+        DiffRowKind::Context | DiffRowKind::NoNewline => None,
+    }
+}
+
+/// 差分ビューのカーソル行に重ねる色。差分ビューにフォーカスがあるときは濃くする。
+pub fn diff_cursor_color(focused: bool) -> Rgba {
+    rgba(if focused { 0xcdd6f42e } else { 0xcdd6f412 })
+}
+
+/// 変更一覧の状態を表す2文字の色。
+pub fn git_status_color(entry: &GitStatusEntry) -> Rgba {
+    rgb(if entry.is_unmerged() {
+        0xfab387
+    } else if entry.is_deleted() {
+        0xf38ba8
+    } else if entry.is_untracked() || entry.index == 'A' {
+        0xa6e3a1
+    } else if matches!(entry.index, 'R' | 'C') {
+        0xcba6f7
+    } else {
+        0x89b4fa
+    })
+}
+
+/// ステータスバーの、Gitビューのペインの文言と背景色。
+pub fn pane_badge(focus: PaneFocus) -> Option<(&'static str, Rgba)> {
+    match focus {
+        PaneFocus::Editor => None,
+        PaneFocus::GitChanges => Some(("GIT", rgb(0xfab387))),
+        PaneFocus::DiffView => Some(("DIFF", rgb(0x94e2d5))),
+    }
 }
 
 pub fn text_color(style: TextStyleKind) -> Rgba {

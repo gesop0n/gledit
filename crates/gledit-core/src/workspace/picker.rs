@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{DiskState, Overlay, Workspace, absolute};
+use super::{DiskState, Overlay, PaneFocus, Workspace, absolute};
 use crate::composition::Composition;
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::file_io::FileIoError;
@@ -250,6 +250,7 @@ impl Workspace {
         self.active_view_mut().clear_composition();
         self.cancel_command_line();
         self.vim.on_focus_lost();
+        self.git.drop_pending();
         self.picker = Some(Picker::new(kind));
         match kind {
             Overlay::FilePicker => self.start_listing(),
@@ -264,7 +265,7 @@ impl Workspace {
     /// ファイル名検索のルート。起動時に決まり、後から開くファイルでは変わらない
     /// （ADR-0011）。`gle <directory>` のディレクトリ、`gle <file>` のファイルの親、起動時の
     /// カレントディレクトリの順に選ぶ。
-    fn search_root(&self) -> PathBuf {
+    pub(super) fn search_root(&self) -> PathBuf {
         self.working_directory
             .as_deref()
             .map(absolute)
@@ -475,6 +476,8 @@ impl Workspace {
         };
         self.close_picker();
         self.clear_status();
+        // 選んだタブやファイルを表示するため、Gitビューからは本文へ戻る。
+        self.pane_focus = PaneFocus::Editor;
         match target {
             Target::Tab(view) => self.activate_view(view),
             Target::File(path) => {

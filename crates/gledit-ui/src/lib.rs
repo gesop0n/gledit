@@ -2,6 +2,8 @@ mod canvas;
 #[cfg(feature = "e2e")]
 pub mod e2e;
 mod formatter;
+mod git;
+mod git_view;
 mod layout;
 mod picker;
 mod theme;
@@ -24,6 +26,7 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::canvas::EditorCanvasElement;
+use crate::git_view::{GitViewElement, GitViewLayout};
 use crate::layout::{EditorLayout, FONT_SIZE_PX, InputLine, LINE_HEIGHT_PX};
 use crate::theme::{
     BG_COLOR, GUTTER_FG_COLOR, MODE_LABEL_FG_COLOR, STATUS_BG_COLOR, TEXT_COLOR, mono_font,
@@ -44,6 +47,7 @@ struct GleditAppView {
     focus_handle: FocusHandle,
     workspace: Workspace,
     layout: EditorLayout,
+    git_layout: GitViewLayout,
     /// 置き換え可能な外部処理の、実行中のタスク。破棄するとキャンセルされる。
     tasks: HashMap<TaskSlot, (RequestId, Task<()>)>,
     _activation_sub: Subscription,
@@ -84,6 +88,7 @@ impl GleditAppView {
             focus_handle,
             workspace,
             layout,
+            git_layout: GitViewLayout::default(),
             tasks: HashMap::new(),
             _activation_sub: activation_sub,
         };
@@ -109,8 +114,10 @@ impl GleditAppView {
             let request = effect.request();
             let slot = effect.slot();
             let delay = match effect {
+                // 一覧の選択を続けて動かす間は、通り過ぎるファイルの差分を取得しない。
                 WorkspaceEffect::FilterFiles { .. }
-                | WorkspaceEffect::SearchDocument { debounce: true, .. } => Some(INPUT_DEBOUNCE),
+                | WorkspaceEffect::SearchDocument { debounce: true, .. }
+                | WorkspaceEffect::LoadGitDiff { .. } => Some(INPUT_DEBOUNCE),
                 WorkspaceEffect::ParseSyntax { debounce: true, .. } => Some(SYNTAX_DEBOUNCE),
                 _ => None,
             };
@@ -149,7 +156,10 @@ impl GleditAppView {
             // 文書内検索も、Workspaceが打ち切りフラグで停止する。
             TaskSlot::DocumentSearch => true,
             TaskSlot::FileFilter => self.workspace.overlay().is_some(),
-            TaskSlot::Reload(document)
+            // Gitビューを閉じた後の結果は、次に開いたときの表示に使う。
+            TaskSlot::GitStatus | TaskSlot::GitDiff => true,
+            TaskSlot::DocumentDiff(document)
+            | TaskSlot::Reload(document)
             | TaskSlot::ExternalCheck(document)
             | TaskSlot::Format(document)
             | TaskSlot::SyntaxParse(document) => self.workspace.is_open(*document),
@@ -329,23 +339,26 @@ impl GleditAppView {
         let delta = event.delta.pixel_delta(px(LINE_HEIGHT_PX));
         let (x, y): (f32, f32) = (delta.x.into(), delta.y.into());
         // トラックパッドの縦の操作に混じる横の移動で本文がずれないように、大きい方の軸だけを使う。
-        if x.abs() > y.abs() {
-            let columns = self.layout.consume_scroll_x_px(-x);
-            if columns != 0 {
-                // 下端で一部だけ見える行の長さも、右端の上限に含める。
-                let viewport_lines = self.layout.viewport_line_capacity() + 1;
-                let viewport_columns = self.viewport_column_capacity();
-                self.workspace
-                    .scroll_horizontally_by(columns, viewport_lines, viewport_columns);
-                cx.notify();
-            }
+        let (lines, columns) = if x.abs() > y.abs() {
+            (0, self.layout.consume_scroll_x_px(-x))
         } else {
-            let lines = self.layout.consume_scroll_px(-y);
-            if lines != 0 {
-                self.workspace.scroll_by_lines(lines);
-                cx.notify();
-            }
+            (self.layout.consume_scroll_px(-y), 0)
+        };
+        if lines == 0 && columns == 0 {
+            return;
         }
+        if self.workspace.git_view().is_some() {
+            self.scroll_git_view(event.position.x, lines, columns);
+        } else if columns != 0 {
+            // 下端で一部だけ見える行の長さも、右端の上限に含める。
+            let viewport_lines = self.layout.viewport_line_capacity() + 1;
+            let viewport_columns = self.viewport_column_capacity();
+            self.workspace
+                .scroll_horizontally_by(columns, viewport_lines, viewport_columns);
+        } else {
+            self.workspace.scroll_by_lines(lines);
+        }
+        cx.notify();
     }
 
     /// ガターの幅は文書の行数で変わるため、表示列数はアクティブな文書から求める。
@@ -484,7 +497,11 @@ impl EntityInputHandler for GleditAppView {
 impl Render for GleditAppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.workspace.vim().mode();
-        let (mode_label, mode_bg) = theme::mode_badge(mode);
+        let git_focus = self.workspace.git_view().map(|state| state.focus);
+        let (mode_label, mode_bg) = git_focus
+            .and_then(theme::pane_badge)
+            .unwrap_or_else(|| theme::mode_badge(mode));
+        let git_labels = self.git_status_labels();
 
         let file_label = match (self.workspace.file(), self.workspace.working_directory()) {
             (Some(file), _) => file.path.display().to_string(),
@@ -514,6 +531,12 @@ impl Render for GleditAppView {
         let pt = buf.byte_to_point(cursor);
         let disp_col = buf.byte_to_display_column(cursor, self.workspace.tab_width());
 
+        let (location, position) = git_labels.unwrap_or_else(|| {
+            (
+                format!("{file_label}{dirty_flag}{disk_flag}"),
+                format!("Ln {}, Col {}  |  {eol_label}", pt.line + 1, disp_col.0 + 1),
+            )
+        });
         let center = if mode == VimMode::Command {
             input_line_element(cx.entity(), InputField::CommandLine)
                 .flex_1()
@@ -521,7 +544,18 @@ impl Render for GleditAppView {
         } else if let Some(msg) = self.workspace.status_message() {
             msg.to_string().into_any_element()
         } else {
-            format!("{file_label}{dirty_flag}{disk_flag}").into_any_element()
+            // 長いパスで右端の表示が押し出されないように、収まらない分は切る。
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .child(location)
+                .into_any_element()
+        };
+        let content = if git_focus.is_some() {
+            GitViewElement { view: cx.entity() }.into_any_element()
+        } else {
+            EditorCanvasElement { view: cx.entity() }.into_any_element()
         };
 
         let picker = self.picker_overlay(cx.entity());
@@ -547,9 +581,7 @@ impl Render for GleditAppView {
                     .flex_1()
                     .size_full()
                     .overflow_hidden()
-                    .child(EditorCanvasElement {
-                        view: cx.entity().clone(),
-                    })
+                    .child(content)
                     .children(picker),
             )
             .child(
@@ -566,6 +598,7 @@ impl Render for GleditAppView {
                         div()
                             .flex()
                             .flex_1()
+                            .min_w_0()
                             .items_center()
                             .gap_3()
                             .child(
@@ -579,12 +612,7 @@ impl Render for GleditAppView {
                             )
                             .child(center),
                     )
-                    .child(format!(
-                        "Ln {}, Col {}  |  {}",
-                        pt.line + 1,
-                        disp_col.0 + 1,
-                        eol_label
-                    )),
+                    .child(position),
             )
     }
 }
@@ -705,7 +733,7 @@ fn input_line_element(
 }
 
 /// タブ名とステータスバーに付ける、ディスクとの食い違いの表示。
-/// 外部処理を実行する。子プロセスを起動する整形はここで、それ以外はコアが実行する。
+/// 外部処理を実行する。子プロセスを起動する整形と `git` はここで、それ以外はコアが実行する。
 fn run_effect(effect: WorkspaceEffect) -> Option<WorkspaceEvent> {
     match effect {
         WorkspaceEffect::FormatDocument {
@@ -719,6 +747,34 @@ fn run_effect(effect: WorkspaceEffect) -> Option<WorkspaceEvent> {
             document,
             revision,
             result: formatter::run(spec, &formatter_input(&snapshot)),
+        }),
+        WorkspaceEffect::LoadGitStatus {
+            request,
+            root,
+            fallback,
+        } => Some(WorkspaceEvent::GitStatusLoaded {
+            request,
+            result: git::load_status(&root, fallback.as_deref()),
+        }),
+        WorkspaceEffect::LoadGitDiff {
+            request,
+            root,
+            path,
+            kind,
+        } => Some(WorkspaceEvent::GitDiffLoaded {
+            request,
+            result: git::load_diff(&root, &path, &kind),
+        }),
+        WorkspaceEffect::LoadDocumentDiff {
+            request,
+            document,
+            root,
+            path,
+        } => Some(WorkspaceEvent::DocumentDiffLoaded {
+            request,
+            document,
+            result: git::load_line_marks(&root, &path),
+            path,
         }),
         effect => effect.run(),
     }

@@ -1,0 +1,299 @@
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use gledit_core::{DiffRow, DiffRowKind, KeyEvent, Workspace};
+
+use super::*;
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("gledit-git-test-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        // `git` はシンボリックリンクを解決したパスを返す。
+        Self(path.canonicalize().unwrap())
+    }
+
+    fn write(&self, name: &str, contents: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// `git` がない環境（Nixのビルドサンドボックスなど）では `None`。
+fn repository() -> Option<TempDir> {
+    if Command::new("git").arg("--version").output().is_err() {
+        eprintln!("git is not available; skipping");
+        return None;
+    }
+    let dir = TempDir::new();
+    git(&dir, &["init", "-q"]);
+    Some(dir)
+}
+
+fn git(dir: &TempDir, args: &[&str]) {
+    let output = Git::new("git")
+        .command(&dir.0)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-c", "user.name=gle", "-c", "user.email=gle@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn commit(dir: &TempDir) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "-m", "test"]);
+}
+
+fn lines(diff: &FileDiff, kind: DiffRowKind) -> Vec<&str> {
+    diff.rows()
+        .iter()
+        .filter(|row: &&DiffRow| row.kind == kind)
+        .map(|row| row.text.as_str())
+        .collect()
+}
+
+/// `Workspace` の要求を、要求がなくなるまで実行して反映する。
+fn settle(ws: &mut Workspace) {
+    loop {
+        let effects = ws.take_effects();
+        if effects.is_empty() {
+            break;
+        }
+        for event in effects.into_iter().filter_map(crate::run_effect) {
+            ws.handle_event(event);
+        }
+    }
+}
+
+fn tracked() -> GitDiffKind {
+    GitDiffKind::Tracked { orig_path: None }
+}
+
+const TEN_LINES: &str = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n";
+
+#[test]
+fn the_changes_of_a_repository_are_listed_and_compared_with_head() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    dir.write("sub/a b.txt", TEN_LINES);
+    dir.write("削除.txt", "bye\n");
+    dir.write("old.txt", TEN_LINES);
+    commit(&dir);
+    dir.write("sub/a b.txt", &TEN_LINES.replace("5\n", "five\n"));
+    fs::remove_file(dir.0.join("削除.txt")).unwrap();
+    git(&dir, &["mv", "old.txt", "new.txt"]);
+    dir.write("sub/[new].txt", "x\ny\n");
+
+    let status = load_status(&dir.0.join("sub"), None).unwrap();
+
+    assert_eq!(status.root, dir.0);
+    let mut listed: Vec<String> = status
+        .entries
+        .iter()
+        .map(|entry| format!("{}{} {}", entry.index, entry.worktree, entry.path.display()))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            " D 削除.txt",
+            " M sub/a b.txt",
+            "?? sub/[new].txt",
+            "R  new.txt",
+        ]
+    );
+
+    let diff = |path: &str, kind: GitDiffKind| load_diff(&dir.0, Path::new(path), &kind).unwrap();
+    let modified = diff("sub/a b.txt", tracked());
+    assert_eq!(lines(&modified, DiffRowKind::Removed), ["5"]);
+    assert_eq!(lines(&modified, DiffRowKind::Added), ["five"]);
+    assert_eq!(
+        lines(&diff("削除.txt", tracked()), DiffRowKind::Removed),
+        ["bye"]
+    );
+    assert_eq!(
+        lines(
+            &diff("sub/[new].txt", GitDiffKind::Untracked),
+            DiffRowKind::Added
+        ),
+        ["x", "y"]
+    );
+    let renamed = GitDiffKind::Tracked {
+        orig_path: Some(PathBuf::from("old.txt")),
+    };
+    assert_eq!(diff("new.txt", renamed), FileDiff::Empty);
+}
+
+#[test]
+fn the_marks_of_a_saved_file_are_computed_against_head() {
+    use DiffLineKind::{Added, DeletedBelow, Modified};
+
+    let Some(dir) = repository() else {
+        return;
+    };
+    let edited = dir.write("sub/edited.txt", TEN_LINES);
+    let unchanged = dir.write("unchanged.txt", TEN_LINES);
+    dir.write("old.txt", TEN_LINES);
+    dir.write(".gitignore", "ignored.txt\n");
+    commit(&dir);
+    dir.write("sub/edited.txt", "0\none\n2\n3\n4\n6\n7\n8\n9\nten\n");
+    git(&dir, &["mv", "old.txt", "new.txt"]);
+    let renamed = dir.write("new.txt", &TEN_LINES.replace("2\n", "two\n"));
+    let untracked = dir.write("untracked.txt", "x\ny\n");
+    let ignored = dir.write("ignored.txt", "x\n");
+
+    let marks = |path: &Path| {
+        load_line_marks(path.parent().unwrap(), path)
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+
+    assert_eq!(
+        marks(&edited),
+        [(1, Modified), (4, DeletedBelow), (9, Added)]
+    );
+    assert_eq!(marks(&renamed), [(2, Modified)]);
+    assert_eq!(marks(&untracked), [(0, Added), (1, Added)]);
+    assert_eq!(marks(&unchanged), []);
+    assert_eq!(marks(&ignored), []);
+}
+
+#[test]
+fn a_repository_without_commits_is_compared_with_an_empty_tree() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    let staged = dir.write("staged.txt", "a\n");
+    dir.write("gone.txt", "g\n");
+    git(&dir, &["add", "-A"]);
+    fs::remove_file(dir.0.join("gone.txt")).unwrap();
+
+    let diff = |path: &str| load_diff(&dir.0, Path::new(path), &tracked()).unwrap();
+
+    assert_eq!(lines(&diff("staged.txt"), DiffRowKind::Added), ["a"]);
+    // 作業ツリーにないファイルは、インデックスの内容を表示する。
+    assert_eq!(lines(&diff("gone.txt"), DiffRowKind::Added), ["g"]);
+    assert_eq!(
+        load_line_marks(&dir.0, &staged).unwrap(),
+        BTreeMap::from([(0, DiffLineKind::Added)])
+    );
+}
+
+#[test]
+fn outside_a_repository_or_without_git_a_message_is_returned() {
+    let Some(repository) = repository() else {
+        return;
+    };
+    let outside = TempDir::new();
+    let file = outside.write("a.txt", "a\n");
+
+    assert_eq!(
+        load_status(&outside.0, None),
+        Err(format!("Not a git repository: {}", outside.0.display()))
+    );
+    assert_eq!(load_line_marks(&outside.0, &file), Ok(BTreeMap::new()));
+    // 検索ルートがリポジトリの外でも、開いている文書のディレクトリから見つける。
+    let status = load_status(&outside.0, Some(&repository.0)).unwrap();
+    assert_eq!(status.root, repository.0);
+    assert_eq!(
+        Git::new("gledit-missing-git").status(&outside.0, None),
+        Err("gledit-missing-git not found in PATH".to_string())
+    );
+}
+
+#[test]
+fn a_command_that_does_not_finish_in_time_is_killed() {
+    let started = Instant::now();
+
+    let result = capture(
+        Command::new("sleep").arg("30"),
+        Duration::from_millis(100),
+        OUTPUT_LIMIT,
+    );
+
+    assert_eq!(
+        result.err().map(|err| err.kind()),
+        Some(ErrorKind::TimedOut)
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn a_copy_is_compared_without_the_changes_of_its_source() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    git(&dir, &["config", "status.renames", "copies"]);
+    git(&dir, &["config", "diff.renames", "copies"]);
+    dir.write("source.txt", TEN_LINES);
+    commit(&dir);
+    dir.write("copy.txt", TEN_LINES);
+    dir.write("source.txt", &TEN_LINES.replace("5\n", "five\n"));
+    git(&dir, &["add", "-A"]);
+    // 選ぶファイルの差分の取り方は、`Workspace` が変更一覧から決める。
+    let mut ws = Workspace::new_in_directory(&dir.0);
+    for ch in [' ', 'g'] {
+        ws.handle_key(KeyEvent::char(ch));
+        settle(&mut ws);
+    }
+
+    let view = ws.git_view().unwrap();
+    let selected = &view.entries[view.selected.unwrap()];
+    assert_eq!(
+        (selected.index, selected.path.as_path()),
+        ('C', Path::new("copy.txt"))
+    );
+    let diff = view.diff.unwrap().unwrap();
+    assert_eq!(lines(diff, DiffRowKind::Added).len(), 10);
+    assert_eq!(lines(diff, DiffRowKind::Removed), Vec::<&str>::new());
+}
+
+#[test]
+fn a_diff_that_is_cut_off_or_too_long_has_no_marks() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    let changed = dir.write("changed.txt", &"a\n".repeat(1_000));
+    let long = dir.write("long.txt", "");
+    commit(&dir);
+    dir.write("changed.txt", &"b\n".repeat(1_000));
+    dir.write("long.txt", &"x\n".repeat(DIFF_LINE_LIMIT + 1));
+    let untracked = dir.write("untracked.txt", &"x\n".repeat(1_000));
+    let generated = dir.write("generated.txt", &"x\n".repeat(DIFF_LINE_LIMIT + 1));
+    // 上限を小さくして、途中で切れた出力を作る。
+    let limited = Git {
+        program: "git",
+        limit: 1024,
+    };
+
+    assert_eq!(load_line_marks(&dir.0, &changed).unwrap().len(), 1_000);
+    assert_eq!(limited.line_marks(&dir.0, &changed), Ok(BTreeMap::new()));
+    assert_eq!(load_line_marks(&dir.0, &untracked).unwrap().len(), 1_000);
+    assert_eq!(limited.line_marks(&dir.0, &untracked), Ok(BTreeMap::new()));
+    for path in [long, generated] {
+        assert_eq!(load_line_marks(&dir.0, &path), Ok(BTreeMap::new()));
+    }
+}

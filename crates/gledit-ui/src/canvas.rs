@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use gledit_core::{
-    BackgroundKind, CursorStyle, DiffLineKind, DisplayCell, TextStyleKind, VisibleLine,
+    BackgroundKind, CursorStyle, DiffLineKind, DisplayCell, DisplayLine, TextStyleKind, VisibleLine,
 };
 use gpui::{
     App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, Font,
@@ -13,8 +13,8 @@ use gpui::{
 
 use crate::GleditAppView;
 use crate::layout::{
-    DIFF_STRIP_WIDTH_PX, EditorLayout, FONT_SIZE_PX, GUTTER_PADDING_RIGHT_PX, RenderedLine,
-    TEXT_PADDING_LEFT_PX, gutter_width,
+    DELETED_MARKER_WIDTH_PX, DIFF_STRIP_WIDTH_PX, EditorLayout, FONT_SIZE_PX,
+    GUTTER_PADDING_RIGHT_PX, RenderedLine, TEXT_PADDING_LEFT_PX, gutter_width,
 };
 use crate::theme;
 
@@ -199,7 +199,12 @@ impl Element for EditorCanvasElement {
     }
 }
 
-fn paint_text(line: &ShapedLine, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
+pub(crate) fn paint_text(
+    line: &ShapedLine,
+    origin: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     if let Err(err) = line.paint(
         origin,
         EditorLayout::line_height(),
@@ -214,31 +219,31 @@ fn paint_text(line: &ShapedLine, origin: Point<Pixels>, window: &mut Window, cx:
 
 fn diff_marker(kind: DiffLineKind, row_origin: Point<Pixels>) -> PaintQuad {
     let line_height = EditorLayout::line_height();
-    // 行の下で削除された場合は、行の下端だけに印を付ける。
-    let (top, height) = match kind {
-        DiffLineKind::DeletedBelow => (line_height - px(4.0), px(4.0)),
-        DiffLineKind::Added | DiffLineKind::Modified => (px(0.), line_height),
+    // 行の下で削除された場合は行の下端だけに印を付けるため、横に広げて見つけやすくする。
+    let (top, width, height) = match kind {
+        DiffLineKind::DeletedBelow => (line_height - px(3.0), DELETED_MARKER_WIDTH_PX, px(3.0)),
+        DiffLineKind::Added | DiffLineKind::Modified => (px(0.), DIFF_STRIP_WIDTH_PX, line_height),
     };
     fill(
         Bounds::new(
             point(row_origin.x, row_origin.y + top),
-            size(px(DIFF_STRIP_WIDTH_PX), height),
+            size(px(width), height),
         ),
         theme::diff_marker(kind),
     )
 }
 
 /// 本文の1行を、表示列の位置へ配置する。
-struct LinePainter<'a> {
-    layout: &'a EditorLayout,
-    body: Bounds<Pixels>,
+pub(crate) struct LinePainter<'a> {
+    pub(crate) layout: &'a EditorLayout,
+    pub(crate) body: Bounds<Pixels>,
     /// 描画する表示列。長い行は、この範囲だけを整形する。
-    columns: Range<usize>,
-    font: Font,
+    pub(crate) columns: Range<usize>,
+    pub(crate) font: Font,
 }
 
 impl LinePainter<'_> {
-    fn shape(&self, text: String, color: Hsla, window: &Window) -> ShapedLine {
+    pub(crate) fn shape(&self, text: String, color: Hsla, window: &Window) -> ShapedLine {
         let run = TextRun {
             len: text.len(),
             font: self.font.clone(),
@@ -281,7 +286,21 @@ impl LinePainter<'_> {
             ));
         }
 
-        self.push_glyphs(line, origin, prepaint, window);
+        let style_of = |cell: &DisplayCell| {
+            let index = line
+                .style_spans
+                .partition_point(|span| span.range.end <= cell.range.start);
+            line.style_spans
+                .get(index)
+                .map_or(TextStyleKind::Default, |span| span.style)
+        };
+        self.push_glyphs(
+            &line.display,
+            origin,
+            |cell| Hsla::from(theme::text_color(style_of(cell))),
+            &mut prepaint.glyphs,
+            window,
+        );
 
         let underline_y =
             origin.y + underline_y_offset(line_height, metrics.ascent, metrics.descent);
@@ -321,73 +340,60 @@ impl LinePainter<'_> {
 
     /// 全角文字などの代替フォントの幅は表示列の幅と一致しないため、ASCII以外は書記素ごとに
     /// 表示列の位置へ置く。横スクロールやカーソルの位置は表示列から計算する。
-    fn push_glyphs(
+    pub(crate) fn push_glyphs(
         &self,
-        line: &VisibleLine,
+        display: &DisplayLine,
         origin: Point<Pixels>,
-        prepaint: &mut CanvasPrepaint,
+        color_of: impl Fn(&DisplayCell) -> Hsla,
+        glyphs: &mut Vec<(Point<Pixels>, ShapedLine)>,
         window: &Window,
     ) {
-        let cells = line.display.cells();
+        let cells = display.cells();
         let first = cells.partition_point(|cell| cell.column + cell.width <= self.columns.start);
         let visible = cells[first..]
             .iter()
             .take_while(|cell| cell.column < self.columns.end);
 
-        let text = line.display.text();
-        let style_of = |cell: &DisplayCell| {
-            let index = line
-                .style_spans
-                .partition_point(|span| span.range.end <= cell.range.start);
-            line.style_spans
-                .get(index)
-                .map_or(TextStyleKind::Default, |span| span.style)
+        let text = display.text();
+        let shape = |range: Range<usize>, color, window: &Window| {
+            self.shape(text[range].to_string(), color, window)
         };
-        let shape = |range: Range<usize>, style, window: &Window| {
-            self.shape(
-                text[range].to_string(),
-                Hsla::from(theme::text_color(style)),
-                window,
-            )
-        };
-        // まとめて整形する、同じ見た目のASCIIの並び。
-        let mut run: Option<(usize, Range<usize>, TextStyleKind)> = None;
-        let flush = |run: &mut Option<(usize, Range<usize>, TextStyleKind)>,
-                     prepaint: &mut CanvasPrepaint| {
-            if let Some((column, range, style)) = run.take() {
+        // まとめて整形する、同じ色のASCIIの並び。
+        let mut run: Option<(usize, Range<usize>, Hsla)> = None;
+        let flush = |run: &mut Option<(usize, Range<usize>, Hsla)>,
+                     glyphs: &mut Vec<(Point<Pixels>, ShapedLine)>| {
+            if let Some((column, range, color)) = run.take() {
                 let position = point(origin.x + self.layout.column_x(column), origin.y);
-                prepaint
-                    .glyphs
-                    .push((position, shape(range, style, window)));
+                glyphs.push((position, shape(range, color, window)));
             }
         };
 
         for cell in visible {
-            let style = style_of(cell);
+            let color = color_of(cell);
             let bytes = &text.as_bytes()[cell.range.clone()];
             if matches!(bytes, [b' '..=b'~']) {
                 match &mut run {
-                    Some((_, range, run_style))
-                        if *run_style == style && range.end == cell.range.start =>
+                    Some((_, range, run_color))
+                        if *run_color == color && range.end == cell.range.start =>
                     {
                         range.end = cell.range.end;
                     }
                     _ => {
-                        flush(&mut run, prepaint);
-                        run = Some((cell.column, cell.range.clone(), style));
+                        flush(&mut run, glyphs);
+                        run = Some((cell.column, cell.range.clone(), color));
                     }
                 }
                 continue;
             }
-            flush(&mut run, prepaint);
-            let glyph = shape(cell.range.clone(), style, window);
+            flush(&mut run, glyphs);
+            let glyph = shape(cell.range.clone(), color, window);
             let spare = (self.layout.column_x(cell.width) - glyph.width).max(px(0.));
             let position = point(
                 origin.x + self.layout.column_x(cell.column) + spare / 2.0,
                 origin.y,
             );
-            prepaint.glyphs.push((position, glyph));
+            glyphs.push((position, glyph));
         }
-        flush(&mut run, prepaint);
+        flush(&mut run, glyphs);
     }
 }

@@ -333,10 +333,12 @@ impl Workspace {
     }
 
     /// Checks for external disk changes (called on window focus gain, ADR-0007).
+    /// 別のアプリでの変更を反映するため、Gitの状態も取得し直す（ADR-0016）。
     pub fn check_external_changes(&mut self) {
         for document in self.document_ids() {
             self.check_document(document);
         }
+        self.refresh_git_view();
     }
 
     pub(super) fn check_document(&mut self, document: DocumentId) {
@@ -408,6 +410,23 @@ impl Workspace {
                 revision,
                 result,
             } => self.on_document_formatted(request, document, revision, result),
+            WorkspaceEvent::GitStatusLoaded { request, result } => {
+                self.on_git_status_loaded(request, result);
+                return;
+            }
+            WorkspaceEvent::GitDiffLoaded { request, result } => {
+                self.on_git_diff_loaded(request, result);
+                return;
+            }
+            WorkspaceEvent::DocumentDiffLoaded {
+                request,
+                document,
+                path,
+                result,
+            } => {
+                self.on_document_diff_loaded(request, document, &path, result);
+                return;
+            }
             WorkspaceEvent::FilesListed { request, result } => {
                 self.on_files_listed(request, result);
             }
@@ -460,6 +479,7 @@ impl Workspace {
                 self.start_waiting_saves();
                 self.retry_pending_open(written_by_open_document);
                 self.quit_if_all_saved();
+                self.refresh_git_view();
             }
         }
         // 読み込みや保存で、タブの追加・削除や名前の変更が起こる。
@@ -491,6 +511,7 @@ impl Workspace {
                 } else if reload.after_check {
                     entry.disk = DiskState::Conflict;
                 }
+                self.cancel_goto(document);
                 let message = format!("Reload failed: {err}");
                 if reload.after_check {
                     self.report_unless_save_failed(document, &message);
@@ -527,6 +548,7 @@ impl Workspace {
         } else {
             self.report(document, "Reload canceled because the buffer was edited");
         }
+        self.cancel_goto(document);
     }
 
     fn apply_reload(
@@ -536,6 +558,8 @@ impl Workspace {
         file: FileMeta,
         after_check: bool,
     ) {
+        // 再読み込みで位置が変わる前に、移った後に利用者が操作していないかを確かめる。
+        let goto = self.take_goto(document);
         let buffer = self.documents[&document].document.buffer();
         let positions: Vec<(ViewId, Point)> = self
             .views
@@ -570,6 +594,9 @@ impl Workspace {
             view.set_selection(Selection::cursor(head));
             view.clamp_scroll(buffer.line_count());
         }
+        if let Some(goto) = goto {
+            self.resume_goto(goto);
+        }
         // Insert mode continues, so keep grouping what is typed into one undo unit.
         if mode == VimMode::Insert && self.view().document_id() == document {
             let selection = self.view().selection();
@@ -579,6 +606,8 @@ impl Workspace {
         }
         // 解消した保存の中止の警告が残っていると、再読み込みの通知を表示できない。
         self.refresh_disk_status();
+        self.request_document_diff(document);
+        self.refresh_git_view();
 
         if after_check {
             // 非表示タブの自動の再読み込みは、表示中の作業を妨げないように通知しない。
@@ -603,6 +632,7 @@ impl Workspace {
         if entry.check.take_if(|check| *check == request).is_none() {
             return;
         }
+        let checked = result.is_ok();
         match result {
             Ok(ExternalChange::Unchanged) => entry.disk = DiskState::InSync,
             Ok(ExternalChange::MetadataOnly(fingerprint)) => {
@@ -632,6 +662,17 @@ impl Workspace {
             Err(err) => {
                 self.report_unless_save_failed(document, &format!("External check failed: {err}"))
             }
+        }
+        // 再読み込みをしない結果では、移り直す本文がない。
+        let entry = &self.documents[&document];
+        let reloading = entry.reload.is_some();
+        if !reloading && !entry.pending_check {
+            self.cancel_goto(document);
+        }
+        // 古い本文にディスクの行差分を重ねないように、確認した後に取得する。再読み込みする
+        // 場合は、反映した後に取得する。
+        if checked && !reloading && document == self.view().document_id() {
+            self.request_document_diff(document);
         }
     }
 
@@ -831,11 +872,13 @@ impl Workspace {
                 entry.indent = IndentStyle::for_path(&file.path);
             }
             entry.disk = DiskState::InSync;
-            if entry.document.revision() != revision && entry.document.is_dirty() {
+            let message = if entry.document.revision() != revision && entry.document.is_dirty() {
                 format!("{written} (newer changes are not saved)")
             } else {
                 written
-            }
+            };
+            self.request_document_diff(document);
+            message
         };
         if !self.showing_save_error {
             self.status_message = Some(message);

@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gledit_core::{
-    BackgroundKind, ByteOffset, DisplayColumn, TextStyleKind, TokenKind, VimMode, Workspace,
+    BackgroundKind, ByteOffset, DiffLineKind, DiffRowKind, DisplayColumn, PaneFocus, TextStyleKind,
+    TokenKind, VimMode, Workspace,
 };
 use gpui::{
     App, AppContext as _, ClipboardItem, Entity, EntityInputHandler, HeadlessAppContext,
@@ -18,6 +19,7 @@ use gpui::{
     ScrollSource, TouchPhase, WindowHandle, point, px, size,
 };
 
+use crate::git_view::HEADER_HEIGHT_PX;
 use crate::layout::{LINE_HEIGHT_PX, gutter_width};
 use crate::{CopySelection, GleditAppView, OpenFilePicker, Paste, Quit, Save, theme};
 
@@ -250,6 +252,64 @@ impl E2eHarness {
         })
     }
 
+    /// 撮影した画像の、ウィンドウ上の位置 `(x, y)` の色が `color` に近いか。
+    fn is_painted(&self, image: &(u32, u32, Vec<u8>), x: f32, y: f32, color: Rgba) -> bool {
+        let (image_width, _, raw) = image;
+        let scale = *image_width as f32 / self.width;
+        let at = ((y * scale) as usize * *image_width as usize + (x * scale) as usize) * 4;
+        let target = [color.r, color.g, color.b].map(|channel| (channel * 255.0).round() as i32);
+        raw[at..at + 3]
+            .iter()
+            .zip(target)
+            .all(|(&channel, target)| (i32::from(channel) - target).abs() <= 24)
+    }
+
+    /// 撮影した画像の、`line` 行目のガターに `kind` の差分の印があるか。
+    fn has_diff_marker(
+        &self,
+        image: &(u32, u32, Vec<u8>),
+        line: usize,
+        kind: DiffLineKind,
+    ) -> bool {
+        let (x, top) = self.cx.read_entity(&self.view, |view, _| {
+            let bounds = view.layout.last_viewport_bounds.expect("painted viewport");
+            let rendered = view
+                .layout
+                .visible_lines
+                .iter()
+                .find(|rendered| rendered.line_index == line)
+                .expect("rendered line");
+            (f32::from(bounds.left()), f32::from(rendered.text_origin.y))
+        });
+        let y = match kind {
+            DiffLineKind::DeletedBelow => top + LINE_HEIGHT_PX - 1.5,
+            DiffLineKind::Added | DiffLineKind::Modified => top + LINE_HEIGHT_PX / 2.0,
+        };
+        self.is_painted(image, x + 1.5, y, theme::diff_marker(kind))
+    }
+
+    /// 差分ビューの `row` 行目の左端に、`kind` の色の印があるか。
+    fn has_diff_row_marker(
+        &self,
+        image: &(u32, u32, Vec<u8>),
+        row: usize,
+        kind: DiffLineKind,
+    ) -> bool {
+        let (x, y) = self.cx.read_entity(&self.view, |view, _| {
+            let bounds = view.layout.last_viewport_bounds.expect("painted viewport");
+            let scroll_top = view.workspace.git_view().expect("git view").scroll_top;
+            let x: f32 = view.git_layout.divider_x.into();
+            let top = f32::from(bounds.top()) + HEADER_HEIGHT_PX;
+            (x, top + (row - scroll_top) as f32 * LINE_HEIGHT_PX)
+        });
+        self.is_painted(
+            image,
+            x + 2.5,
+            y + LINE_HEIGHT_PX / 2.0,
+            theme::diff_marker(kind),
+        )
+    }
+
     fn scroll_pixels(&mut self, dx: f32, dy: f32) {
         let event = PlatformInput::Scroll(ScrollEvent {
             position: point(px(200.0), px(120.0)),
@@ -286,7 +346,7 @@ impl E2eHarness {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 10] = [
+    let cases: [(&str, fn()); 11] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -318,6 +378,10 @@ pub fn run_all() {
             e2e_go_indent_and_matching_bracket,
         ),
         ("e2e_syntax_highlighting", e2e_syntax_highlighting),
+        (
+            "e2e_git_changes_diff_view_and_gutter",
+            e2e_git_changes_diff_view_and_gutter,
+        ),
     ];
 
     for (name, case) in cases {
@@ -710,6 +774,121 @@ fn e2e_syntax_highlighting() {
         harness.token(7, "two").1,
         TextStyleKind::Syntax(TokenKind::Function)
     );
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn e2e_git_changes_diff_view_and_gutter() {
+    let temp = std::env::temp_dir().join(format!("gledit_e2e_git_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).expect("create temp project");
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&temp)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=gle", "-c", "user.email=gle@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .status()
+            .expect("run git");
+        assert!(status.success(), "git {args:?}");
+    };
+    let path = temp.join("values.txt");
+    let original: Vec<String> = (1..=30).map(|n| format!("value{n:02} := {n}")).collect();
+    std::fs::write(&path, format!("{}\n", original.join("\n"))).expect("write values.txt");
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    // 3行目を変更し、12行目を削除して、22行目の後に追加する。
+    let mut changed = original;
+    changed.insert(22, "value22b := 22".to_string());
+    changed.remove(11);
+    changed[2] = "value03 := 300\t// 日本語のコメント".to_string();
+    std::fs::write(&path, format!("{}\n", changed.join("\n"))).expect("change values.txt");
+    std::fs::write(temp.join("notes.txt"), "untracked\n").expect("write notes.txt");
+
+    // テストを実行するディレクトリもリポジトリのため、`gle <file>` と同じ起動方法で、
+    // 作成したリポジトリを検索ルートにする。
+    let mut workspace = Workspace::new();
+    workspace.open_launch_file(&path, None, None);
+    let mut harness = E2eHarness::open(workspace, 900.0, 520.0);
+
+    let marks = harness.cx.read_entity(&harness.view, |view, _| {
+        view.workspace
+            .document()
+            .line_diffs()
+            .clone()
+            .into_iter()
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        marks,
+        [
+            (2, DiffLineKind::Modified),
+            (10, DiffLineKind::DeletedBelow),
+            (21, DiffLineKind::Added),
+        ]
+    );
+
+    harness.press_key("space", Some(" "), Modifiers::none());
+    harness.press_key("g", Some("g"), Modifiers::none());
+    // 差分の取得は、選択を続けて動かす場合に備えて遅らせる。
+    harness.cx.advance_clock(Duration::from_millis(50));
+    harness.settle();
+
+    let git_view = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            let state = view.workspace.git_view().expect("git view");
+            let entries: Vec<String> = state
+                .entries
+                .iter()
+                .map(|entry| format!("{}{} {}", entry.index, entry.worktree, entry.path.display()))
+                .collect();
+            let headers: Vec<usize> = state
+                .diff
+                .and_then(Result::ok)
+                .map_or(&[][..], |diff| diff.rows())
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.kind == DiffRowKind::HunkHeader)
+                .map(|(index, _)| index)
+                .collect();
+            (state.focus, entries, headers, state.cursor)
+        })
+    };
+    let (focus, entries, headers, _) = git_view(&harness);
+    assert_eq!(focus, PaneFocus::GitChanges);
+    assert_eq!(entries, [" M values.txt", "?? notes.txt"]);
+    assert_eq!(headers, [0, 8, 16]);
+
+    harness.press_key("tab", None, Modifiers::none());
+    harness.press_key("]", Some("]"), Modifiers::none());
+    harness.press_key("c", Some("c"), Modifiers::none());
+    let (focus, _, _, cursor) = git_view(&harness);
+    assert_eq!((focus, cursor), (PaneFocus::DiffView, 8));
+
+    let image = harness.capture("11_git_diff_view");
+    assert!(harness.has_diff_row_marker(&image, 3, DiffLineKind::DeletedBelow));
+    assert!(harness.has_diff_row_marker(&image, 4, DiffLineKind::Added));
+
+    harness.press_key("enter", None, Modifiers::none());
+    let closed = harness
+        .cx
+        .read_entity(&harness.view, |view, _| view.workspace.git_view().is_none());
+    assert!(closed);
+    // 2番目のハンクは、変更後の9行目から始まる。
+    assert_eq!(harness.cursor(), (8, 0));
+
+    let image = harness.capture("12_editor_gutter_diff");
+    for (line, kind) in marks {
+        assert!(
+            harness.has_diff_marker(&image, line, kind),
+            "line {line}: {kind:?} is not marked"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&temp);
 }

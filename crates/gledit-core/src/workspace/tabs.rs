@@ -71,6 +71,7 @@ impl Workspace {
         if let Some(open) = &mut self.pending_open {
             open.left_view = true;
         }
+        self.pending_goto = None;
         // ピッカーの検索欄の未確定文字は、表示の切り替えでは破棄しない。
         self.active_view_mut().clear_composition();
         self.cancel_command_line();
@@ -146,6 +147,7 @@ impl Workspace {
             self.tabs.push(view);
             self.switch_to(view);
         }
+        self.request_document_diff(document);
     }
 
     /// 表示を切り替えずに、読み込んだ文書のタブを追加する。
@@ -153,6 +155,7 @@ impl Workspace {
         let document = self.insert_document(text, Some(file));
         let view = self.alloc_view(document);
         self.tabs.push(view);
+        self.request_document_diff(document);
         view
     }
 

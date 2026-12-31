@@ -6,6 +6,7 @@
 mod files;
 mod focus;
 mod format;
+mod git;
 mod ime;
 mod lifecycle;
 mod open;
@@ -25,6 +26,8 @@ mod editing_tests;
 mod focus_tests;
 #[cfg(test)]
 mod format_tests;
+#[cfg(test)]
+mod git_tests;
 #[cfg(test)]
 mod indent_tests;
 #[cfg(test)]
@@ -64,13 +67,15 @@ use crate::vim::{
 use crate::{DisplayColumn, Document, DocumentId, EditorView, ViewId};
 
 use files::{DiskStatus, InFlightSave, PendingReload, SaveKind, SaveRequest, SaveTarget};
+use git::GitState;
 use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
-use open::PendingOpen;
+use open::{PendingGoto, PendingOpen};
 use picker::Picker;
 use search::SearchState;
 use syntax::ParseRequest;
 
 pub use focus::{Focus, Overlay, PaneFocus};
+pub use git::GitViewState;
 pub use picker::{FILE_LIMIT, PickerRow, PickerState};
 
 /// タブ一覧の表示に使う情報。
@@ -122,6 +127,8 @@ struct DocumentEntry {
     language: Option<Arc<LanguageDefinition>>,
     /// 最新の構文解析の要求。これより古い結果は破棄する。
     parse: Option<ParseRequest>,
+    /// 最新の行差分の要求。これより古い結果は破棄する。
+    diff_request: Option<RequestId>,
 }
 
 impl DocumentEntry {
@@ -144,6 +151,7 @@ impl DocumentEntry {
             format: None,
             language: None,
             parse: None,
+            diff_request: None,
         }
     }
 
@@ -194,6 +202,7 @@ pub struct Workspace {
     command_composition: Option<Composition>,
     pane_focus: PaneFocus,
     picker: Option<Picker>,
+    git: GitState,
     /// Directory given on the command line, kept until there is a file tree to open it in.
     working_directory: Option<PathBuf>,
     /// 起動引数で指定されたファイルの親ディレクトリ。
@@ -206,6 +215,7 @@ pub struct Workspace {
     disk_status: Option<DiskStatus>,
     quit: Quit,
     pending_open: Option<PendingOpen>,
+    pending_goto: Option<PendingGoto>,
     /// 実行中の保存。タブを閉じた文書の保存も、終わるまで残る。
     saves_in_flight: HashMap<RequestId, SaveTarget>,
     /// `:wqa` の実行中だけ値を持つ。
@@ -246,6 +256,7 @@ impl Workspace {
             command_composition: None,
             pane_focus: PaneFocus::default(),
             picker: None,
+            git: GitState::default(),
             working_directory: None,
             launch_file_directory: None,
             initial_directory: None,
@@ -254,6 +265,7 @@ impl Workspace {
             disk_status: None,
             quit: Quit::default(),
             pending_open: None,
+            pending_goto: None,
             saves_in_flight: HashMap::new(),
             quit_after_save: None,
             effects: Vec::new(),
@@ -398,9 +410,10 @@ impl Workspace {
     }
 
     /// ウィンドウがフォーカスを失ったときに呼ぶ。入力途中のキー列だけを破棄し、
-    /// オーバーレイとInsertモードは保つ。
+    /// オーバーレイ、Gitビュー、Insertモードは保つ。
     pub fn on_focus_lost(&mut self) {
         self.vim.on_focus_lost();
+        self.git.drop_pending();
     }
 
     /// Scrolls the viewport without moving the cursor (ADR-0006).
@@ -474,11 +487,16 @@ impl Workspace {
             .unwrap_or(0)
     }
 
-    /// キー入力を、オーバーレイ、コマンドライン、本文の順に優先して処理する（ADR-0010）。
+    /// キー入力を、オーバーレイ、コマンドライン、ペインの順に優先して処理する（ADR-0010）。
     pub fn handle_key(&mut self, key: KeyEvent) -> VimOutcome {
         if self.picker.is_some() {
             return self.handle_picker_key(key);
         }
+        if self.is_git_view_open() && self.vim.mode() != VimMode::Command {
+            return self.handle_git_key(key);
+        }
+        // 利用者が本文を操作した後は、再読み込みで行を指定し直さない。
+        self.pending_goto = None;
         let has_comp = self.composition().is_some();
         let in_command_line = self.vim.mode() == VimMode::Command;
         // 入力途中のキー列を取り消すEscでは、検索の強調を残す。
@@ -553,6 +571,7 @@ impl Workspace {
             EditorCommand::AlternateTab => self.switch_to_previous_tab(),
             EditorCommand::OpenFilePicker => self.open_picker(Overlay::FilePicker),
             EditorCommand::OpenBufferPicker => self.open_picker(Overlay::BufferPicker),
+            EditorCommand::OpenGitView => self.open_git_view(),
             EditorCommand::NextTab { index: None } => self.cycle_tabs(1),
             EditorCommand::NextTab { index: Some(index) } => self.go_to_tab(index),
             EditorCommand::PreviousTab { count } => self.cycle_tabs(-(count as isize)),

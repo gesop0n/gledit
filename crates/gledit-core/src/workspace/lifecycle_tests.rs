@@ -67,6 +67,14 @@ pub(super) fn deliver(ws: &mut Workspace, events: Vec<WorkspaceEvent>) {
     }
 }
 
+/// 保存の要求だけを取り出す。保存のたびに出るGit差分の要求は対象外とする。
+fn take_saves(ws: &mut Workspace) -> Vec<WorkspaceEffect> {
+    ws.take_effects()
+        .into_iter()
+        .filter(|effect| matches!(effect, WorkspaceEffect::SaveFile { .. }))
+        .collect()
+}
+
 #[test]
 fn opening_an_open_file_reuses_its_tab_and_moves_to_the_requested_position() {
     let dir = TempDir::new();
@@ -470,6 +478,7 @@ fn only_saves_are_never_replaced_by_a_newer_request() {
     let effects = ws.take_effects();
     assert_eq!(effects[0].slot(), Some(TaskSlot::OpenFile));
     deliver(&mut ws, perform(effects));
+    run_effects(&mut ws);
 
     type_keys(&mut ws, ":w\n");
     assert_eq!(ws.take_effects()[0].slot(), None);
@@ -491,12 +500,12 @@ fn saves_of_a_document_run_one_at_a_time_and_the_queued_one_takes_the_latest_tex
     assert_eq!(read(&a), "01\n");
     assert!(ws.document().is_dirty());
 
-    let follow_up = ws.take_effects();
+    let follow_up = take_saves(&mut ws);
     assert_eq!(follow_up.len(), 1);
     deliver(&mut ws, perform(follow_up));
     assert_eq!(read(&a), "0123\n");
     assert!(!ws.document().is_dirty());
-    assert!(ws.take_effects().is_empty());
+    assert!(take_saves(&mut ws).is_empty());
 }
 
 #[test]
@@ -809,7 +818,12 @@ fn a_check_result_arriving_after_an_edit_marks_a_conflict_instead_of_reloading()
     type_keys(&mut ws, "x");
     deliver(&mut ws, checked);
 
-    assert!(ws.take_effects().is_empty());
+    // 行差分の要求は出るが、再読み込みはしない。
+    assert!(
+        ws.take_effects()
+            .iter()
+            .all(|effect| matches!(effect, WorkspaceEffect::LoadDocumentDiff { .. }))
+    );
     assert!(ws.has_external_conflict());
     assert_eq!(text(&ws), "ine");
 }

@@ -2,6 +2,8 @@
 
 use std::ops::Range;
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::buffer::grapheme_display_width;
 
 /// 表示テキストの書記素1つ分の位置。タブは展開した空白ごとに1つになる。
@@ -31,10 +33,8 @@ impl DisplayLine {
         let mut text = String::with_capacity(source.len());
         let mut tabs = Vec::new();
         let mut cells = Vec::new();
-        let mut column = 0;
         let mut source_byte = 0;
-        for grapheme in crop::Rope::from(source).graphemes() {
-            let width = grapheme_display_width(&grapheme, column, tab_width);
+        for (grapheme, column, width) in grapheme_columns(source, tab_width) {
             let start = text.len();
             if grapheme == "\t" {
                 tabs.push((source_byte, width));
@@ -45,14 +45,13 @@ impl DisplayLine {
                     width: 1,
                 }));
             } else {
-                text.push_str(&grapheme);
+                text.push_str(grapheme);
                 cells.push(DisplayCell {
                     range: start..text.len(),
                     column,
                     width,
                 });
             }
-            column += width;
             source_byte += grapheme.len();
         }
         Self { text, tabs, cells }
@@ -95,6 +94,24 @@ impl DisplayLine {
     }
 }
 
+/// `source` の書記素と、タブを展開したときの左端の表示列、占める表示列数。
+fn grapheme_columns(source: &str, tab_width: usize) -> impl Iterator<Item = (&str, usize, usize)> {
+    let tab_width = tab_width.max(1);
+    source.graphemes(true).scan(0, move |next, grapheme| {
+        let column = *next;
+        let width = grapheme_display_width(grapheme, column, tab_width);
+        *next += width;
+        Some((grapheme, column, width))
+    })
+}
+
+/// [`DisplayLine::expand`] した行の表示列数を、行の内容を複製せずに求める。
+pub(crate) fn display_width(source: &str, tab_width: usize) -> usize {
+    grapheme_columns(source, tab_width)
+        .last()
+        .map_or(0, |(_, column, width)| column + width)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +134,26 @@ mod tests {
         }
         assert_eq!(line.to_display(source.len()), line.text().len());
         assert_eq!(line.width(), 13);
+    }
+
+    #[test]
+    fn display_width_matches_the_expanded_line() {
+        // タブ、全角、結合文字、ZWJや異体字セレクタを含む絵文字、制御文字。
+        for source in [
+            "",
+            "abc",
+            "\ta\t日本\tb",
+            "e\u{301}\t👨\u{200d}👩\u{200d}👧\t❤\u{fe0f}🇯🇵x",
+            "a\r\u{1}\tb",
+        ] {
+            for tab_width in [0, 1, 4, 8] {
+                assert_eq!(
+                    display_width(source, tab_width),
+                    DisplayLine::expand(source, tab_width).width(),
+                    "{source:?} with tab width {tab_width}"
+                );
+            }
+        }
+        assert_eq!(display_width("\t日a", 4), 7);
     }
 }

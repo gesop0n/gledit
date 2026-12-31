@@ -8,6 +8,7 @@ pub mod file_io;
 mod file_walk;
 pub mod formatter;
 mod fuzzy;
+pub mod git;
 pub mod history;
 mod indent;
 pub mod language;
@@ -23,6 +24,8 @@ pub mod virtual_text;
 mod word;
 pub mod workspace;
 
+use std::collections::BTreeMap;
+
 pub use buffer::{TextBuffer, TextSnapshot};
 pub use cli::{LaunchTarget, parse_launch_args};
 pub use composition::Composition;
@@ -35,6 +38,10 @@ pub use file_io::{
 pub use file_walk::FileListing;
 pub use formatter::{FormatterSpec, formatter_input};
 pub use fuzzy::Candidates;
+pub use git::{
+    DIFF_LINE_LIMIT, DiffRow, DiffRowKind, FileDiff, GitDiffKind, GitStatus, GitStatusEntry,
+    hunk_marks, new_file_diff, new_file_marks, parse_git_status, parse_unified_diff,
+};
 pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};
 pub use language::{HighlightQuery, LanguageDefinition, LanguageId, LanguageRegistry};
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
@@ -51,7 +58,8 @@ pub use vim::{
 };
 pub use virtual_text::{Replacement, VirtualText, utf16_offset_to_str_byte};
 pub use workspace::{
-    FILE_LIMIT, Focus, Overlay, PaneFocus, PickerRow, PickerState, TabSummary, Workspace,
+    FILE_LIMIT, Focus, GitViewState, Overlay, PaneFocus, PickerRow, PickerState, TabSummary,
+    Workspace,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,6 +99,8 @@ pub struct Document {
     saved_node: HistoryNodeId,
     /// 最新の構文木。編集のたびに位置を追従させる（ADR-0015）。
     syntax_tree: Option<tree_sitter::Tree>,
+    /// `HEAD` との行差分の印（ADR-0016）。
+    line_marks: git::LineMarks,
 }
 
 impl Document {
@@ -108,6 +118,7 @@ impl Document {
             revision: DocumentRevision::default(),
             saved_node,
             syntax_tree: None,
+            line_marks: git::LineMarks::default(),
         }
     }
 
@@ -184,6 +195,18 @@ impl Document {
         self.saved_node = self.history.current_node();
         self.revision = self.revision.next();
         self.syntax_tree = None;
+        self.line_marks = git::LineMarks::default();
+    }
+
+    /// 本文の行（0始まり）ごとの `HEAD` との差分の印。保存済みの内容に対する差分で、未保存の
+    /// 編集では行の追加と削除に合わせて移動する。
+    pub fn line_diffs(&self) -> &BTreeMap<usize, DiffLineKind> {
+        self.line_marks.get()
+    }
+
+    /// 保存済みの内容に対して取得した行差分を反映する。
+    pub(crate) fn set_line_diffs(&mut self, marks: BTreeMap<usize, DiffLineKind>) {
+        self.line_marks.set(marks, self.saved_node, &self.history);
     }
 
     pub(crate) fn syntax_tree(&self) -> Option<&tree_sitter::Tree> {
@@ -226,6 +249,8 @@ impl Document {
         if applied.old_text == applied.new_text {
             return applied;
         }
+        self.line_marks.rebase_before_edit(&self.history);
+        self.line_marks.follow_edit(&applied, false);
         self.history
             .record_applied_edit(applied.clone(), selection_before, selection_after);
         self.revision = self.revision.next();
@@ -262,8 +287,10 @@ impl Document {
         for edit in entry.edits.iter().rev() {
             let inverse = edit.inverse_edit();
             self.replace_text(inverse.clone());
+            self.line_marks.follow_edit(edit, true);
             applied_edits.push(inverse);
         }
+        self.line_marks.replay(&self.history);
         self.revision = self.revision.next();
         Some(UndoRedoOutcome {
             edits: applied_edits,
@@ -278,8 +305,10 @@ impl Document {
         for edit in &entry.edits {
             let forward = edit.forward_edit();
             self.replace_text(forward.clone());
+            self.line_marks.follow_edit(edit, false);
             applied_edits.push(forward);
         }
+        self.line_marks.replay(&self.history);
         self.revision = self.revision.next();
         Some(UndoRedoOutcome {
             edits: applied_edits,

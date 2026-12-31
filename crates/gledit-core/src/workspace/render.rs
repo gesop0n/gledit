@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::{Focus, Workspace};
+use super::{Focus, PaneFocus, Workspace};
 use crate::buffer::TextBuffer;
 use crate::composition::Composition;
 use crate::display::DisplayLine;
@@ -124,6 +124,13 @@ impl Workspace {
     /// `lines` のうち、アクティブな文書にある行の描画データ。構文、検索、対応括弧の強調を含む。
     pub fn visible_lines(&self, lines: Range<usize>) -> Vec<VisibleLine> {
         let mut decorations = self.search_decorations(&lines);
+        decorations.line_diffs = self
+            .document()
+            .line_diffs()
+            .range(lines.start..)
+            .take_while(|&(&line, _)| line < lines.end)
+            .map(|(&line, &kind)| (line, kind))
+            .collect();
         if let Some(window) = self.line_window(&lines) {
             decorations.matching_brackets = self.matching_brackets(window.clone());
             decorations.syntax = self.syntax_decorations(window);
@@ -143,7 +150,7 @@ impl Workspace {
     /// 本文にフォーカスがある場合に、カーソル位置の括弧と相手の範囲を返す。毎フレーム文書全体を
     /// 走査しないように、`window` の中に組がそろうときだけ返す。
     fn matching_brackets(&self, window: Range<ByteOffset>) -> Vec<Range<ByteOffset>> {
-        if !matches!(self.active_focus(), Focus::Pane(_)) {
+        if self.active_focus() != Focus::Pane(PaneFocus::Editor) {
             return Vec::new();
         }
         let buffer = self.document().buffer();
@@ -250,7 +257,7 @@ impl Workspace {
             .collect();
         let style_spans = normalize_style_spans(len, &syntax, composed.preedit(), &diagnostics);
 
-        let cursor = (is_current_line && matches!(self.active_focus(), Focus::Pane(_)))
+        let cursor = (is_current_line && self.active_focus() == Focus::Pane(PaneFocus::Editor))
             .then(|| self.cursor_in(&composed));
 
         VisibleLine {

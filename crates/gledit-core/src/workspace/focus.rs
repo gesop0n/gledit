@@ -8,6 +8,10 @@ use crate::vim::VimMode;
 pub enum PaneFocus {
     #[default]
     Editor,
+    /// Gitの変更一覧（ADR-0016）。
+    GitChanges,
+    /// 読み取り専用の差分ビュー（ADR-0016）。
+    DiffView,
 }
 
 /// ペインの上に一時的に重ねる画面。同時に開けるのは1つ。
@@ -45,6 +49,7 @@ impl Workspace {
             Focus::Overlay(_) => !self.is_picker_accepting(),
             Focus::CommandLine => true,
             Focus::Pane(PaneFocus::Editor) => self.vim.accepts_text_input(),
+            Focus::Pane(PaneFocus::GitChanges | PaneFocus::DiffView) => false,
         }
     }
 }

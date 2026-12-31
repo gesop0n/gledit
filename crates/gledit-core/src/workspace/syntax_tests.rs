@@ -104,6 +104,14 @@ fn open_without_parsing(path: &Path) -> Workspace {
     ws
 }
 
+/// 構文解析の要求だけを取り出す。読み込みのたびに出るGit差分の要求は対象外とする。
+fn take_parse_effects(ws: &mut Workspace) -> Vec<WorkspaceEffect> {
+    ws.take_effects()
+        .into_iter()
+        .filter(|effect| matches!(effect, WorkspaceEffect::ParseSyntax { .. }))
+        .collect()
+}
+
 fn parse_effects(effects: &[WorkspaceEffect]) -> Vec<&WorkspaceEffect> {
     effects
         .iter()
@@ -312,7 +320,7 @@ fn unnamed_and_unsupported_documents_are_not_highlighted() {
     let dir = TempDir::new();
     let path = dir.file("a.txt", "func main() {}");
     let mut ws = open_without_parsing(&path);
-    assert!(ws.take_effects().is_empty());
+    assert!(take_parse_effects(&mut ws).is_empty());
     assert!(!has_syntax(&ws));
 }
 
@@ -410,7 +418,7 @@ fn the_first_parse_runs_immediately_and_edits_are_debounced() {
     let mut ws = open_without_parsing(&path);
     let document = ws.document().id();
 
-    let effects = ws.take_effects();
+    let effects = take_parse_effects(&mut ws);
     let [
         WorkspaceEffect::ParseSyntax {
             debounce: false,
@@ -455,7 +463,7 @@ fn a_canceled_parse_of_a_large_file_returns_no_result() {
     let dir = TempDir::new();
     let path = dir.file("main.go", "func a() { b(1, 2) }\n".repeat(5_000).as_str());
     let mut ws = open_without_parsing(&path);
-    let effects = ws.take_effects();
+    let effects = take_parse_effects(&mut ws);
     let [WorkspaceEffect::ParseSyntax { cancel, .. }] = effects.as_slice() else {
         panic!("unexpected effects: {effects:?}");
     };
@@ -548,7 +556,7 @@ fn a_reload_parses_the_new_content_from_scratch() {
     type_keys(&mut ws, ":e!\n");
     let reload = perform(ws.take_effects());
     deliver(&mut ws, reload);
-    let effects = ws.take_effects();
+    let effects = take_parse_effects(&mut ws);
     assert!(
         matches!(
             effects.as_slice(),
