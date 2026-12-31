@@ -65,6 +65,10 @@ impl TextSnapshot {
     pub fn slice_to_string(&self, range: Range<ByteOffset>) -> String {
         self.inner.slice_to_string(range)
     }
+
+    pub(crate) fn buffer(&self) -> &TextBuffer {
+        &self.inner
+    }
 }
 
 impl TextBuffer {
@@ -152,6 +156,11 @@ impl TextBuffer {
         self.rope.chunks()
     }
 
+    /// 改行を含む行を先頭から順に返す。末尾の改行の後ろの空の行は含まない。
+    pub(crate) fn raw_lines(&self) -> impl Iterator<Item = Cow<'_, str>> {
+        self.rope.raw_lines().map(slice_to_cow)
+    }
+
     /// Grapheme clusters of `line` (without its line break), each with its start offset.
     pub fn line_graphemes(&self, line: usize) -> impl Iterator<Item = (ByteOffset, Cow<'_, str>)> {
         let start = self.line_start_byte(line).unwrap_or(self.byte_len());
@@ -204,6 +213,15 @@ impl TextBuffer {
             pos -= 1;
         }
         ByteOffset(pos)
+    }
+
+    pub(crate) fn is_grapheme_boundary(&self, offset: ByteOffset) -> bool {
+        let len = self.rope.byte_len();
+        offset.0 == 0
+            || offset.0 == len
+            || (offset.0 < len
+                && self.rope.is_char_boundary(offset.0)
+                && self.rope.is_grapheme_boundary(offset.0))
     }
 
     /// Clamps `offset` to EOF and snaps down to the nearest valid grapheme cluster boundary.

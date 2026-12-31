@@ -45,7 +45,9 @@ pub(super) fn run_effects(session: &mut Workspace) {
             break;
         }
         for effect in effects {
-            session.handle_event(effect.run());
+            if let Some(event) = effect.run() {
+                session.handle_event(event);
+            }
         }
     }
 }
@@ -369,12 +371,9 @@ fn failed_change_stays_in_normal_mode_and_keeps_the_previous_dot_repeat() {
         ("ch", "bcd"),
         ("dfz", "bcd"),
         // Nothing to paste.
-        ("P", "bcd"),
+        ("\"+P", "bcd"),
     ] {
         let mut s = session("abcd", "x");
-        if keys == "P" {
-            s.register = None;
-        }
         press(&mut s, keys);
         assert_eq!(s.vim().mode(), VimMode::Normal, "{keys}");
         assert!(!s.document().history().has_open_transaction(), "{keys}");
@@ -451,6 +450,39 @@ fn dot_repeats_paste_and_visual_edits_instead_of_an_older_delete() {
     assert_eq!(text(&s), "cd");
     press(&mut s, "yl.");
     assert_eq!(text(&s), "d");
+}
+
+#[test]
+fn charwise_visual_edits_include_the_line_break_of_an_empty_line() {
+    for (input, keys, expected) in [
+        ("abc\n\nghi", "vjd", "ghi"),
+        ("abc\n\nghi", "jvd", "abc\nghi"),
+        ("abc\n\nghi", "jvkd", "ghi"),
+        ("abc\r\n\r\nghi", "vjd", "ghi"),
+        ("abc\n\nghi", "vjcZ\x1b", "Zghi"),
+        // 末尾の空の行には改行がない。
+        ("abc\n", "jvd", "abc\n"),
+    ] {
+        assert_eq!(text(&session(input, keys)), expected, "{input:?} {keys:?}");
+    }
+}
+
+#[test]
+fn dot_repeat_of_a_visual_edit_with_a_line_break_covers_an_area_of_the_same_size() {
+    // 空の行で選んだ1文字分は、ほかの行でも1文字分になる。
+    let mut s = session("\nhello\n\nx", "vd.");
+    assert_eq!(text(&s), "ello\n\nx");
+    press(&mut s, "j.");
+    assert_eq!(text(&s), "ello\nx");
+
+    let s = session("ab\n\ncd\nef", "vjd.");
+    assert_eq!(text(&s), "f");
+
+    // 末尾の空の行まで選んだ削除は、直前の行の改行まで繰り返す。
+    for input in ["one\ntwo\n", "one\r\ntwo\r\n"] {
+        let s = session(input, "jvjdk.");
+        assert_eq!(text(&s), "", "{input:?}");
+    }
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use crate::search::SearchDirection;
 use crate::selection::SelectionGranularity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -92,6 +93,25 @@ impl VimMode {
     pub const fn accepts_text_input(self) -> bool {
         matches!(self, Self::Insert | Self::Command)
     }
+}
+
+/// コマンドラインで入力している内容の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CommandLineKind {
+    /// `:` のExコマンド。
+    #[default]
+    Ex,
+    /// `/` / `?` の検索。
+    Search(SearchDirection),
+}
+
+/// 操作の対象にするレジスタ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RegisterName {
+    #[default]
+    Unnamed,
+    /// `"+` / `"*`。システムクリップボード。
+    Clipboard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -209,6 +229,8 @@ pub enum ExCommand {
     PreviousTab,
     /// `:b#`。直前に表示していたタブ。
     AlternateTab,
+    /// `:noh` / `:nohlsearch`。
+    NoHighlight,
     Unknown(String),
 }
 
@@ -218,15 +240,17 @@ pub enum ExCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LastEdit {
     pub action: RepeatableAction,
+    pub register: RegisterName,
     pub inserted_text: String,
     /// Graphemes erased with Backspace beyond the text typed in the same insert session.
     pub deleted_before: usize,
 }
 
 impl LastEdit {
-    fn new(action: RepeatableAction) -> Self {
+    fn new(action: RepeatableAction, register: RegisterName) -> Self {
         Self {
             action,
+            register,
             inserted_text: String::new(),
             deleted_before: 0,
         }
@@ -240,6 +264,7 @@ pub enum VisualExtent {
     Lines(usize),
     /// Characterwise selection. With `line_span == 0`, `graphemes` counts from the cursor;
     /// otherwise it counts from the start of the last line.
+    /// 末尾のカーソル位置は、改行や文書の末尾でも1つに数える。
     Chars { line_span: usize, graphemes: usize },
 }
 
@@ -264,6 +289,11 @@ pub enum RepeatableAction {
         operator: Operator,
         extent: VisualExtent,
     },
+    VisualPaste {
+        extent: VisualExtent,
+        keep_register: bool,
+        count: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,15 +306,45 @@ pub enum EditorCommand {
         operator: Operator,
         target: OperatorTarget,
         count: usize,
+        register: RegisterName,
     },
     ApplyVisualOperator {
         operator: Operator,
+        register: RegisterName,
+    },
+    /// Visualモードの `p` / `P`。`keep_register`（`P`）は、置き換えた内容をレジスタに入れない。
+    VisualPaste {
+        register: RegisterName,
+        keep_register: bool,
+        count: usize,
     },
     DeleteChar {
         count: usize,
+        register: RegisterName,
     },
     Paste {
         before: bool,
+        count: usize,
+        register: RegisterName,
+    },
+    /// `/` / `?`。検索欄を開く。
+    EnterSearch {
+        direction: SearchDirection,
+        count: usize,
+    },
+    /// 検索欄の `Enter`。`pattern` が空なら、直前の検索語を使う。
+    ConfirmSearch {
+        direction: SearchDirection,
+        pattern: String,
+    },
+    /// `n` / `N`。
+    SearchNext {
+        reverse: bool,
+        count: usize,
+    },
+    /// `*` / `#`。カーソル下の単語を検索する。
+    SearchWord {
+        direction: SearchDirection,
         count: usize,
     },
     Undo {
@@ -347,6 +407,8 @@ enum PendingPrefix {
     AroundObject,
     /// `<Space>` の後の、ワークスペース操作を選ぶキー待ち。
     Leader,
+    /// `"` の後の、レジスタ名の待ち。
+    Register,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -355,6 +417,7 @@ struct PendingInput {
     operator: Option<Operator>,
     operator_count: Option<usize>,
     prefix: Option<PendingPrefix>,
+    register: RegisterName,
 }
 
 impl PendingInput {
@@ -363,6 +426,7 @@ impl PendingInput {
         self.operator = None;
         self.operator_count = None;
         self.prefix = None;
+        self.register = RegisterName::Unnamed;
     }
 
     fn is_empty(&self) -> bool {
@@ -370,6 +434,7 @@ impl PendingInput {
             && self.operator.is_none()
             && self.operator_count.is_none()
             && self.prefix.is_none()
+            && self.register == RegisterName::Unnamed
     }
 
     fn push_digit(&mut self, digit: u32) {
@@ -417,6 +482,7 @@ pub struct VimState {
     mode: VimMode,
     pending: PendingInput,
     command_buffer: String,
+    command_kind: CommandLineKind,
     active_recording: Option<LastEdit>,
     last_edit: Option<LastEdit>,
     /// `last_edit` before its latest replacement, restored if that edit turns out to do nothing.
@@ -442,6 +508,11 @@ impl VimState {
 
     pub fn command_buffer(&self) -> &str {
         &self.command_buffer
+    }
+
+    /// Commandモードで入力している内容の種類。
+    pub fn command_line_kind(&self) -> CommandLineKind {
+        self.command_kind
     }
 
     pub fn last_edit(&self) -> Option<&LastEdit> {
@@ -485,12 +556,18 @@ impl VimState {
 
     /// Records a Visual-mode delete or change for dot-repeat. A change keeps recording the text
     /// typed until Insert mode ends.
-    pub(crate) fn record_visual_edit(&mut self, operator: Operator, extent: VisualExtent) {
-        let edit = LastEdit::new(RepeatableAction::Visual { operator, extent });
-        match operator {
-            Operator::Change => self.active_recording = Some(edit),
-            Operator::Delete => self.set_last_edit(edit),
-            Operator::Yank => {}
+    pub(crate) fn record_visual_edit(&mut self, action: RepeatableAction, register: RegisterName) {
+        let edit = LastEdit::new(action, register);
+        match edit.action {
+            RepeatableAction::Visual {
+                operator: Operator::Change,
+                ..
+            } => self.active_recording = Some(edit),
+            RepeatableAction::Visual {
+                operator: Operator::Yank,
+                ..
+            } => {}
+            _ => self.set_last_edit(edit),
         }
     }
 
@@ -618,7 +695,13 @@ impl VimState {
             KeyCode::Enter => {
                 let raw = std::mem::take(&mut self.command_buffer);
                 self.mode = VimMode::Normal;
-                VimOutcome::Command(EditorCommand::ExecuteExCommand(parse_ex_command(&raw)))
+                VimOutcome::Command(match self.command_kind {
+                    CommandLineKind::Ex => EditorCommand::ExecuteExCommand(parse_ex_command(&raw)),
+                    CommandLineKind::Search(direction) => EditorCommand::ConfirmSearch {
+                        direction,
+                        pattern: raw,
+                    },
+                })
             }
             KeyCode::Char(_) if !key.modifiers.ctrl && !key.modifiers.meta => {
                 VimOutcome::ExpectTextInput
@@ -676,25 +759,18 @@ impl VimState {
                 };
                 VimOutcome::Command(EditorCommand::EnterVisual(SelectionGranularity::Line))
             }
-            'd' | 'x' => {
+            'd' | 'x' => self.finish_visual_operator(Operator::Delete),
+            'c' => self.finish_visual_operator(Operator::Change),
+            'y' => self.finish_visual_operator(Operator::Yank),
+            'p' | 'P' => {
+                let count = self.pending.effective_count();
+                let register = self.pending.register;
                 self.pending.clear();
                 self.mode = VimMode::Normal;
-                VimOutcome::Command(EditorCommand::ApplyVisualOperator {
-                    operator: Operator::Delete,
-                })
-            }
-            'c' => {
-                self.pending.clear();
-                self.mode = VimMode::Insert;
-                VimOutcome::Command(EditorCommand::ApplyVisualOperator {
-                    operator: Operator::Change,
-                })
-            }
-            'y' => {
-                self.pending.clear();
-                self.mode = VimMode::Normal;
-                VimOutcome::Command(EditorCommand::ApplyVisualOperator {
-                    operator: Operator::Yank,
+                VimOutcome::Command(EditorCommand::VisualPaste {
+                    register,
+                    keep_register: ch == 'P',
+                    count,
                 })
             }
             _ => {
@@ -708,6 +784,24 @@ impl VimState {
                 }
             }
         }
+    }
+
+    fn finish_visual_operator(&mut self, operator: Operator) -> VimOutcome {
+        let register = self.pending.register;
+        self.pending.clear();
+        self.mode = if operator == Operator::Change {
+            VimMode::Insert
+        } else {
+            VimMode::Normal
+        };
+        VimOutcome::Command(EditorCommand::ApplyVisualOperator { operator, register })
+    }
+
+    fn enter_command_line(&mut self, kind: CommandLineKind) {
+        self.pending.clear();
+        self.command_buffer.clear();
+        self.command_kind = kind;
+        self.mode = VimMode::Command;
     }
 
     fn handle_leader_key(&mut self, key: KeyEvent) -> VimOutcome {
@@ -834,16 +928,44 @@ impl VimState {
                 VimOutcome::Command(EditorCommand::EnterVisual(SelectionGranularity::Line))
             }
             ':' => {
-                self.pending.clear();
-                self.command_buffer.clear();
-                self.mode = VimMode::Command;
+                self.enter_command_line(CommandLineKind::Ex);
                 VimOutcome::Command(EditorCommand::EnterCommand)
+            }
+            '/' | '?' => {
+                let direction = if ch == '/' {
+                    SearchDirection::Forward
+                } else {
+                    SearchDirection::Backward
+                };
+                let count = self.pending.effective_count();
+                self.enter_command_line(CommandLineKind::Search(direction));
+                VimOutcome::Command(EditorCommand::EnterSearch { direction, count })
+            }
+            'n' | 'N' => {
+                let count = self.pending.effective_count();
+                self.pending.clear();
+                VimOutcome::Command(EditorCommand::SearchNext {
+                    reverse: ch == 'N',
+                    count,
+                })
+            }
+            '*' | '#' => {
+                let direction = if ch == '*' {
+                    SearchDirection::Forward
+                } else {
+                    SearchDirection::Backward
+                };
+                let count = self.pending.effective_count();
+                self.pending.clear();
+                VimOutcome::Command(EditorCommand::SearchWord { direction, count })
             }
             'x' => {
                 let count = self.pending.effective_count();
+                let register = self.pending.register;
                 self.pending.clear();
-                self.set_last_edit(LastEdit::new(RepeatableAction::DeleteChar { count }));
-                VimOutcome::Command(EditorCommand::DeleteChar { count })
+                let action = RepeatableAction::DeleteChar { count };
+                self.set_last_edit(LastEdit::new(action, register));
+                VimOutcome::Command(EditorCommand::DeleteChar { count, register })
             }
             'u' => {
                 let count = self.pending.effective_count();
@@ -853,16 +975,27 @@ impl VimState {
             'p' | 'P' => {
                 let before = ch == 'P';
                 let count = self.pending.effective_count();
+                let register = self.pending.register;
                 self.pending.clear();
-                self.set_last_edit(LastEdit::new(RepeatableAction::Paste { before, count }));
-                VimOutcome::Command(EditorCommand::Paste { before, count })
+                let action = RepeatableAction::Paste { before, count };
+                self.set_last_edit(LastEdit::new(action, register));
+                VimOutcome::Command(EditorCommand::Paste {
+                    before,
+                    count,
+                    register,
+                })
             }
             '.' => {
+                let register = self.pending.register;
                 self.pending.clear();
-                match self.last_edit.clone() {
-                    Some(edit) => VimOutcome::Command(EditorCommand::RepeatLastEdit(edit)),
-                    None => VimOutcome::Ignored,
+                let Some(edit) = self.last_edit.as_mut() else {
+                    return VimOutcome::Ignored;
+                };
+                // Vimと同じく、指定したレジスタは後の `.` にも引き継ぐ。
+                if register != RegisterName::Unnamed {
+                    edit.register = register;
                 }
+                VimOutcome::Command(EditorCommand::RepeatLastEdit(edit.clone()))
             }
             _ => {
                 if let Some(motion) = self.pending.motion_for_key(ch) {
@@ -887,6 +1020,10 @@ impl VimState {
 
         if let Some(prefix) = self.pending.prefix.take() {
             let outcome = match prefix {
+                PendingPrefix::Register if matches!(ch, '+' | '*') => {
+                    self.pending.register = RegisterName::Clipboard;
+                    VimOutcome::Pending
+                }
                 PendingPrefix::G if ch == 'g' => self.finish_motion(Motion::DocumentStart, visual),
                 PendingPrefix::G
                     if matches!(ch, 't' | 'T') && !visual && self.pending.operator.is_none() =>
@@ -943,6 +1080,10 @@ impl VimState {
         }
 
         match ch {
+            '"' if self.pending.operator.is_none() => {
+                self.pending.prefix = Some(PendingPrefix::Register);
+                Some(VimOutcome::Pending)
+            }
             'g' => {
                 self.pending.prefix = Some(PendingPrefix::G);
                 Some(VimOutcome::Pending)
@@ -978,13 +1119,17 @@ impl VimState {
 
     fn finish_operator(&mut self, operator: Operator, target: OperatorTarget) -> VimOutcome {
         let count = self.pending.effective_count();
+        let register = self.pending.register;
         self.pending.clear();
 
-        let edit = LastEdit::new(RepeatableAction::Operator {
-            operator,
-            target,
-            count,
-        });
+        let edit = LastEdit::new(
+            RepeatableAction::Operator {
+                operator,
+                target,
+                count,
+            },
+            register,
+        );
         match operator {
             Operator::Change => {
                 self.mode = VimMode::Insert;
@@ -998,13 +1143,15 @@ impl VimState {
             operator,
             target,
             count,
+            register,
         })
     }
 
     fn enter_insert(&mut self, position: InsertPosition) -> VimOutcome {
         self.pending.clear();
         self.mode = VimMode::Insert;
-        self.active_recording = Some(LastEdit::new(RepeatableAction::Insert { position }));
+        let action = RepeatableAction::Insert { position };
+        self.active_recording = Some(LastEdit::new(action, RegisterName::Unnamed));
         VimOutcome::Command(EditorCommand::EnterInsert(position))
     }
 }
@@ -1048,6 +1195,7 @@ fn parse_ex_command(raw: &str) -> ExCommand {
         ("bp", None) => ExCommand::PreviousTab,
         ("b#", None) => ExCommand::AlternateTab,
         ("b", Some(path)) if path == "#" => ExCommand::AlternateTab,
+        (name, None) if name.len() >= 3 && "nohlsearch".starts_with(name) => ExCommand::NoHighlight,
         _ => ExCommand::Unknown(command.to_string()),
     }
 }
@@ -1081,6 +1229,7 @@ mod tests {
                 operator: Operator::Delete,
                 target: OperatorTarget::Motion(Motion::WordForward),
                 count: 6,
+                register: RegisterName::Unnamed,
             })
         );
         assert!(!vim.has_pending());
@@ -1146,6 +1295,7 @@ mod tests {
                 operator: Operator::Delete,
                 target: OperatorTarget::CurrentLine,
                 count: 2,
+                register: RegisterName::Unnamed,
             })
         );
         assert_eq!(
@@ -1173,6 +1323,7 @@ mod tests {
                 operator: Operator::Change,
                 target: OperatorTarget::TextObject(TextObject::InnerWord),
                 count: 1,
+                register: RegisterName::Unnamed,
             })
         );
         assert_eq!(vim.mode(), VimMode::Insert);
@@ -1211,6 +1362,7 @@ mod tests {
                     target: OperatorTarget::TextObject(TextObject::InnerWord),
                     count: 1,
                 },
+                register: RegisterName::Unnamed,
                 inserted_text: "日本語".to_string(),
                 deleted_before: 0,
             }))
@@ -1235,6 +1387,7 @@ mod tests {
             vim.handle_key(KeyEvent::char('d'), false),
             VimOutcome::Command(EditorCommand::ApplyVisualOperator {
                 operator: Operator::Delete,
+                register: RegisterName::Unnamed,
             })
         );
         assert_eq!(vim.mode(), VimMode::Normal);

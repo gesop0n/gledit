@@ -120,12 +120,13 @@ fn snap(buffer: &TextBuffer, range: &Range<ByteOffset>) -> Range<ByteOffset> {
 }
 
 impl Workspace {
-    /// `lines` のうち、アクティブな文書にある行の描画データ。
+    /// `lines` のうち、アクティブな文書にある行の描画データ。検索の強調を含む。
     pub fn visible_lines(&self, lines: Range<usize>) -> Vec<VisibleLine> {
-        self.visible_lines_with_decorations(lines, &Decorations::default())
+        let decorations = self.search_decorations(&lines);
+        self.visible_lines_with_decorations(lines, &decorations)
     }
 
-    /// [`Self::visible_lines`] に、検索一致、構文、差分などの装飾を重ねる。
+    /// `decorations` だけを重ねた描画データ。
     pub fn visible_lines_with_decorations(
         &self,
         lines: Range<usize>,

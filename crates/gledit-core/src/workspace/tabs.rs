@@ -73,8 +73,7 @@ impl Workspace {
         }
         // ピッカーの検索欄の未確定文字は、表示の切り替えでは破棄しない。
         self.active_view_mut().clear_composition();
-        self.command_composition = None;
-        self.vim.cancel_command_line();
+        self.cancel_command_line();
         self.vim.on_focus_lost();
         if self.vim.leave_insert() {
             self.editor().exit_insert();

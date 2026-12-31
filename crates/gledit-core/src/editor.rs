@@ -5,20 +5,13 @@ use std::ops::Range;
 use crate::file_io::LineEnding;
 use crate::history::TextEdit;
 use crate::position::{ByteOffset, Point};
+use crate::register::{Register, Registers};
 use crate::selection::{Selection, SelectionGranularity};
 use crate::vim::{
-    EditorCommand, InsertPosition, LastEdit, Motion, Operator, OperatorTarget, RepeatableAction,
-    TextObject, VimMode, VimState, VisualExtent,
+    EditorCommand, InsertPosition, LastEdit, Motion, Operator, OperatorTarget, RegisterName,
+    RepeatableAction, TextObject, VimMode, VimState, VisualExtent,
 };
 use crate::{Document, EditorView, TextBuffer, word};
-
-/// Contents of the unnamed register.
-#[derive(Debug, Clone)]
-pub(crate) struct Register {
-    /// For a linewise register: the lines joined by `\n`, without a trailing line break.
-    pub(crate) text: String,
-    pub(crate) linewise: bool,
-}
 
 /// Text an operator acts on.
 #[derive(Debug, Clone)]
@@ -52,7 +45,7 @@ pub(crate) struct Editor<'a> {
     pub(crate) document: &'a mut Document,
     pub(crate) view: &'a mut EditorView,
     pub(crate) vim: &'a mut VimState,
-    pub(crate) register: &'a mut Option<Register>,
+    pub(crate) registers: &'a mut Registers,
     pub(crate) status_message: &'a mut Option<String>,
     /// ファイルの改行コード。改行を含まない文書へ行を貼り付けるときに使う。
     pub(crate) line_ending: LineEnding,
@@ -68,21 +61,33 @@ impl Editor<'_> {
                 operator,
                 target,
                 count,
+                register,
             } => {
-                if !self.execute_operator(operator, target, count) && operator != Operator::Yank {
+                if !self.execute_operator(operator, target, count, register)
+                    && operator != Operator::Yank
+                {
                     self.vim.abort_edit();
                 }
             }
-            EditorCommand::ApplyVisualOperator { operator } => {
-                self.execute_visual_operator(operator)
+            EditorCommand::ApplyVisualOperator { operator, register } => {
+                self.execute_visual_operator(operator, register)
             }
-            EditorCommand::DeleteChar { count } => {
-                if !self.execute_delete_char(count) {
+            EditorCommand::VisualPaste {
+                register,
+                keep_register,
+                count,
+            } => self.execute_visual_paste(register, keep_register, count),
+            EditorCommand::DeleteChar { count, register } => {
+                if !self.execute_delete_char(count, register) {
                     self.vim.abort_edit();
                 }
             }
-            EditorCommand::Paste { before, count } => {
-                if !self.execute_paste(before, count) {
+            EditorCommand::Paste {
+                before,
+                count,
+                register,
+            } => {
+                if !self.execute_paste(before, count, register) {
                     self.vim.abort_edit();
                 }
             }
@@ -133,7 +138,11 @@ impl Editor<'_> {
             | EditorCommand::PreviousTab { .. }
             | EditorCommand::AlternateTab
             | EditorCommand::OpenFilePicker
-            | EditorCommand::OpenBufferPicker => {
+            | EditorCommand::OpenBufferPicker
+            | EditorCommand::EnterSearch { .. }
+            | EditorCommand::ConfirmSearch { .. }
+            | EditorCommand::SearchNext { .. }
+            | EditorCommand::SearchWord { .. } => {
                 unreachable!("handled by the workspace")
             }
         }
@@ -316,22 +325,23 @@ impl Editor<'_> {
         operator: Operator,
         target: OperatorTarget,
         count: usize,
+        register: RegisterName,
     ) -> bool {
         let cursor = self.view.selection().head;
         let Some(range) = self.resolve_operator_range(operator, cursor, target, count) else {
             return false;
         };
-        self.apply_operator(operator, range);
+        self.apply_operator(operator, range, register);
         true
     }
 
     /// `Change` leaves the transaction open for the text typed afterwards.
-    fn apply_operator(&mut self, operator: Operator, range: OperatorRange) {
+    fn apply_operator(&mut self, operator: Operator, range: OperatorRange, register: RegisterName) {
         match operator {
-            Operator::Yank => self.store_register(&range),
+            Operator::Yank => self.store_register(&range, register, true),
             Operator::Delete => match range {
                 OperatorRange::Chars(ref bytes) if !bytes.is_empty() => {
-                    self.store_register(&range);
+                    self.store_register(&range, register, false);
                     let start = bytes.start;
                     self.edit_and_place_cursor(TextEdit::delete(bytes.clone()), |editor| {
                         editor.clamp_normal_cursor(start)
@@ -343,14 +353,14 @@ impl Editor<'_> {
                     if bytes.is_empty() {
                         return;
                     }
-                    self.store_register(&range);
+                    self.store_register(&range, register, false);
                     self.edit_and_place_cursor(TextEdit::delete(bytes), |editor| {
                         editor.cursor_on_line(first)
                     });
                 }
             },
             Operator::Change => {
-                self.store_register(&range);
+                self.store_register(&range, register, false);
                 let bytes = match range {
                     OperatorRange::Chars(bytes) => bytes,
                     // Keep the last line break so that typing stays on its own line.
@@ -367,9 +377,16 @@ impl Editor<'_> {
         }
     }
 
-    fn store_register(&mut self, range: &OperatorRange) {
-        *self.register = match range {
-            OperatorRange::Chars(bytes) if bytes.is_empty() => return,
+    fn store_register(&mut self, range: &OperatorRange, name: RegisterName, yank: bool) {
+        if let Some(content) = self.register_content(range) {
+            self.registers.store(content, name, yank);
+        }
+    }
+
+    /// `range` をレジスタに入れる場合の内容。空の文字範囲では `None`。
+    fn register_content(&self, range: &OperatorRange) -> Option<Register> {
+        match range {
+            OperatorRange::Chars(bytes) if bytes.is_empty() => None,
             OperatorRange::Chars(bytes) => Some(Register {
                 text: self.document.buffer().slice_to_string(bytes.clone()),
                 linewise: false,
@@ -382,14 +399,23 @@ impl Editor<'_> {
                     linewise: true,
                 })
             }
-        };
+        }
     }
 
-    fn execute_visual_operator(&mut self, operator: Operator) {
+    fn read_register(&mut self, name: RegisterName) -> Option<Register> {
+        let content = self.registers.read(name);
+        if content.is_none() && name == RegisterName::Clipboard {
+            *self.status_message = Some("Clipboard is empty".to_string());
+        }
+        content
+    }
+
+    fn execute_visual_operator(&mut self, operator: Operator, register: RegisterName) {
         let selection = self.view.selection();
         let range = self.visual_range(selection, self.view.granularity());
-        let extent = self.extent_of(&range);
-        self.vim.record_visual_edit(operator, extent);
+        let extent = self.extent_of(selection, self.view.granularity());
+        self.vim
+            .record_visual_edit(RepeatableAction::Visual { operator, extent }, register);
         self.view.set_granularity(SelectionGranularity::Char);
 
         if operator == Operator::Yank {
@@ -397,17 +423,89 @@ impl Editor<'_> {
                 OperatorRange::Chars(ref bytes) => bytes.start,
                 OperatorRange::Lines { first, .. } => self.line_start(first),
             };
-            self.store_register(&range);
+            self.store_register(&range, register, true);
             let cursor = self.clamp_normal_cursor(start);
             self.view.set_selection(Selection::cursor(cursor));
         } else {
-            self.apply_operator(operator, range);
+            self.apply_operator(operator, range, register);
         }
         self.view.set_goal_column(None);
     }
 
+    fn execute_visual_paste(&mut self, register: RegisterName, keep_register: bool, count: usize) {
+        let selection = self.view.selection();
+        let range = self.visual_range(selection, self.view.granularity());
+        let extent = self.extent_of(selection, self.view.granularity());
+        let action = RepeatableAction::VisualPaste {
+            extent,
+            keep_register,
+            count,
+        };
+        self.vim.record_visual_edit(action, register);
+        self.view.set_granularity(SelectionGranularity::Char);
+
+        if !self.replace_with_register(range, register, keep_register, count) {
+            let cursor = self.clamp_normal_cursor(selection.start());
+            self.view.set_selection(Selection::cursor(cursor));
+            self.vim.abort_edit();
+        }
+    }
+
+    /// `range` をレジスタの内容で置き換える。`keep_register` でなければ、置き換えた内容を
+    /// 無名レジスタに入れる。レジスタが空の場合は `false` を返す。
+    fn replace_with_register(
+        &mut self,
+        range: OperatorRange,
+        register: RegisterName,
+        keep_register: bool,
+        count: usize,
+    ) -> bool {
+        let Some(content) = self.read_register(register) else {
+            return false;
+        };
+        let removed = self.register_content(&range);
+        let count = count.max(1);
+        let buf = self.document.buffer();
+        let first_line = match &range {
+            OperatorRange::Chars(bytes) => buf.byte_to_point(bytes.start).line,
+            &OperatorRange::Lines { first, .. } => first,
+        };
+        let eol = self.line_break_near(first_line);
+        let body = if content.linewise {
+            vec![with_line_breaks(&content.text, eol); count].join(eol)
+        } else {
+            with_line_breaks(&content.text, eol).repeat(count)
+        };
+
+        match range {
+            OperatorRange::Lines { first, last } => {
+                let bytes = self.line_content_range(first, last);
+                self.edit_and_place_cursor(TextEdit::new(bytes, body), |editor| {
+                    editor.cursor_on_line(first)
+                });
+            }
+            OperatorRange::Chars(bytes) if content.linewise => {
+                let payload = format!("{eol}{body}{eol}");
+                self.edit_and_place_cursor(TextEdit::new(bytes, payload), |editor| {
+                    editor.cursor_on_line(first_line + 1)
+                });
+            }
+            OperatorRange::Chars(bytes) => {
+                let end = ByteOffset(bytes.start.0 + body.len());
+                self.edit_and_place_cursor(TextEdit::new(bytes, body), |editor| {
+                    let last = editor.document.buffer().prev_grapheme_boundary(end);
+                    editor.clamp_normal_cursor(last)
+                });
+            }
+        }
+        if !keep_register && let Some(removed) = removed {
+            self.registers.store(removed, RegisterName::Unnamed, false);
+        }
+        true
+    }
+
     /// Returns `false` when there is nothing to delete under the cursor.
-    fn execute_delete_char(&mut self, count: usize) -> bool {
+    fn execute_delete_char(&mut self, count: usize, register: RegisterName) -> bool {
         let start = self.view.selection().head;
         let line = self.document.buffer().byte_to_point(start).line;
         let line_end = self.line_end(line);
@@ -415,7 +513,7 @@ impl Editor<'_> {
             return false;
         }
         let end = self.advance_graphemes(start, count, line_end);
-        self.store_register(&OperatorRange::Chars(start..end));
+        self.store_register(&OperatorRange::Chars(start..end), register, false);
         self.edit_and_place_cursor(TextEdit::delete(start..end), |editor| {
             editor.clamp_normal_cursor(start)
         });
@@ -423,8 +521,8 @@ impl Editor<'_> {
     }
 
     /// Returns `false` when the register is empty.
-    fn execute_paste(&mut self, before: bool, count: usize) -> bool {
-        let Some(register) = self.register.clone() else {
+    fn execute_paste(&mut self, before: bool, count: usize, name: RegisterName) -> bool {
+        let Some(register) = self.read_register(name) else {
             return false;
         };
         let head = self.view.selection().head;
@@ -432,7 +530,7 @@ impl Editor<'_> {
 
         if register.linewise {
             let eol = self.line_break_near(line);
-            let lines = register.text.replace('\n', eol);
+            let lines = with_line_breaks(&register.text, eol);
             let body = vec![lines.as_str(); count.max(1)].join(eol);
             // Inserting at the end of the current line also works on the last line, which has no
             // line break of its own.
@@ -445,7 +543,8 @@ impl Editor<'_> {
                 editor.cursor_on_line(first_pasted_line)
             });
         } else {
-            let text = register.text.repeat(count.max(1));
+            let eol = self.line_break_near(line);
+            let text = with_line_breaks(&register.text, eol).repeat(count.max(1));
             let at = if before || head >= self.line_end(line) {
                 head
             } else {
@@ -463,12 +562,13 @@ impl Editor<'_> {
     fn execute_repeat_last_edit(&mut self, last_edit: LastEdit) {
         let sel_before = self.view.selection();
         self.document.begin_transaction(sel_before);
+        let register = last_edit.register;
         match last_edit.action {
             RepeatableAction::DeleteChar { count } => {
-                self.execute_delete_char(count);
+                self.execute_delete_char(count, register);
             }
             RepeatableAction::Paste { before, count } => {
-                self.execute_paste(before, count);
+                self.execute_paste(before, count, register);
             }
             RepeatableAction::Operator {
                 operator,
@@ -484,6 +584,14 @@ impl Editor<'_> {
                 let range = self.range_for_extent(sel_before.head, extent);
                 self.repeat_operator(operator, range, &last_edit);
             }
+            RepeatableAction::VisualPaste {
+                extent,
+                keep_register,
+                count,
+            } => {
+                let range = self.range_for_extent(sel_before.head, extent);
+                self.replace_with_register(range, register, keep_register, count);
+            }
             RepeatableAction::Insert { position } => {
                 self.execute_enter_insert(position);
                 self.replay_insert(&last_edit);
@@ -494,7 +602,7 @@ impl Editor<'_> {
     }
 
     fn repeat_operator(&mut self, operator: Operator, range: OperatorRange, last_edit: &LastEdit) {
-        self.apply_operator(operator, range);
+        self.apply_operator(operator, range, last_edit.register);
         if operator == Operator::Change {
             self.replay_insert(last_edit);
         }
@@ -668,16 +776,9 @@ impl Editor<'_> {
     fn visual_range(&self, sel: Selection, granularity: SelectionGranularity) -> OperatorRange {
         let buf = self.document.buffer();
         match granularity {
+            // 端が空の行にある場合は、Vimと同じく改行まで含める。
             SelectionGranularity::Char => {
-                let start = sel.start();
-                let end_inclusive = sel.end();
-                let line_end = self.line_end(buf.byte_to_point(end_inclusive).line);
-                let end = if end_inclusive < line_end {
-                    buf.next_grapheme_boundary(end_inclusive)
-                } else {
-                    end_inclusive
-                };
-                OperatorRange::Chars(start..end)
+                OperatorRange::Chars(sel.start()..buf.next_grapheme_boundary(sel.end()))
             }
             SelectionGranularity::Line => OperatorRange::Lines {
                 first: buf.byte_to_point(sel.start()).line,
@@ -686,21 +787,23 @@ impl Editor<'_> {
         }
     }
 
-    fn extent_of(&self, range: &OperatorRange) -> VisualExtent {
-        match range {
-            &OperatorRange::Lines { first, last } => VisualExtent::Lines(last - first + 1),
-            OperatorRange::Chars(bytes) => {
-                let buf = self.document.buffer();
-                let first = buf.byte_to_point(bytes.start).line;
-                let last = buf.byte_to_point(bytes.end).line;
-                let from = if first == last {
-                    bytes.start
+    /// 選択の大きさ。バイトの範囲からは、末尾のカーソルがどの行にあるかが分からないため、
+    /// 選択の位置から数える。
+    fn extent_of(&self, sel: Selection, granularity: SelectionGranularity) -> VisualExtent {
+        let buf = self.document.buffer();
+        let first = buf.byte_to_point(sel.start()).line;
+        let last = buf.byte_to_point(sel.end()).line;
+        match granularity {
+            SelectionGranularity::Line => VisualExtent::Lines(last - first + 1),
+            SelectionGranularity::Char => {
+                let mut cur = if first == last {
+                    sel.start()
                 } else {
                     self.line_start(last)
                 };
-                let mut graphemes = 0;
-                let mut cur = from;
-                while cur < bytes.end {
+                // 末尾のカーソル位置は、改行や文書の末尾でも1つに数える。
+                let mut graphemes = 1;
+                while cur < sel.end() {
                     cur = buf.next_grapheme_boundary(cur);
                     graphemes += 1;
                 }
@@ -732,7 +835,12 @@ impl Editor<'_> {
                 } else {
                     self.line_start(end_line)
                 };
-                let end = self.advance_graphemes(from, graphemes, self.line_end(end_line));
+                let mut limit = self.line_end(end_line);
+                // 空の行では、改行を1文字として数える。
+                if limit == self.line_start(end_line) {
+                    limit = buf.next_grapheme_boundary(limit);
+                }
+                let end = self.advance_graphemes(from, graphemes, limit);
                 OperatorRange::Chars(cursor..end.max(cursor))
             }
         }
@@ -872,4 +980,9 @@ impl Editor<'_> {
             })
         }
     }
+}
+
+/// 改行を含む内容を、貼り付け先の改行コードにそろえる。
+fn with_line_breaks(text: &str, eol: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', eol)
 }

@@ -4,28 +4,41 @@
 //! `--features e2e` 指定時のみコンパイルし `#[ignore]` で明示実行する。
 //! 環境変数 `GLEDIT_E2E_SCREENSHOT_DIR` を指定すると描画結果の PNG を保存する。
 
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gledit_core::{DisplayColumn, Workspace};
+use gledit_core::{BackgroundKind, ByteOffset, DisplayColumn, VimMode, Workspace};
 use gpui::{
-    App, AppContext as _, Entity, EntityInputHandler, HeadlessAppContext, KeyBinding, KeyDownEvent,
-    Keystroke, Modifiers, PlatformInput, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase,
-    WindowHandle, point, px, size,
+    App, AppContext as _, ClipboardItem, Entity, EntityInputHandler, HeadlessAppContext,
+    KeyBinding, KeyDownEvent, Keystroke, Modifiers, PlatformInput, ScrollDelta, ScrollEvent,
+    ScrollSource, TouchPhase, WindowHandle, point, px, size,
 };
 
 use crate::layout::gutter_width;
-use crate::{GleditAppView, OpenFilePicker, Paste, Quit, Save};
+use crate::{CopySelection, GleditAppView, OpenFilePicker, Paste, Quit, Save};
 
 struct E2eHarness {
     cx: HeadlessAppContext,
     window: WindowHandle<GleditAppView>,
     view: Entity<GleditAppView>,
+    /// ウィンドウの論理幅。撮影した画像の拡大率を求める。
+    width: f32,
 }
 
 impl E2eHarness {
     fn open(workspace: Workspace, width: f32, height: f32) -> Self {
+        Self::open_with_clipboard(workspace, width, height, None)
+    }
+
+    /// 起動する前にクリップボードへ `clipboard` を入れておく。
+    fn open_with_clipboard(
+        workspace: Workspace,
+        width: f32,
+        height: f32,
+        clipboard: Option<&str>,
+    ) -> Self {
         let text_system = gpui_platform::current_platform(true).text_system();
         let mut cx = HeadlessAppContext::with_platform(
             text_system,
@@ -36,9 +49,13 @@ impl E2eHarness {
             app.bind_keys([
                 KeyBinding::new("cmd-q", Quit, None),
                 KeyBinding::new("cmd-s", Save, Some("Gledit")),
+                KeyBinding::new("cmd-c", CopySelection, Some("Gledit")),
                 KeyBinding::new("cmd-v", Paste, Some("Gledit")),
                 KeyBinding::new("cmd-p", OpenFilePicker, Some("Gledit")),
             ]);
+            if let Some(text) = clipboard {
+                app.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+            }
         });
 
         let window = cx
@@ -47,7 +64,12 @@ impl E2eHarness {
             })
             .expect("open headless Metal window");
         let view = window.entity(&cx).expect("root GleditAppView");
-        let mut harness = Self { cx, window, view };
+        let mut harness = Self {
+            cx,
+            window,
+            view,
+            width,
+        };
         harness.settle();
         harness
     }
@@ -81,6 +103,86 @@ impl E2eHarness {
             })
             .expect("dispatch key event");
         self.settle();
+    }
+
+    /// テキスト入力を受け付ける状態で文字を打つ。`press_key` と違い、IMEを経由して入力欄へ
+    /// 渡る。
+    fn type_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            let keystroke = Keystroke {
+                modifiers: Modifiers::none(),
+                key: ch.to_string(),
+                key_char: Some(ch.to_string()),
+            };
+            self.cx
+                .update_window(self.window.into(), |_, window, app| {
+                    window.dispatch_keystroke(keystroke, app);
+                })
+                .expect("type text");
+            self.settle();
+        }
+    }
+
+    fn cursor(&self) -> (usize, usize) {
+        self.cx.read_entity(&self.view, |view, _| {
+            let head = view.workspace.view().selection().head;
+            let point = view.workspace.document().buffer().byte_to_point(head);
+            (point.line, point.byte_col)
+        })
+    }
+
+    fn text(&self) -> String {
+        self.cx.read_entity(&self.view, |view, _| {
+            let buffer = view.workspace.document().buffer();
+            buffer.slice_to_string(ByteOffset::ZERO..buffer.byte_len())
+        })
+    }
+
+    /// 描画する行にある、`kind` の背景の行と範囲。
+    fn highlights(&self, kind: BackgroundKind) -> Vec<(usize, Range<usize>)> {
+        self.cx.read_entity(&self.view, |view, _| {
+            let line_count = view.workspace.document().buffer().line_count();
+            view.workspace
+                .visible_lines(0..line_count)
+                .into_iter()
+                .flat_map(|line| {
+                    line.bg_highlights
+                        .into_iter()
+                        .filter(|highlight| highlight.kind == kind)
+                        .map(move |highlight| (line.line_index, highlight.range))
+                })
+                .collect()
+        })
+    }
+
+    fn clipboard(&mut self) -> Option<String> {
+        self.cx
+            .update(|app| app.read_from_clipboard().and_then(|item| item.text()))
+    }
+
+    /// テストプラットフォームのクリップボードはメモリ上にあり、OSのものは変わらない。
+    fn set_clipboard(&mut self, text: &str) {
+        let item = ClipboardItem::new_string(text.to_string());
+        self.cx.update(|app| app.write_to_clipboard(item));
+    }
+
+    /// 撮影した画像の、`line` 行目の表示列 `column` のセルの色。文字と重ならない上端を読む。
+    fn cell_color(&self, image: &(u32, u32, Vec<u8>), line: usize, column: usize) -> [u8; 4] {
+        let (x, y) = self.cx.read_entity(&self.view, |view, _| {
+            let rendered = view
+                .layout
+                .visible_lines
+                .iter()
+                .find(|rendered| rendered.line_index == line)
+                .expect("rendered line");
+            let x: f32 = (rendered.text_origin.x + view.layout.column_x(column)).into();
+            let y: f32 = rendered.text_origin.y.into();
+            (x + view.layout.cell_width / 2.0, y + 1.0)
+        });
+        let (image_width, _, raw) = image;
+        let scale = *image_width as f32 / self.width;
+        let index = ((y * scale) as usize * *image_width as usize + (x * scale) as usize) * 4;
+        raw[index..index + 4].try_into().expect("RGBA pixel")
     }
 
     fn scroll_pixels(&mut self, dx: f32, dy: f32) {
@@ -119,7 +221,7 @@ impl E2eHarness {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 4] = [
+    let cases: [(&str, fn()); 8] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -135,6 +237,16 @@ pub fn run_all() {
         (
             "e2e_multi_tab_scroll_persistence_and_file_picker",
             e2e_multi_tab_scroll_persistence_and_file_picker,
+        ),
+        ("e2e_search_highlights", e2e_search_highlights),
+        ("e2e_system_clipboard", e2e_system_clipboard),
+        (
+            "e2e_delete_after_startup_wins_over_the_clipboard",
+            e2e_delete_after_startup_wins_over_the_clipboard,
+        ),
+        (
+            "e2e_delete_after_cmd_v_wins_over_the_clipboard",
+            e2e_delete_after_cmd_v_wins_over_the_clipboard,
         ),
     ];
 
@@ -303,4 +415,116 @@ fn e2e_multi_tab_scroll_persistence_and_file_picker() {
     harness.capture("06_file_picker");
 
     let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn e2e_search_highlights() {
+    let text = "let needle = 1;\nlet other = needle + needle;\n// 日本語の needle\n";
+    let mut harness = E2eHarness::open(Workspace::from_text(text), 640.0, 300.0);
+
+    harness.press_key("/", Some("/"), Modifiers::none());
+    harness.type_text("needle");
+    // 入力中の検索はデバウンスするため、時計を進める。
+    harness.cx.advance_clock(Duration::from_millis(50));
+    harness.settle();
+    assert_eq!(harness.cursor(), (0, 4));
+    assert_eq!(harness.highlights(BackgroundKind::SearchMatch).len(), 4);
+
+    harness.press_key("enter", None, Modifiers::none());
+    harness.press_key("n", Some("n"), Modifiers::none());
+    harness.press_key("n", Some("n"), Modifiers::none());
+    assert_eq!(harness.cursor(), (1, 21));
+    harness.press_key("n", Some("N"), Modifiers::shift());
+    assert_eq!(harness.cursor(), (1, 12));
+    assert_eq!(
+        harness.highlights(BackgroundKind::ActiveSearchMatch),
+        [(1, 12..18)]
+    );
+    let highlighted = harness.capture("07_search_highlights");
+
+    harness.press_key(":", Some(":"), Modifiers::shift());
+    harness.type_text("noh");
+    harness.press_key("enter", None, Modifiers::none());
+    assert!(harness.highlights(BackgroundKind::SearchMatch).is_empty());
+    let cleared = harness.capture("08_search_highlights_cleared");
+
+    // 一致の末尾のセルは、ブロックカーソルと重ならない。
+    let active = |image| harness.cell_color(image, 1, 17);
+    let other = |image| harness.cell_color(image, 1, 26);
+    let plain = |image| harness.cell_color(image, 1, 10);
+    assert_ne!(active(&highlighted), active(&cleared));
+    assert_ne!(other(&highlighted), other(&cleared));
+    assert_ne!(active(&highlighted), other(&highlighted));
+    assert_eq!(plain(&highlighted), plain(&cleared));
+
+    harness.press_key("n", Some("n"), Modifiers::none());
+    assert_eq!(
+        harness.highlights(BackgroundKind::ActiveSearchMatch),
+        [(1, 21..27)]
+    );
+    harness.press_key("escape", None, Modifiers::none());
+    assert!(harness.highlights(BackgroundKind::SearchMatch).is_empty());
+}
+
+fn e2e_system_clipboard() {
+    let mut harness = E2eHarness::open(Workspace::from_text("abc\ndef"), 480.0, 200.0);
+
+    harness.press_key("y", Some("y"), Modifiers::none());
+    harness.press_key("y", Some("y"), Modifiers::none());
+    assert_eq!(harness.clipboard().as_deref(), Some("abc\n"));
+
+    harness.set_clipboard("XY");
+    harness.press_key("p", Some("p"), Modifiers::none());
+    assert_eq!(harness.text(), "aXYbc\ndef");
+
+    harness.press_key("v", Some("v"), Modifiers::none());
+    harness.press_key("l", Some("l"), Modifiers::none());
+    harness.press_key("c", None, Modifiers::command());
+    assert_eq!(harness.clipboard().as_deref(), Some("Yb"));
+    let mode = harness
+        .cx
+        .read_entity(&harness.view, |view, _| view.workspace.vim().mode());
+    assert_eq!(mode, VimMode::Normal);
+
+    harness.set_clipboard("def");
+    harness.press_key("?", Some("?"), Modifiers::shift());
+    harness.press_key("v", None, Modifiers::command());
+    let search = harness.cx.read_entity(&harness.view, |view, _| {
+        (
+            view.workspace.command_line_text(),
+            view.layout
+                .command_line
+                .as_ref()
+                .map(|line| line.prompt_len),
+        )
+    });
+    assert_eq!(search, ("def".to_string(), Some(1)));
+    harness.press_key("enter", None, Modifiers::none());
+    assert_eq!(harness.cursor(), (1, 0));
+}
+
+fn e2e_delete_after_startup_wins_over_the_clipboard() {
+    let workspace = Workspace::from_text("abc\ndef");
+    let mut harness = E2eHarness::open_with_clipboard(workspace, 480.0, 200.0, Some("outside"));
+
+    harness.press_key("d", Some("d"), Modifiers::none());
+    harness.press_key("d", Some("d"), Modifiers::none());
+    harness.press_key("p", Some("p"), Modifiers::none());
+
+    assert_eq!(harness.text(), "def\nabc");
+}
+
+fn e2e_delete_after_cmd_v_wins_over_the_clipboard() {
+    let mut harness = E2eHarness::open(Workspace::from_text("abc\ndef"), 480.0, 200.0);
+    // ウィンドウがアクティブなままコピーされ、`Cmd+V` で初めて読む場合。
+    harness.set_clipboard("outside");
+
+    harness.press_key("i", Some("i"), Modifiers::none());
+    harness.press_key("v", None, Modifiers::command());
+    harness.press_key("escape", None, Modifiers::none());
+    assert_eq!(harness.text(), "outsideabc\ndef");
+
+    harness.press_key("d", Some("d"), Modifiers::none());
+    harness.press_key("d", Some("d"), Modifiers::none());
+    harness.press_key("p", Some("p"), Modifiers::none());
+    assert_eq!(harness.text(), "def\noutsideabc");
 }

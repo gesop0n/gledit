@@ -25,9 +25,13 @@ struct Run {
     kind: WordKind,
 }
 
+pub(crate) fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
 fn word_kind(grapheme: &str) -> WordKind {
     match grapheme.chars().next() {
-        Some(ch) if ch.is_alphanumeric() || ch == '_' => WordKind::Word,
+        Some(ch) if is_word_char(ch) => WordKind::Word,
         Some(ch) if !ch.is_whitespace() => WordKind::Punctuation,
         _ => WordKind::Whitespace,
     }
@@ -185,6 +189,20 @@ fn line_runs(buf: &TextBuffer, line: usize) -> Vec<Run> {
         }
     }
     runs
+}
+
+/// `*` / `#` の検索語と、単語全体の一致にするか。カーソル位置か、その行のカーソルより後ろに
+/// ある単語を使う。単語がなければ記号の並びを使う。
+pub(crate) fn search_word(
+    buf: &TextBuffer,
+    cursor: ByteOffset,
+) -> Option<(Range<ByteOffset>, bool)> {
+    let runs = line_runs(buf, buf.byte_to_point(cursor).line);
+    let from = runs.iter().rposition(|run| run.start <= cursor)?;
+    let find = |kind| runs[from..].iter().find(|run| run.kind == kind);
+    find(WordKind::Word)
+        .map(|run| (run.start..run.end, true))
+        .or_else(|| find(WordKind::Punctuation).map(|run| (run.start..run.end, false)))
 }
 
 /// Range of the `iw` (or `aw` when `around`) text object under `cursor`, extended over `count`

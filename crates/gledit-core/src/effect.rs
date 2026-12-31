@@ -15,6 +15,8 @@ use crate::file_io::{
 };
 use crate::file_walk::{FileListing, list_files};
 use crate::fuzzy::{Candidates, FuzzyMatcher};
+use crate::position::ByteOffset;
+use crate::search::{SearchMatches, SearchQuery, find_matches};
 use crate::{DocumentId, DocumentRevision};
 
 /// 非同期要求の識別子。単調増加し、再利用しない。
@@ -32,6 +34,8 @@ pub enum TaskSlot {
     FileIndex,
     /// ファイル名検索の候補の絞り込み。
     FileFilter,
+    /// 文書内検索。
+    DocumentSearch,
 }
 
 #[derive(Debug)]
@@ -50,6 +54,22 @@ pub enum WorkspaceEffect {
         query: String,
         candidates: Candidates,
     },
+    SearchDocument {
+        request: RequestId,
+        document: DocumentId,
+        revision: DocumentRevision,
+        snapshot: TextSnapshot,
+        query: SearchQuery,
+        /// 一致が `limit` 件を超える場合は、この位置の前後を返す。
+        origin: ByteOffset,
+        limit: usize,
+        /// 検索欄への入力中の要求。呼び出し側は、短く待ってから実行してよい。
+        debounce: bool,
+        /// Workspaceが結果を使わなくなると `true` にする。
+        cancel: Arc<AtomicBool>,
+    },
+    /// システムクリップボードへの書き込み。呼び出し側はすぐに実行する。結果のイベントはない。
+    WriteClipboard(String),
     LoadFile {
         request: RequestId,
         path: PathBuf,
@@ -97,6 +117,13 @@ pub enum WorkspaceEvent {
         /// 一致した候補の位置。順位の高い順。
         matches: Vec<usize>,
     },
+    SearchCompleted {
+        request: RequestId,
+        document: DocumentId,
+        /// 検索した本文のバージョン。
+        revision: DocumentRevision,
+        matches: SearchMatches,
+    },
     FileLoaded {
         request: RequestId,
         /// 要求したパスを解決した表記。ファイルがない場合も設定する。
@@ -130,14 +157,17 @@ pub enum WorkspaceEvent {
 }
 
 impl WorkspaceEffect {
-    pub fn request(&self) -> RequestId {
+    /// 結果を受け取る要求の識別子。結果のない操作では `None`。
+    pub fn request(&self) -> Option<RequestId> {
         match self {
             Self::ListFiles { request, .. }
             | Self::FilterFiles { request, .. }
+            | Self::SearchDocument { request, .. }
             | Self::LoadFile { request, .. }
             | Self::ReloadFile { request, .. }
             | Self::CheckExternalChange { request, .. }
-            | Self::SaveFile { request, .. } => *request,
+            | Self::SaveFile { request, .. } => Some(*request),
+            Self::WriteClipboard(_) => None,
         }
     }
 
@@ -146,16 +176,35 @@ impl WorkspaceEffect {
         match self {
             Self::ListFiles { .. } => Some(TaskSlot::FileIndex),
             Self::FilterFiles { .. } => Some(TaskSlot::FileFilter),
+            Self::SearchDocument { .. } => Some(TaskSlot::DocumentSearch),
             Self::LoadFile { .. } => Some(TaskSlot::OpenFile),
             Self::ReloadFile { document, .. } => Some(TaskSlot::Reload(*document)),
             Self::CheckExternalChange { document, .. } => Some(TaskSlot::ExternalCheck(*document)),
-            Self::SaveFile { .. } => None,
+            Self::SaveFile { .. } | Self::WriteClipboard(_) => None,
         }
     }
 
-    /// ファイルI/Oや絞り込みを実行して結果を返す。時間がかかるため、UIスレッドの外で呼ぶ。
-    pub fn run(self) -> WorkspaceEvent {
-        match self {
+    /// ファイルI/O、絞り込み、検索を実行して結果を返す。時間がかかるため、UIスレッドの外で
+    /// 呼ぶ。[`Self::WriteClipboard`] はこのクレートで実行できないため、`None` を返す。
+    pub fn run(self) -> Option<WorkspaceEvent> {
+        let event = match self {
+            Self::WriteClipboard(_) => return None,
+            Self::SearchDocument {
+                request,
+                document,
+                revision,
+                snapshot,
+                query,
+                origin,
+                limit,
+                cancel,
+                ..
+            } => WorkspaceEvent::SearchCompleted {
+                request,
+                document,
+                revision,
+                matches: find_matches(&snapshot, &query, origin, limit, &cancel),
+            },
             Self::ListFiles {
                 request,
                 root,
@@ -233,6 +282,7 @@ impl WorkspaceEffect {
                     target_exists,
                 }
             }
-        }
+        };
+        Some(event)
     }
 }

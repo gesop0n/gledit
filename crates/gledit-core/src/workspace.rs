@@ -10,8 +10,11 @@ mod lifecycle;
 mod open;
 mod picker;
 mod render;
+mod search;
 mod tabs;
 
+#[cfg(test)]
+mod clipboard_tests;
 #[cfg(test)]
 mod editing_tests;
 #[cfg(test)]
@@ -27,23 +30,30 @@ mod render_tests;
 #[cfg(test)]
 mod scroll_tests;
 #[cfg(test)]
+mod search_tests;
+#[cfg(test)]
 mod tab_tests;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::composition::Composition;
-use crate::editor::{Editor, Register, clamp_normal_cursor};
+use crate::editor::{Editor, clamp_normal_cursor};
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::file_io::{FileMeta, LineEnding};
+use crate::register::Registers;
 use crate::selection::Selection;
-use crate::vim::{EditorCommand, ExCommand, KeyEvent, VimMode, VimOutcome, VimState};
+use crate::vim::{
+    EditorCommand, ExCommand, KeyCode, KeyEvent, Operator, RegisterName, VimMode, VimOutcome,
+    VimState,
+};
 use crate::{DisplayColumn, Document, DocumentId, EditorView, ViewId};
 
 use files::{DiskStatus, InFlightSave, PendingReload, SaveKind, SaveRequest, SaveTarget};
 use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
 use open::PendingOpen;
 use picker::Picker;
+use search::SearchState;
 
 pub use focus::{Focus, Overlay, PaneFocus};
 pub use picker::{FILE_LIMIT, PickerRow, PickerState};
@@ -132,7 +142,8 @@ pub struct Workspace {
     active_view: ViewId,
     previous_view: Option<ViewId>,
     vim: VimState,
-    register: Option<Register>,
+    registers: Registers,
+    search: SearchState,
     /// IME preedit of the command line. The document's preedit lives on [`EditorView`].
     command_composition: Option<Composition>,
     pane_focus: PaneFocus,
@@ -183,7 +194,8 @@ impl Workspace {
             active_view: view,
             previous_view: None,
             vim: VimState::new(),
-            register: None,
+            registers: Registers::default(),
+            search: SearchState::default(),
             command_composition: None,
             pane_focus: PaneFocus::default(),
             picker: None,
@@ -299,7 +311,36 @@ impl Workspace {
     pub fn take_effects(&mut self) -> Vec<WorkspaceEffect> {
         // IMEの変換の終了など、どの操作で条件がそろっても、ここで保留中の確認を始める。
         self.start_pending_checks();
+        // 編集、再読み込み、タブの切り替えのどれで表示中の本文が変わっても、ここで検索し直す。
+        self.refresh_search();
+        if let Some(text) = self.registers.take_clipboard_write() {
+            self.effects.push(WorkspaceEffect::WriteClipboard(text));
+        }
         std::mem::take(&mut self.effects)
+    }
+
+    /// システムクリップボードの現在の内容を渡す。起動時、ウィンドウがフォーカスを得たとき、
+    /// 貼り付けるキー（`p`、`P`、`.`）を処理する前に呼ぶ。`Cmd+V` で読んだ内容も渡す。
+    /// テキストがない場合は `None`。
+    pub fn sync_system_clipboard(&mut self, text: Option<&str>) {
+        self.registers.sync_clipboard(text);
+    }
+
+    /// Visualモードの選択範囲をコピーして、Normalモードへ戻る（`Cmd+C`）。選択がなければ
+    /// 何もしない。
+    pub fn copy_selection(&mut self) {
+        if self.picker.is_some() || !self.vim.leave_visual() {
+            return;
+        }
+        self.vim.on_focus_lost();
+        let canceled = self.cancel_waiting_quit();
+        self.execute_command(EditorCommand::ApplyVisualOperator {
+            operator: Operator::Yank,
+            register: RegisterName::Unnamed,
+        });
+        if canceled {
+            self.report_canceled_quit();
+        }
     }
 
     /// 文書が開いているか。呼び出し側が、閉じた文書の外部処理を取り消すために使う。
@@ -391,7 +432,14 @@ impl Workspace {
         }
         let has_comp = self.composition().is_some();
         let in_command_line = self.vim.mode() == VimMode::Command;
+        // 入力途中のキー列を取り消すEscでは、検索の強調を残す。
+        let idle_escape = key.code == KeyCode::Escape
+            && self.vim.mode() == VimMode::Normal
+            && !self.vim.has_pending();
         let outcome = self.vim.handle_key(key, has_comp);
+        if idle_escape {
+            self.clear_search_highlight();
+        }
         let interrupts_quit = match &outcome {
             VimOutcome::Command(cmd) => !self.keeps_waiting_to_quit(cmd),
             VimOutcome::Pending => !in_command_line,
@@ -401,6 +449,7 @@ impl Workspace {
         if let VimOutcome::Command(cmd) = &outcome {
             self.execute_command(cmd.clone());
         }
+        self.sync_search_input();
         if canceled {
             self.report_canceled_quit();
         }
@@ -428,10 +477,26 @@ impl Workspace {
 
     fn execute_command(&mut self, cmd: EditorCommand) {
         self.clear_status();
+        // 結果を待っている移動は、後の操作を追い越さないように取り消す。
+        let waiting_jump = self.take_search_jump();
         match cmd {
-            EditorCommand::EnterCommand | EditorCommand::ExitCommand => {
+            EditorCommand::EnterCommand => self.command_composition = None,
+            EditorCommand::ExitCommand => {
                 self.command_composition = None;
+                self.cancel_search_input();
             }
+            EditorCommand::EnterSearch { direction, count } => {
+                self.command_composition = None;
+                self.begin_search(direction, count);
+            }
+            EditorCommand::ConfirmSearch { direction, pattern } => {
+                self.command_composition = None;
+                self.confirm_search(direction, &pattern);
+            }
+            EditorCommand::SearchNext { reverse, count } => {
+                self.search_next(reverse, count, waiting_jump);
+            }
+            EditorCommand::SearchWord { direction, count } => self.search_word(direction, count),
             EditorCommand::ExecuteExCommand(ex) => {
                 self.command_composition = None;
                 self.execute_ex_command(ex);
@@ -471,6 +536,7 @@ impl Workspace {
             ExCommand::NextTab => self.cycle_tabs(1),
             ExCommand::PreviousTab => self.cycle_tabs(-1),
             ExCommand::AlternateTab => self.switch_to_previous_tab(),
+            ExCommand::NoHighlight => self.clear_search_highlight(),
             ExCommand::Unknown(cmd) => {
                 self.status_message = Some(format!("Unknown command: :{cmd}"));
             }
@@ -525,7 +591,7 @@ impl Workspace {
             document: &mut entry.document,
             view,
             vim: &mut self.vim,
-            register: &mut self.register,
+            registers: &mut self.registers,
             status_message: &mut self.status_message,
             tab_width: self.tab_width,
         }
@@ -553,6 +619,14 @@ impl Workspace {
                 clamp_normal_cursor(buffer, selection.head),
             ));
         }
+    }
+
+    /// コマンドラインを閉じる。検索欄では、入力中の検索を取り消して開始前の位置へ戻る。
+    fn cancel_command_line(&mut self) {
+        self.command_composition = None;
+        self.take_search_jump();
+        self.cancel_search_input();
+        self.vim.cancel_command_line();
     }
 
     /// 開いている文書を、タブの順に重複なく並べる。

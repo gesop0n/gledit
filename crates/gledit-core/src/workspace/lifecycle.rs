@@ -59,8 +59,7 @@ impl Workspace {
             return true;
         };
         // The command line would hide the warning.
-        self.vim.cancel_command_line();
-        self.command_composition = None;
+        self.cancel_command_line();
         self.status_message = Some(message);
         if let Some(document) = refused_for {
             self.track_disk_status(DiskStatusKind::Refused(document));

@@ -376,6 +376,16 @@ impl Workspace {
     /// 反映しない。
     pub fn handle_event(&mut self, event: WorkspaceEvent) {
         match event {
+            WorkspaceEvent::SearchCompleted {
+                request,
+                document,
+                revision,
+                matches,
+            } => {
+                self.on_search_completed(request, document, revision, matches);
+                // タブやディスクの状態は変わらない。
+                return;
+            }
             WorkspaceEvent::FilesListed { request, result } => {
                 self.on_files_listed(request, result);
             }

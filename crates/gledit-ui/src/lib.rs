@@ -10,8 +10,9 @@ use std::ops::Range;
 use std::time::Duration;
 
 use gledit_core::{
-    CursorStyle, KeyCode, KeyEvent, KeyModifiers, LaunchTarget, RequestId, TaskSlot, TextStyleKind,
-    VimMode, VimOutcome, Workspace, WorkspaceEffect, WorkspaceEvent, parse_launch_args,
+    CommandLineKind, CursorStyle, KeyCode, KeyEvent, KeyModifiers, LaunchTarget, RequestId,
+    SearchDirection, TaskSlot, TextStyleKind, VimMode, VimOutcome, Workspace, WorkspaceEffect,
+    WorkspaceEvent, parse_launch_args,
 };
 use gpui::{
     App, Bounds, Canvas, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle,
@@ -28,13 +29,13 @@ use crate::theme::{
 };
 
 // OS-level application shortcuts only (ADR-0006). All Vim grammar lives in `gledit-core`.
-actions!(gledit, [Quit, Save, Paste, OpenFilePicker]);
+actions!(gledit, [Quit, Save, CopySelection, Paste, OpenFilePicker]);
 
 const TAB_BAR_HEIGHT_PX: f32 = 24.0;
 const COMMAND_FONT_SIZE_PX: f32 = 12.0;
 const COMMAND_LINE_HEIGHT_PX: f32 = 18.0;
-/// 検索欄への入力が続く間は絞り込みを始めないための待ち時間（ADR-0009）。
-const FILTER_DEBOUNCE: Duration = Duration::from_millis(25);
+/// 検索欄への入力が続く間は、絞り込みや文書内検索を始めないための待ち時間（ADR-0009）。
+const INPUT_DEBOUNCE: Duration = Duration::from_millis(25);
 
 struct GleditAppView {
     focus_handle: FocusHandle,
@@ -51,6 +52,7 @@ impl GleditAppView {
         window.focus(&focus_handle, cx);
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                this.sync_clipboard(cx);
                 this.workspace.check_external_changes();
                 this.dispatch_effects(window, cx);
                 window.notify_text_input_changed(&this.focus_handle);
@@ -82,6 +84,8 @@ impl GleditAppView {
             tasks: HashMap::new(),
             _activation_sub: activation_sub,
         };
+        // 起動前の内容を、起動後の削除より後のコピーとして扱わないように、ここで一度読む。
+        view.sync_clipboard(cx);
         // 起動引数で指定したファイルを読み込む。
         view.dispatch_effects(window, cx);
         view.sync_scroll();
@@ -92,12 +96,23 @@ impl GleditAppView {
     /// （ADR-0009）。
     fn dispatch_effects(&mut self, window: &Window, cx: &mut Context<Self>) {
         for effect in self.workspace.take_effects() {
+            let effect = match effect {
+                WorkspaceEffect::WriteClipboard(text) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    continue;
+                }
+                effect => effect,
+            };
             let request = effect.request();
             let slot = effect.slot();
-            let delay =
-                matches!(effect, WorkspaceEffect::FilterFiles { .. }).then_some(FILTER_DEBOUNCE);
+            let delay = matches!(
+                effect,
+                WorkspaceEffect::FilterFiles { .. }
+                    | WorkspaceEffect::SearchDocument { debounce: true, .. }
+            )
+            .then_some(INPUT_DEBOUNCE);
             let executor = cx.background_executor().clone();
-            // 待っている間に次の要求が来ると、タスクごと破棄されて絞り込みは実行されない。
+            // 待っている間に次の要求が来ると、タスクごと破棄されて実行されない。
             let work = cx.background_executor().spawn(async move {
                 if let Some(delay) = delay {
                     executor.timer(delay).await;
@@ -105,17 +120,19 @@ impl GleditAppView {
                 effect.run()
             });
             let task = cx.spawn_in(window, async move |this, cx| {
-                let event = work.await;
+                let Some(event) = work.await else {
+                    return;
+                };
                 // ウィンドウを閉じた後は反映先がないため、エラーは無視する。
                 let _ = this.update_in(cx, |this, window, cx| {
-                    if let Some(slot) = slot {
+                    if let Some((slot, request)) = slot.zip(request) {
                         this.remove_finished_task(slot, request);
                     }
                     this.apply_event(event, window, cx);
                 });
             });
-            match slot {
-                Some(slot) => {
+            match slot.zip(request) {
+                Some((slot, request)) => {
                     self.tasks.insert(slot, (request, task));
                 }
                 // 保存は途中で破棄しない。
@@ -126,6 +143,8 @@ impl GleditAppView {
         self.tasks.retain(|slot, _| match slot {
             // ファイルの列挙は、Workspaceが立てる打ち切りフラグで停止する。
             TaskSlot::OpenFile | TaskSlot::FileIndex => true,
+            // 文書内検索も、Workspaceが打ち切りフラグで停止する。
+            TaskSlot::DocumentSearch => true,
             TaskSlot::FileFilter => self.workspace.overlay().is_some(),
             TaskSlot::Reload(document) | TaskSlot::ExternalCheck(document) => {
                 self.workspace.is_open(*document)
@@ -192,8 +211,8 @@ impl GleditAppView {
         let may_close = self.workspace.request_quit();
         if !may_close {
             // 終了を断るとコマンドラインを閉じるため、テキスト入力を受け付けるかが変わる。
-            window.notify_text_input_changed(&self.focus_handle);
-            cx.notify();
+            // 検索欄を閉じた場合は、直前の検索の強調を作り直す。
+            self.after_text_input(window, cx);
         }
         may_close
     }
@@ -210,11 +229,28 @@ impl GleditAppView {
         cx.notify();
     }
 
+    fn on_copy_selection(
+        &mut self,
+        _: &CopySelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace.copy_selection();
+        self.after_text_input(window, cx);
+    }
+
+    fn sync_clipboard(&mut self, cx: &App) {
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        self.workspace.sync_system_clipboard(text.as_deref());
+    }
+
     fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.accepts_text_input()
             && let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
+            // ここで読んだ内容を、後の削除より新しいコピーとして扱わないように記録する。
+            self.workspace.sync_system_clipboard(Some(&text));
             self.workspace.commit_text_input(&text);
             self.after_text_input(window, cx);
         }
@@ -251,6 +287,13 @@ impl GleditAppView {
             return;
         };
 
+        // クリップボードに画像などの大きな内容があると読み出しに時間がかかるため、キーリピート
+        // のたびには読まず、貼り付ける可能性があるキーの前だけ読む。
+        if !self.workspace.accepts_text_input()
+            && matches!(core_key.code, KeyCode::Char('p' | 'P' | '.'))
+        {
+            self.sync_clipboard(cx);
+        }
         let outcome = self.workspace.handle_key(core_key);
         self.dispatch_effects(window, cx);
         if self.workspace.should_quit() {
@@ -488,6 +531,7 @@ impl Render for GleditAppView {
             .track_focus(&self.focus_handle(cx))
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_save))
+            .on_action(cx.listener(Self::on_copy_selection))
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_open_file_picker))
             .on_key_down(cx.listener(Self::on_key_down))
@@ -572,9 +616,13 @@ enum InputField {
 }
 
 impl InputField {
-    fn prompt(self) -> &'static str {
+    fn prompt(self, workspace: &Workspace) -> &'static str {
         match self {
-            Self::CommandLine => ":",
+            Self::CommandLine => match workspace.vim().command_line_kind() {
+                CommandLineKind::Ex => ":",
+                CommandLineKind::Search(SearchDirection::Forward) => "/",
+                CommandLineKind::Search(SearchDirection::Backward) => "?",
+            },
             Self::PickerQuery => "> ",
         }
     }
@@ -583,12 +631,12 @@ impl InputField {
 fn input_line_element(
     view: Entity<GleditAppView>,
     field: InputField,
-) -> Canvas<(ShapedLine, usize)> {
+) -> Canvas<(ShapedLine, usize, usize)> {
     let prepaint_view = view.clone();
     canvas(
         move |_bounds, window, cx| {
             let workspace = &prepaint_view.read(cx).workspace;
-            let prompt = field.prompt();
+            let prompt = field.prompt(workspace);
             let (content, preedit, cursor) = match field {
                 InputField::CommandLine => {
                     let content = workspace.command_line_text();
@@ -616,9 +664,9 @@ fn input_line_element(
                 &runs,
                 None,
             );
-            (shaped, prompt.len() + cursor)
+            (shaped, prompt.len(), prompt.len() + cursor)
         },
-        move |bounds, (shaped, cursor), window, cx| {
+        move |bounds, (shaped, prompt_len, cursor), window, cx| {
             let line_height = px(COMMAND_LINE_HEIGHT_PX);
             if let Err(err) = shaped.paint(
                 bounds.origin,
@@ -640,7 +688,7 @@ fn input_line_element(
                     text_origin: bounds.origin,
                     line_height,
                     shaped,
-                    prompt_len: field.prompt().len(),
+                    prompt_len,
                 };
                 match field {
                     InputField::CommandLine => view.layout.command_line = Some(line),
@@ -744,6 +792,7 @@ pub fn run() {
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-s", Save, Some("Gledit")),
+            KeyBinding::new("cmd-c", CopySelection, Some("Gledit")),
             KeyBinding::new("cmd-v", Paste, Some("Gledit")),
             KeyBinding::new("cmd-p", OpenFilePicker, Some("Gledit")),
         ]);

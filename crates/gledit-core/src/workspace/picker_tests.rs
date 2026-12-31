@@ -457,7 +457,7 @@ fn a_listing_that_hits_the_file_limit_is_reported() {
         if let WorkspaceEffect::ListFiles { limit, .. } = &mut effect {
             *limit = 2;
         }
-        ws.handle_event(effect.run());
+        ws.handle_event(effect.run().expect("an event"));
     }
 
     assert_eq!(labels(&mut ws).len(), 2);

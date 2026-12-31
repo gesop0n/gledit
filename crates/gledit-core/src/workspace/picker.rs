@@ -248,8 +248,7 @@ impl Workspace {
         }
         // 直前の入力先の未確定文字列と、入力途中のキー列は持ち越さない（ADR-0010）。
         self.active_view_mut().clear_composition();
-        self.command_composition = None;
-        self.vim.cancel_command_line();
+        self.cancel_command_line();
         self.vim.on_focus_lost();
         self.picker = Some(Picker::new(kind));
         match kind {

@@ -134,8 +134,12 @@ impl Workspace {
         let range = replacement.range.start.0..replacement.range.end.0;
         match self.input_target() {
             InputTarget::PickerQuery => self.replace_picker_query(range, &replacement.text),
-            InputTarget::CommandLine => self.vim.replace_command_text(range, &replacement.text),
+            InputTarget::CommandLine => {
+                self.vim.replace_command_text(range, &replacement.text);
+                self.sync_search_input();
+            }
             InputTarget::Document => {
+                self.take_search_jump();
                 self.active_view_mut().seen_cursor = None;
                 self.editor()
                     .replace_in_insert(replacement.range, &replacement.text, cursor);

@@ -55,7 +55,10 @@ pub(super) fn open_all(paths: &[&Path]) -> Workspace {
 
 /// 保留中の外部処理を実行し、結果はまだ反映せずに返す。
 pub(super) fn perform(effects: Vec<WorkspaceEffect>) -> Vec<WorkspaceEvent> {
-    effects.into_iter().map(WorkspaceEffect::run).collect()
+    effects
+        .into_iter()
+        .filter_map(WorkspaceEffect::run)
+        .collect()
 }
 
 pub(super) fn deliver(ws: &mut Workspace, events: Vec<WorkspaceEvent>) {

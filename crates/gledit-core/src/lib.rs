@@ -9,7 +9,9 @@ mod file_walk;
 mod fuzzy;
 pub mod history;
 pub mod position;
+mod register;
 pub mod render;
+pub mod search;
 pub mod selection;
 pub mod vim;
 pub mod virtual_text;
@@ -33,11 +35,12 @@ pub use render::{
     BackgroundHighlight, BackgroundKind, CursorDraw, CursorStyle, Decorations, DiagnosticUnderline,
     DiffLineKind, StyledSpan, TextStyleKind, TokenKind, VisibleLine,
 };
+pub use search::{SEARCH_MATCH_LIMIT, SearchDirection, SearchMatches, SearchQuery};
 pub use selection::{Selection, SelectionGranularity};
 pub use vim::{
-    EditorCommand, ExCommand, InsertPosition, KeyCode, KeyEvent, KeyModifiers, LastEdit, Motion,
-    Operator, OperatorTarget, RepeatableAction, TextObject, VimMode, VimOutcome, VimState,
-    VisualExtent,
+    CommandLineKind, EditorCommand, ExCommand, InsertPosition, KeyCode, KeyEvent, KeyModifiers,
+    LastEdit, Motion, Operator, OperatorTarget, RegisterName, RepeatableAction, TextObject,
+    VimMode, VimOutcome, VimState, VisualExtent,
 };
 pub use virtual_text::{Replacement, VirtualText, utf16_offset_to_str_byte};
 pub use workspace::{
