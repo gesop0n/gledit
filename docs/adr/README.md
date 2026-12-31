@@ -27,3 +27,4 @@ Gleditの設計判断を記録するディレクトリである。
 | [0012](./0012-rendering-layers-and-horizontal-scroll.md) | 横スクロールを表示列単位でコア管理し、可視行描画データ境界と装飾レイヤー優先順を定める | 採用 | 2026-12-31 |
 | [0013](./0013-in-document-search-and-clipboard.md) | 非同期の固定文字列スマートケース検索と、ヤンクのみ自動同期するクリップボード連携を採用する | 採用 | 2026-12-31 |
 | [0014](./0014-indent-brackets-and-external-formatter.md) | 拡張子ごとのインデント設定・自動インデント・括弧操作と:fmtによる非同期gofmt連携を採用する | 採用 | 2026-12-31 |
+| [0015](./0015-tree-sitter-syntax-highlighting.md) | tree-sitterによる非同期インクリメンタル構文ハイライトとLanguageRegistry境界を採用する | 採用 | 2026-12-31 |
