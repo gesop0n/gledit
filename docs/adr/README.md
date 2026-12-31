@@ -37,3 +37,5 @@ Gleditの設計判断を記録するディレクトリである。
 | [0022](./0022-lsp-document-sync-and-reconnection.md) | サーバー能力に応じたインクリメンタルLSP文書同期・デバウンス送信・Ready時再同期を採用する | 採用 | 2027-01-01 |
 | [0023](./0023-split-pane-ui-and-ime-bounds.md) | ペイン別描画・ポインタ位置ホイール・アクティブペイン基準のIME候補座標を採用する | 採用 | 2027-01-01 |
 | [0024](./0024-lsp-goto-definition-and-picker.md) | LSP定義ジャンプ（gd）のリクエスト前フラッシュ・3形式正規化・複数候補ピッカーを採用する | 採用 | 2027-01-01 |
+| [0025](./0025-lsp-diagnostics-underline-and-navigation.md) | 文書単位のLSP診断保持・バイト追従・可視行下線描画・]d/[d移動を採用する | 採用 | 2027-01-01 |
+| [0026](./0026-file-tree-sidebar-and-deep-nesting-ux.md) | 独立左サイドバーの遅延非同期ファイルツリー・深い階層対策・基本ファイル操作を採用する | 採用 | 2027-01-01 |
