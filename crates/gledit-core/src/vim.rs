@@ -207,6 +207,8 @@ pub enum ExCommand {
     NextTab,
     /// `:bp`。
     PreviousTab,
+    /// `:b#`。直前に表示していたタブ。
+    AlternateTab,
     Unknown(String),
 }
 
@@ -310,6 +312,12 @@ pub enum EditorCommand {
     PreviousTab {
         count: usize,
     },
+    /// `Ctrl+6` / `Ctrl+^` / `<Space><Space>`。直前に表示していたタブ。
+    AlternateTab,
+    /// `<Space>f`。
+    OpenFilePicker,
+    /// `<Space>b`。
+    OpenBufferPicker,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,6 +330,8 @@ pub enum VimOutcome {
     Ignored,
     /// Key should be handled by the active OS IME composition rather than Vim.
     PassToIme,
+    /// オーバーレイがキーを処理した。
+    Consumed,
     /// Printable text key in Insert/Command mode; actual text arrives via `EntityInputHandler`.
     ExpectTextInput,
 }
@@ -335,6 +345,8 @@ enum PendingPrefix {
     TillBackward,
     InnerObject,
     AroundObject,
+    /// `<Space>` の後の、ワークスペース操作を選ぶキー待ち。
+    Leader,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -563,18 +575,8 @@ impl VimState {
     }
 
     fn handle_insert_key(&mut self, key: KeyEvent, has_composition: bool) -> VimOutcome {
-        if has_composition
-            && matches!(
-                key.code,
-                KeyCode::Escape
-                    | KeyCode::Enter
-                    | KeyCode::Backspace
-                    | KeyCode::Left
-                    | KeyCode::Right
-                    | KeyCode::Up
-                    | KeyCode::Down
-            )
-        {
+        // 変換中はTabやCtrl併用キーもIMEの操作になるため、すべて渡す。
+        if has_composition && !key.modifiers.meta {
             return VimOutcome::PassToIme;
         }
 
@@ -594,18 +596,8 @@ impl VimState {
     }
 
     fn handle_command_key(&mut self, key: KeyEvent, has_composition: bool) -> VimOutcome {
-        if has_composition
-            && matches!(
-                key.code,
-                KeyCode::Escape
-                    | KeyCode::Enter
-                    | KeyCode::Backspace
-                    | KeyCode::Left
-                    | KeyCode::Right
-                    | KeyCode::Up
-                    | KeyCode::Down
-            )
-        {
+        // 変換中はTabやCtrl併用キーもIMEの操作になるため、すべて渡す。
+        if has_composition && !key.modifiers.meta {
             return VimOutcome::PassToIme;
         }
 
@@ -718,10 +710,39 @@ impl VimState {
         }
     }
 
+    fn handle_leader_key(&mut self, key: KeyEvent) -> VimOutcome {
+        self.pending.clear();
+        if key.modifiers.ctrl || key.modifiers.meta {
+            return VimOutcome::Ignored;
+        }
+        let command = match key.code {
+            KeyCode::Char('f') => EditorCommand::OpenFilePicker,
+            KeyCode::Char('b') => EditorCommand::OpenBufferPicker,
+            KeyCode::Char(' ') => EditorCommand::AlternateTab,
+            _ => return VimOutcome::Ignored,
+        };
+        VimOutcome::Command(command)
+    }
+
     fn handle_normal_key(&mut self, key: KeyEvent) -> VimOutcome {
+        if self.pending.prefix == Some(PendingPrefix::Leader) {
+            return self.handle_leader_key(key);
+        }
+
         if key.code == KeyCode::Escape {
             self.pending.clear();
             return VimOutcome::Ignored;
+        }
+
+        // US配列の `Ctrl+^` はShiftを伴い `^` として届くため、両方を受け付ける。
+        if key.modifiers.ctrl && matches!(key.code, KeyCode::Char('6' | '^')) {
+            let idle = self.pending.is_empty();
+            self.pending.clear();
+            return if idle {
+                VimOutcome::Command(EditorCommand::AlternateTab)
+            } else {
+                VimOutcome::Ignored
+            };
         }
 
         if key.modifiers.ctrl && key.code == KeyCode::Char('r') {
@@ -741,6 +762,11 @@ impl VimState {
         if key.modifiers.ctrl || key.modifiers.meta {
             self.pending.clear();
             return VimOutcome::Ignored;
+        }
+
+        if ch == ' ' && self.pending.is_empty() {
+            self.pending.prefix = Some(PendingPrefix::Leader);
+            return VimOutcome::Pending;
         }
 
         // Operator-pending text object prefixes (`iw`, `aw`) and doubled operators (`dd`, `cc`, `yy`).
@@ -1020,6 +1046,8 @@ fn parse_ex_command(raw: &str) -> ExCommand {
         ("bd" | "bd!", None) => ExCommand::CloseTab { force },
         ("bn", None) => ExCommand::NextTab,
         ("bp", None) => ExCommand::PreviousTab,
+        ("b#", None) => ExCommand::AlternateTab,
+        ("b", Some(path)) if path == "#" => ExCommand::AlternateTab,
         _ => ExCommand::Unknown(command.to_string()),
     }
 }

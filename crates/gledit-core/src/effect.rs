@@ -5,12 +5,16 @@
 //! どのExecutorで実行するかは呼び出し側が決める。
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crate::buffer::TextSnapshot;
 use crate::file_io::{
     ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, check_external_change,
     load_utf8_file, normalize_path, save_file_atomic,
 };
+use crate::file_walk::{FileListing, list_files};
+use crate::fuzzy::{Candidates, FuzzyMatcher};
 use crate::{DocumentId, DocumentRevision};
 
 /// 非同期要求の識別子。単調増加し、再利用しない。
@@ -24,10 +28,28 @@ pub enum TaskSlot {
     OpenFile,
     Reload(DocumentId),
     ExternalCheck(DocumentId),
+    /// ファイル名検索の候補の列挙。
+    FileIndex,
+    /// ファイル名検索の候補の絞り込み。
+    FileFilter,
 }
 
 #[derive(Debug)]
 pub enum WorkspaceEffect {
+    ListFiles {
+        request: RequestId,
+        root: PathBuf,
+        /// 列挙する件数の上限。
+        limit: usize,
+        /// Workspaceが結果を使わなくなると `true` にする。
+        cancel: Arc<AtomicBool>,
+    },
+    /// 連続する入力で要求が増えるため、呼び出し側は短く待ってから実行してよい（ADR-0009）。
+    FilterFiles {
+        request: RequestId,
+        query: String,
+        candidates: Candidates,
+    },
     LoadFile {
         request: RequestId,
         path: PathBuf,
@@ -66,6 +88,15 @@ pub type LoadResult = Result<(String, FileMeta), FileIoError>;
 
 #[derive(Debug)]
 pub enum WorkspaceEvent {
+    FilesListed {
+        request: RequestId,
+        result: Result<FileListing, FileIoError>,
+    },
+    FilesFiltered {
+        request: RequestId,
+        /// 一致した候補の位置。順位の高い順。
+        matches: Vec<usize>,
+    },
     FileLoaded {
         request: RequestId,
         /// 要求したパスを解決した表記。ファイルがない場合も設定する。
@@ -101,7 +132,9 @@ pub enum WorkspaceEvent {
 impl WorkspaceEffect {
     pub fn request(&self) -> RequestId {
         match self {
-            Self::LoadFile { request, .. }
+            Self::ListFiles { request, .. }
+            | Self::FilterFiles { request, .. }
+            | Self::LoadFile { request, .. }
             | Self::ReloadFile { request, .. }
             | Self::CheckExternalChange { request, .. }
             | Self::SaveFile { request, .. } => *request,
@@ -111,6 +144,8 @@ impl WorkspaceEffect {
     /// 置き換えの単位。保存は最後まで実行する必要があるため `None` を返す。
     pub fn slot(&self) -> Option<TaskSlot> {
         match self {
+            Self::ListFiles { .. } => Some(TaskSlot::FileIndex),
+            Self::FilterFiles { .. } => Some(TaskSlot::FileFilter),
             Self::LoadFile { .. } => Some(TaskSlot::OpenFile),
             Self::ReloadFile { document, .. } => Some(TaskSlot::Reload(*document)),
             Self::CheckExternalChange { document, .. } => Some(TaskSlot::ExternalCheck(*document)),
@@ -118,9 +153,26 @@ impl WorkspaceEffect {
         }
     }
 
-    /// ファイルI/Oを実行して結果を返す。ブロックするため、UIスレッドの外で呼ぶ。
+    /// ファイルI/Oや絞り込みを実行して結果を返す。時間がかかるため、UIスレッドの外で呼ぶ。
     pub fn run(self) -> WorkspaceEvent {
         match self {
+            Self::ListFiles {
+                request,
+                root,
+                limit,
+                cancel,
+            } => WorkspaceEvent::FilesListed {
+                request,
+                result: list_files(&root, limit, &cancel),
+            },
+            Self::FilterFiles {
+                request,
+                query,
+                candidates,
+            } => WorkspaceEvent::FilesFiltered {
+                request,
+                matches: FuzzyMatcher::new().rank(&query, candidates.iter()),
+            },
             Self::LoadFile { request, path } => WorkspaceEvent::FileLoaded {
                 request,
                 canonical_path: normalize_path(&path),

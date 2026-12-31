@@ -5,6 +5,8 @@ pub mod display;
 mod editor;
 pub mod effect;
 pub mod file_io;
+mod file_walk;
+mod fuzzy;
 pub mod history;
 pub mod position;
 pub mod selection;
@@ -22,6 +24,8 @@ pub use file_io::{
     ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, FinalNewline, LineEnding,
     check_external_change, load_utf8_file, save_file_atomic,
 };
+pub use file_walk::FileListing;
+pub use fuzzy::Candidates;
 pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
 pub use selection::{Selection, SelectionGranularity};
@@ -31,7 +35,9 @@ pub use vim::{
     VisualExtent,
 };
 pub use virtual_text::{Replacement, VirtualText, utf16_offset_to_str_byte};
-pub use workspace::{TabSummary, Workspace};
+pub use workspace::{
+    FILE_LIMIT, Focus, Overlay, PaneFocus, PickerRow, PickerState, TabSummary, Workspace,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DocumentId(pub u64);

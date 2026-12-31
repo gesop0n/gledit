@@ -1,8 +1,9 @@
 //! 保存、再読み込み、外部変更確認（ADR-0007、ADR-0009）。
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use super::{Workspace, absolute};
+use super::{DiskState, Workspace, absolute};
 use crate::effect::{LoadResult, RequestId, WorkspaceEffect, WorkspaceEvent};
 use crate::file_io::{ExternalChange, FileFormat, FileIoError, FileMeta};
 use crate::history::HistoryNodeId;
@@ -11,6 +12,31 @@ use crate::vim::VimMode;
 use crate::{DocumentId, DocumentRevision, Point, ViewId, editor};
 
 const CHANGED_ON_DISK: &str = "File changed on disk (:e! to reload, :w! to overwrite)";
+const DELETED_ON_DISK: &str = "File deleted on disk (:w! to recreate, :bd! to close)";
+
+/// 表示中の、ディスクとの食い違いに関するメッセージ。状態が変わったときに作り直すために
+/// 保持する。
+#[derive(Debug)]
+pub(super) struct DiskStatus {
+    kind: DiskStatusKind,
+    /// 表示した文。`status_message` がこれと一致する間だけ作り直す。
+    message: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum DiskStatusKind {
+    /// 表示中のタブの案内と、ほかのタブの通知。
+    Notice {
+        /// 通知の前に付けた文。
+        prefix: Option<&'static str>,
+        /// ほかのタブの通知で、優先して名前を挙げる文書。
+        about: Option<DocumentId>,
+    },
+    /// ディスクとの食い違いで保存を中止した文書。
+    SaveAborted(DocumentId),
+    /// ファイルが削除されたために、タブを閉じる操作や終了を断った文書。
+    Refused(DocumentId),
+}
 
 #[derive(Debug)]
 pub(super) struct SaveRequest {
@@ -350,6 +376,12 @@ impl Workspace {
     /// 反映しない。
     pub fn handle_event(&mut self, event: WorkspaceEvent) {
         match event {
+            WorkspaceEvent::FilesListed { request, result } => {
+                self.on_files_listed(request, result);
+            }
+            WorkspaceEvent::FilesFiltered { request, matches } => {
+                self.on_files_filtered(request, matches);
+            }
             WorkspaceEvent::FileLoaded {
                 request,
                 canonical_path,
@@ -398,6 +430,9 @@ impl Workspace {
                 self.quit_if_all_saved();
             }
         }
+        // 読み込みや保存で、タブの追加・削除や名前の変更が起こる。
+        self.refresh_buffer_picker();
+        self.refresh_disk_status();
     }
 
     fn on_file_reloaded(
@@ -417,8 +452,19 @@ impl Workspace {
         let (text, file) = match result {
             Ok(loaded) => loaded,
             Err(err) => {
-                entry.external_conflict |= reload.after_check;
-                self.report(document, &format!("Reload failed: {err}"));
+                let deleted = matches!(&err, FileIoError::Io(err) if err.kind() == ErrorKind::NotFound)
+                    && entry.file.as_ref().is_some_and(|file| file.existed_on_disk);
+                if deleted {
+                    entry.disk = DiskState::Deleted;
+                } else if reload.after_check {
+                    entry.disk = DiskState::Conflict;
+                }
+                let message = format!("Reload failed: {err}");
+                if reload.after_check {
+                    self.report_unless_save_failed(document, &message);
+                } else {
+                    self.report(document, &message);
+                }
                 return;
             }
         };
@@ -444,8 +490,8 @@ impl Workspace {
             .as_ref()
             .is_none_or(|own| own.fingerprint.content_hash != file.fingerprint.content_hash);
         if disk_changed {
-            entry.external_conflict = true;
-            self.report(document, CHANGED_ON_DISK);
+            entry.disk = DiskState::Conflict;
+            self.report_disk_state(document);
         } else {
             self.report(document, "Reload canceled because the buffer was edited");
         }
@@ -475,7 +521,7 @@ impl Workspace {
             .expect("the document is open");
         entry.document.reload_from_text(text);
         entry.file = Some(file);
-        entry.external_conflict = false;
+        entry.disk = DiskState::InSync;
 
         let buffer = entry.document.buffer();
         for (id, point) in positions {
@@ -497,9 +543,15 @@ impl Workspace {
                 .document
                 .begin_transaction(selection);
         }
+        // 解消した保存の中止の警告が残っていると、再読み込みの通知を表示できない。
+        self.refresh_disk_status();
 
         if after_check {
-            self.report_unless_save_failed(document, "Reloaded from disk");
+            // 非表示タブの自動の再読み込みは、表示中の作業を妨げないように通知しない。
+            if document == self.view().document_id() {
+                // 先に届いた他のタブの通知を、この結果で消さない。
+                self.show_disk_message(Some("Reloaded from disk"), None);
+            }
         } else {
             self.report_unless_save_failed(document, &format!("Reloaded {}", path.display()));
         }
@@ -518,35 +570,163 @@ impl Workspace {
             return;
         }
         match result {
-            Ok(ExternalChange::Unchanged) => entry.external_conflict = false,
+            Ok(ExternalChange::Unchanged) => entry.disk = DiskState::InSync,
             Ok(ExternalChange::MetadataOnly(fingerprint)) => {
                 if let Some(file) = &mut entry.file {
                     file.fingerprint = fingerprint;
                     file.existed_on_disk = true;
                 }
-                entry.external_conflict = false;
+                entry.disk = DiskState::InSync;
             }
             Ok(ExternalChange::ContentChanged(_)) => {
                 if entry.document.is_dirty() {
-                    entry.external_conflict = true;
-                    self.report_unless_save_failed(document, CHANGED_ON_DISK);
+                    entry.disk = DiskState::Conflict;
+                    self.report_disk_state(document);
                 } else {
                     self.request_reload(document, false, true);
                 }
             }
             Ok(ExternalChange::Missing) => {
                 if entry.file.as_ref().is_some_and(|file| file.existed_on_disk) {
-                    entry.external_conflict = true;
-                    self.report_unless_save_failed(
-                        document,
-                        "File deleted on disk (:w! to recreate)",
-                    );
+                    entry.disk = DiskState::Deleted;
+                    self.report_disk_state(document);
+                } else {
+                    // このバッファがまだ作っていないファイルは、なくなれば食い違いもない。
+                    entry.disk = DiskState::InSync;
                 }
             }
             Err(err) => {
                 self.report_unless_save_failed(document, &format!("External check failed: {err}"))
             }
         }
+    }
+
+    /// `document` の外部の変更や削除を知らせる。表示中のタブの案内と、ほかのタブの通知は
+    /// どちらも残す。
+    fn report_disk_state(&mut self, document: DocumentId) {
+        let hidden = document != self.view().document_id();
+        self.show_disk_message(None, hidden.then_some(document));
+    }
+
+    /// アクティブな文書の外部の変更や削除について、選べる操作を表示する。
+    pub(super) fn show_disk_guidance(&mut self) {
+        if self.active_entry().disk != DiskState::InSync {
+            self.show_disk_message(None, None);
+        }
+    }
+
+    /// 非表示のタブの `document` が、外部で変更または削除されたことを知らせる文。
+    fn disk_notice(&self, document: DocumentId) -> Option<String> {
+        let kind = match self.documents.get(&document)?.disk {
+            DiskState::InSync => return None,
+            DiskState::Conflict => "Conflict",
+            DiskState::Deleted => "Deleted on disk",
+        };
+        Some(format!(
+            "{kind} in another tab: {}",
+            self.tab_title(document)
+        ))
+    }
+
+    /// `prefix`、表示中のタブの案内、ほかのタブの通知を並べた文。
+    fn disk_message(&self, prefix: Option<&str>, about: Option<DocumentId>) -> Option<String> {
+        let active = self.view().document_id();
+        let guidance = match self.active_entry().disk {
+            DiskState::InSync => None,
+            DiskState::Conflict => Some(CHANGED_ON_DISK),
+            DiskState::Deleted => Some(DELETED_ON_DISK),
+        };
+        let other = about
+            .into_iter()
+            .chain(self.document_ids())
+            .filter(|&document| document != active)
+            .find_map(|document| self.disk_notice(document));
+        let parts: Vec<&str> = [prefix, guidance, other.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(". "))
+    }
+
+    fn show_disk_message(&mut self, prefix: Option<&'static str>, about: Option<DocumentId>) {
+        if self.showing_save_error {
+            return;
+        }
+        if let Some(message) = self.disk_message(prefix, about) {
+            self.status_message = Some(message);
+            self.track_disk_status(DiskStatusKind::Notice { prefix, about });
+        }
+    }
+
+    /// 表示中のメッセージを、ディスクの状態が変わったときに作り直せるように覚える。
+    pub(super) fn track_disk_status(&mut self, kind: DiskStatusKind) {
+        self.disk_status = self
+            .status_message
+            .clone()
+            .map(|message| DiskStatus { kind, message });
+    }
+
+    /// ディスクとの食い違いで `document` の保存を中止したことを知らせる文。食い違いが
+    /// なければ `None`。
+    fn save_aborted_message(&self, document: DocumentId) -> Option<&'static str> {
+        // `:w!` や `:e!` は表示中のタブを対象にするため、ほかのタブは切り替えを案内する。
+        let hidden = document != self.view().document_id();
+        Some(match (self.documents.get(&document)?.disk, hidden) {
+            (DiskState::InSync, _) => return None,
+            (DiskState::Deleted, false) => "File deleted on disk; save aborted (:w! to recreate)",
+            (DiskState::Deleted, true) => {
+                "File deleted on disk; save aborted (switch to that tab, then :w! to recreate)"
+            }
+            (DiskState::Conflict, false) => {
+                "File changed on disk; save aborted (:w! to overwrite, :e! to reload)"
+            }
+            (DiskState::Conflict, true) => {
+                "File changed on disk; save aborted (switch to that tab to overwrite or reload)"
+            }
+        })
+    }
+
+    /// ディスクの状態が変わった後に、表示中の通知を現在の状態に合わせる。ほかのメッセージに
+    /// 置き換わっていれば何もしない。
+    fn refresh_disk_status(&mut self) {
+        let Some(shown) = self.disk_status.take() else {
+            return;
+        };
+        if self.status_message.as_deref() != Some(shown.message.as_str()) {
+            return;
+        }
+        match shown.kind {
+            DiskStatusKind::Notice { prefix, about } => {
+                self.status_message = None;
+                self.show_disk_message(prefix, about);
+            }
+            DiskStatusKind::SaveAborted(document) => match self.save_aborted_message(document) {
+                Some(message) => {
+                    self.report(document, message);
+                    self.track_disk_status(shown.kind);
+                }
+                None => self.dismiss_resolved_warning(),
+            },
+            DiskStatusKind::Refused(document) => {
+                let still_deleted = self
+                    .documents
+                    .get(&document)
+                    .is_some_and(|entry| entry.disk == DiskState::Deleted);
+                if still_deleted {
+                    self.disk_status = Some(shown);
+                } else {
+                    self.dismiss_resolved_warning();
+                }
+            }
+        }
+    }
+
+    /// 原因がなくなった警告を消し、その表示で隠れていた通知を出す。
+    fn dismiss_resolved_warning(&mut self) {
+        self.status_message = None;
+        // 表示しているのは消す警告なので、残すべき保存の失敗はない。
+        self.showing_save_error = false;
+        self.show_disk_message(None, None);
     }
 
     /// 後から届いた確認や再読み込みの結果を表示する。保存の失敗を表示している場合は、
@@ -612,7 +792,7 @@ impl Workspace {
                 },
                 None => file,
             });
-            entry.external_conflict = false;
+            entry.disk = DiskState::InSync;
             if entry.document.revision() != revision && entry.document.is_dirty() {
                 format!("{written} (newer changes are not saved)")
             } else {
@@ -633,15 +813,7 @@ impl Workspace {
     ) {
         let message = match err {
             FileIoError::ExternalConflict if save.kind == SaveKind::Own => {
-                let entry = self.entry_mut(document);
-                entry.external_conflict = true;
-                let existed = entry.file.as_ref().is_some_and(|file| file.existed_on_disk);
-                if existed && !target_exists {
-                    "File deleted on disk; save aborted (:w! to recreate)".to_string()
-                } else {
-                    "File changed on disk; save aborted (:w! to overwrite, :e! to reload)"
-                        .to_string()
-                }
+                return self.report_save_aborted(document, target_exists);
             }
             FileIoError::ExternalConflict => {
                 format!("{} exists (add ! to overwrite)", save.path.display())
@@ -652,6 +824,21 @@ impl Workspace {
             err => format!("Save failed: {err}"),
         };
         self.report_save_error(document, &message);
+    }
+
+    /// 文書自身のファイルが、読み込んだ後に外部で変更または削除されていた。
+    fn report_save_aborted(&mut self, document: DocumentId, target_exists: bool) {
+        let entry = self.entry_mut(document);
+        let existed = entry.file.as_ref().is_some_and(|file| file.existed_on_disk);
+        entry.disk = if existed && !target_exists {
+            DiskState::Deleted
+        } else {
+            DiskState::Conflict
+        };
+        if let Some(message) = self.save_aborted_message(document) {
+            self.report_save_error(document, message);
+            self.track_disk_status(DiskStatusKind::SaveAborted(document));
+        }
     }
 
     fn report_save_error(&mut self, document: DocumentId, message: &str) {

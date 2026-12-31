@@ -1,0 +1,549 @@
+//! ファイル名検索とタブ一覧で共通のピッカー（ADR-0010、ADR-0011）。
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::{DiskState, Overlay, Workspace, absolute};
+use crate::composition::Composition;
+use crate::effect::{RequestId, WorkspaceEffect};
+use crate::file_io::FileIoError;
+use crate::file_walk::FileListing;
+use crate::fuzzy::{Candidates, FuzzyMatcher};
+use crate::vim::{KeyCode, KeyEvent, VimOutcome};
+use crate::{ViewId, VirtualText};
+
+/// ファイル名検索の候補にするファイル数の上限。
+pub const FILE_LIMIT: usize = 50_000;
+
+/// ピッカーの表示に使う状態。候補の行は [`Workspace::picker_rows`] で取得する。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerState {
+    /// 変換中の文字列を含む検索欄の表示。
+    pub query: String,
+    /// `query` のうち、変換中の部分のバイト範囲。
+    pub preedit: Option<Range<usize>>,
+    /// `query` 内のカーソルのバイト位置。
+    pub cursor: usize,
+    /// 選択中の行。一致する候補がなければ `None`。
+    pub selected: Option<usize>,
+    /// 検索語に一致した候補の数。
+    pub matched: usize,
+    pub total: usize,
+    /// ファイルを列挙している。
+    pub loading: bool,
+    /// 現在の検索語の絞り込み結果を待っている。候補の行は直前の結果のままになる。
+    pub filtering: bool,
+    /// ファイル数の上限に達して、一部のファイルが候補にない。
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+/// ピッカーの候補の1行。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PickerRow {
+    pub label: String,
+    /// `label` のうち、検索語に一致した文字の位置（`char` 単位）。
+    pub highlights: Vec<usize>,
+    pub selected: bool,
+    pub dirty: bool,
+    pub external_conflict: bool,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Target {
+    File(PathBuf),
+    Tab(ViewId),
+}
+
+/// 実行中のファイル列挙。破棄すると走査を打ち切らせる。
+#[derive(Debug)]
+struct Listing {
+    request: RequestId,
+    root: PathBuf,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Listing {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// 候補の列挙や絞り込みの結果を待つ間に受け付けた操作。
+#[derive(Debug, Default)]
+struct Deferred {
+    /// 結果が届いた後に適用する、選択の移動量。
+    moves: isize,
+    /// 結果が届いた後に、選択した候補を確定する。
+    accept: bool,
+}
+
+#[derive(Debug)]
+pub(super) struct Picker {
+    pub(super) kind: Overlay,
+    pub(super) query: String,
+    pub(super) composition: Option<Composition>,
+    candidates: Candidates,
+    /// `candidates` と同じ順に並ぶ、確定したときの移動先。
+    targets: Vec<Target>,
+    /// 検索語に一致した候補の位置。順位の高い順。
+    matches: Vec<usize>,
+    /// `matches` 内の選択位置。
+    selected: usize,
+    matcher: FuzzyMatcher,
+    listing: Option<Listing>,
+    /// 結果を待っている絞り込み。
+    filter: Option<RequestId>,
+    deferred: Deferred,
+    truncated: bool,
+    error: Option<String>,
+}
+
+impl Picker {
+    fn new(kind: Overlay) -> Self {
+        Self {
+            kind,
+            query: String::new(),
+            composition: None,
+            candidates: Candidates::default(),
+            targets: Vec::new(),
+            matches: Vec::new(),
+            selected: 0,
+            matcher: FuzzyMatcher::new(),
+            listing: None,
+            filter: None,
+            deferred: Deferred::default(),
+            truncated: false,
+            error: None,
+        }
+    }
+
+    fn set_items(&mut self, items: Vec<(String, Target)>) {
+        let (labels, targets): (Vec<String>, Vec<Target>) = items.into_iter().unzip();
+        self.candidates = Candidates::new(labels);
+        self.targets = targets;
+        self.matches.clear();
+    }
+
+    /// その場で絞り込む。実行中の絞り込みの結果は使わなくなる。
+    fn refilter_now(&mut self) {
+        self.matches = self.matcher.rank(&self.query, self.candidates.iter());
+        self.selected = 0;
+        self.filter = None;
+    }
+
+    /// 検索欄の一部を置き換える。検索欄は1行のため、改行は空白にする。
+    fn replace_query(&mut self, range: Range<usize>, text: &str) {
+        let floor = |mut index: usize| {
+            index = index.min(self.query.len());
+            while !self.query.is_char_boundary(index) {
+                index -= 1;
+            }
+            index
+        };
+        let start = floor(range.start);
+        let end = floor(range.end).max(start);
+        self.query
+            .replace_range(start..end, &text.replace(['\n', '\r'], " "));
+    }
+
+    /// 検索語の末尾の1文字を消す。消す文字がなければ `false`。
+    fn delete_backward(&mut self) -> bool {
+        let last = crop::Rope::from(self.query.as_str())
+            .graphemes()
+            .next_back()
+            .map(|grapheme| grapheme.len());
+        let Some(len) = last else {
+            return false;
+        };
+        self.query.truncate(self.query.len() - len);
+        true
+    }
+
+    /// 選択を `offset` 行動かす。端では反対の端へ移る。
+    fn select_by(&mut self, offset: isize) {
+        if !self.matches.is_empty() {
+            let len = self.matches.len() as isize;
+            self.selected = (self.selected as isize + offset).rem_euclid(len) as usize;
+        }
+    }
+
+    /// 現在の検索語に対する候補が、まだそろっていないか。
+    fn is_waiting(&self) -> bool {
+        self.listing.is_some() || self.filter.is_some()
+    }
+
+    /// 利用者の選択の移動。結果を待っている間は、届いた候補に対して適用する。
+    fn move_selection(&mut self, offset: isize) {
+        if self.is_waiting() {
+            self.deferred.moves += offset;
+        } else {
+            self.select_by(offset);
+        }
+    }
+
+    fn selected_target(&self) -> Option<&Target> {
+        let &index = self.matches.get(self.selected)?;
+        self.targets.get(index)
+    }
+
+    /// 候補を差し替える。選択していた候補が残っていれば選び直す。
+    fn replace_items(&mut self, items: Vec<(String, Target)>, fallback: Option<Target>) {
+        let selected = self.selected_target().cloned().or(fallback);
+        self.set_items(items);
+        self.refilter_now();
+        self.selected = selected
+            .and_then(|selected| {
+                self.matches
+                    .iter()
+                    .position(|&index| self.targets[index] == selected)
+            })
+            .unwrap_or(0);
+    }
+}
+
+impl Workspace {
+    /// 起動時のカレントディレクトリ。無名バッファだけを開いているときのファイル名検索の
+    /// ルートにする。
+    pub fn set_initial_directory(&mut self, directory: PathBuf) {
+        self.initial_directory = Some(directory);
+    }
+
+    pub fn overlay(&self) -> Option<Overlay> {
+        self.picker.as_ref().map(|picker| picker.kind)
+    }
+
+    /// 結果が届いたら候補を確定する状態か。
+    pub(super) fn is_picker_accepting(&self) -> bool {
+        self.picker
+            .as_ref()
+            .is_some_and(|picker| picker.deferred.accept)
+    }
+
+    /// ファイル名検索を開く（`Cmd+P`、`<Space>f`）。
+    pub fn open_file_picker(&mut self) {
+        self.open_picker_from_outside(Overlay::FilePicker);
+    }
+
+    /// 開いているタブの一覧を開く（`<Space>b`）。
+    pub fn open_buffer_picker(&mut self) {
+        self.open_picker_from_outside(Overlay::BufferPicker);
+    }
+
+    fn open_picker_from_outside(&mut self, kind: Overlay) {
+        let canceled = self.cancel_waiting_quit();
+        self.clear_status();
+        self.open_picker(kind);
+        if canceled {
+            self.report_canceled_quit();
+        }
+    }
+
+    pub(super) fn open_picker(&mut self, kind: Overlay) {
+        if self.overlay() == Some(kind) {
+            return;
+        }
+        // 直前の入力先の未確定文字列と、入力途中のキー列は持ち越さない（ADR-0010）。
+        self.active_view_mut().clear_composition();
+        self.command_composition = None;
+        self.vim.cancel_command_line();
+        self.vim.on_focus_lost();
+        self.picker = Some(Picker::new(kind));
+        match kind {
+            Overlay::FilePicker => self.start_listing(),
+            Overlay::BufferPicker => self.refresh_buffer_picker(),
+        }
+    }
+
+    pub(super) fn close_picker(&mut self) {
+        self.picker = None;
+    }
+
+    /// ファイル名検索のルート。起動時に決まり、後から開くファイルでは変わらない
+    /// （ADR-0011）。`gle <directory>` のディレクトリ、`gle <file>` のファイルの親、起動時の
+    /// カレントディレクトリの順に選ぶ。
+    fn search_root(&self) -> PathBuf {
+        self.working_directory
+            .as_deref()
+            .map(absolute)
+            .or_else(|| self.launch_file_directory.clone())
+            .or_else(|| self.initial_directory.clone())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn start_listing(&mut self) {
+        let root = self.search_root();
+        let request = self.alloc_request_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        picker.listing = Some(Listing {
+            request,
+            root: root.clone(),
+            cancel: cancel.clone(),
+        });
+        self.effects.push(WorkspaceEffect::ListFiles {
+            request,
+            root,
+            limit: FILE_LIMIT,
+            cancel,
+        });
+    }
+
+    pub(super) fn on_files_listed(
+        &mut self,
+        request: RequestId,
+        result: Result<FileListing, FileIoError>,
+    ) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        let Some(listing) = picker.listing.take_if(|l| l.request == request) else {
+            return;
+        };
+        match result {
+            Ok(found) => {
+                if found.truncated {
+                    picker.truncated = true;
+                    self.status_message = Some(format!(
+                        "File list truncated at {} files",
+                        found.files.len()
+                    ));
+                }
+                let items = found
+                    .files
+                    .into_iter()
+                    .map(|path| {
+                        let label = path.to_string_lossy().into_owned();
+                        (label, Target::File(listing.root.join(&path)))
+                    })
+                    .collect();
+                picker.set_items(items);
+                self.refilter_picker();
+                self.apply_deferred();
+            }
+            Err(err) => {
+                picker.deferred = Deferred::default();
+                let message = format!("Failed to list files: {err}");
+                picker.error = Some(message.clone());
+                self.status_message = Some(message);
+            }
+        }
+    }
+
+    /// 検索語か候補が変わった後に絞り込み直す。ファイルは件数が多いため、UIスレッドの外で
+    /// 絞り込む（ADR-0009）。タブの一覧はその場で絞り込む。
+    fn refilter_picker(&mut self) {
+        let request = self.alloc_request_id();
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        // 検索語が空なら全候補が並ぶだけなので、結果を待たせない。
+        if picker.kind == Overlay::BufferPicker
+            || picker.query.trim().is_empty()
+            || picker.candidates.is_empty()
+        {
+            picker.refilter_now();
+            return;
+        }
+        picker.filter = Some(request);
+        self.effects.push(WorkspaceEffect::FilterFiles {
+            request,
+            query: picker.query.clone(),
+            candidates: picker.candidates.clone(),
+        });
+    }
+
+    pub(super) fn on_files_filtered(&mut self, request: RequestId, matches: Vec<usize>) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        if picker.filter.take_if(|filter| *filter == request).is_none() {
+            return;
+        }
+        picker.matches = matches;
+        picker.selected = 0;
+        self.apply_deferred();
+    }
+
+    /// 候補がそろっていれば、待つ間に受け付けた操作を適用する。
+    fn apply_deferred(&mut self) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        if picker.is_waiting() {
+            return;
+        }
+        let Deferred { moves, accept } = std::mem::take(&mut picker.deferred);
+        picker.select_by(moves);
+        if accept {
+            self.accept_picker();
+        }
+    }
+
+    /// 検索語を変更した後に呼ぶ。変更前の検索語に対する操作は破棄する。
+    fn on_query_changed(&mut self) {
+        if let Some(picker) = &mut self.picker {
+            picker.deferred = Deferred::default();
+        }
+        self.refilter_picker();
+    }
+
+    pub(super) fn replace_picker_query(&mut self, range: Range<usize>, text: &str) {
+        if let Some(picker) = &mut self.picker {
+            picker.replace_query(range, text);
+            self.on_query_changed();
+        }
+    }
+
+    /// タブ一覧の候補を、現在のタブに合わせる。
+    pub(super) fn refresh_buffer_picker(&mut self) {
+        if self.overlay() != Some(Overlay::BufferPicker) {
+            return;
+        }
+        let items = self
+            .tabs
+            .iter()
+            .map(|&view| {
+                let entry = &self.documents[&self.views[&view].document_id()];
+                let label = entry.file.as_ref().map_or_else(
+                    || "[No Name]".to_string(),
+                    |file| self.relative_to_search_root(&file.path),
+                );
+                (label, Target::Tab(view))
+            })
+            .collect();
+        let active = Target::Tab(self.active_view);
+        if let Some(picker) = &mut self.picker {
+            picker.replace_items(items, Some(active));
+        }
+    }
+
+    fn relative_to_search_root(&self, path: &Path) -> String {
+        let path = absolute(path);
+        path.strip_prefix(self.search_root())
+            .unwrap_or(&path)
+            .display()
+            .to_string()
+    }
+
+    /// ピッカーが開いている間は、すべてのキーをピッカーが消費する。
+    pub(super) fn handle_picker_key(&mut self, key: KeyEvent) -> VimOutcome {
+        if self.composition().is_some() {
+            return VimOutcome::PassToIme;
+        }
+        let ctrl = key.modifiers.ctrl;
+        let Some(picker) = &mut self.picker else {
+            return VimOutcome::Ignored;
+        };
+        // 確定を待つ間の入力は、確定する候補を変えないように捨てる。Escでは閉じられる。
+        if picker.deferred.accept && key.code != KeyCode::Escape {
+            return VimOutcome::Consumed;
+        }
+        match key.code {
+            KeyCode::Escape => self.close_picker(),
+            // 結果を待つ間の候補は現在の検索語に対応しないため、届いてから確定する。
+            KeyCode::Enter if picker.is_waiting() => picker.deferred.accept = true,
+            KeyCode::Enter => self.accept_picker(),
+            KeyCode::Backspace => {
+                if picker.delete_backward() {
+                    self.on_query_changed();
+                }
+            }
+            KeyCode::Up => picker.move_selection(-1),
+            KeyCode::Down => picker.move_selection(1),
+            KeyCode::Char('p' | 'k') if ctrl => picker.move_selection(-1),
+            KeyCode::Char('n' | 'j') if ctrl => picker.move_selection(1),
+            KeyCode::Char(_) if !ctrl && !key.modifiers.meta => {
+                return VimOutcome::ExpectTextInput;
+            }
+            _ => {}
+        }
+        VimOutcome::Consumed
+    }
+
+    fn accept_picker(&mut self) {
+        let Some(target) = self
+            .picker
+            .as_ref()
+            .and_then(|picker| picker.selected_target().cloned())
+        else {
+            return;
+        };
+        self.close_picker();
+        self.clear_status();
+        match target {
+            Target::Tab(view) => self.activate_view(view),
+            Target::File(path) => {
+                // 別の文書を開く場合は、読み込み結果を表示中のタブへ反映できるように先に
+                // Normalモードへ戻る。
+                if self.find_document(&path) != Some(self.view().document_id()) {
+                    self.leave_active_view();
+                }
+                self.open_path(&path, None, None);
+            }
+        }
+    }
+
+    pub fn picker(&self) -> Option<PickerState> {
+        let picker = self.picker.as_ref()?;
+        let buffer = crate::TextBuffer::from_text(&picker.query);
+        let text = VirtualText::new(&buffer, picker.composition.as_ref());
+        let query = text.text_for_utf16_range(0..text.utf16_len()).0;
+        let preedit = picker.composition.as_ref().map(|composition| {
+            let start = composition.replace_range.start.0;
+            start..start + composition.text.len()
+        });
+        let cursor = picker
+            .composition
+            .as_ref()
+            .map_or(query.len(), |composition| {
+                composition.replace_range.start.0 + composition.selected_range.end
+            });
+        Some(PickerState {
+            query,
+            preedit,
+            cursor,
+            selected: (!picker.matches.is_empty()).then_some(picker.selected),
+            matched: picker.matches.len(),
+            total: picker.candidates.len(),
+            loading: picker.listing.is_some(),
+            filtering: picker.filter.is_some(),
+            truncated: picker.truncated,
+            error: picker.error.clone(),
+        })
+    }
+
+    /// 一致した候補のうち `range` 番目の行。範囲外の部分は無視する。
+    pub fn picker_rows(&mut self, range: Range<usize>) -> Vec<PickerRow> {
+        let Some(picker) = &mut self.picker else {
+            return Vec::new();
+        };
+        let end = range.end.min(picker.matches.len());
+        (range.start.min(end)..end)
+            .map(|row| {
+                let index = picker.matches[row];
+                let candidate = picker.candidates.get(index);
+                let entry = match picker.targets[index] {
+                    Target::Tab(view) => self
+                        .views
+                        .get(&view)
+                        .map(|view| &self.documents[&view.document_id()]),
+                    Target::File(_) => None,
+                };
+                PickerRow {
+                    label: candidate.text().to_string(),
+                    highlights: picker.matcher.positions(&picker.query, candidate),
+                    selected: row == picker.selected,
+                    dirty: entry.is_some_and(|entry| entry.document.is_dirty()),
+                    external_conflict: entry.is_some_and(|entry| entry.disk != DiskState::InSync),
+                    deleted: entry.is_some_and(|entry| entry.disk == DiskState::Deleted),
+                }
+            })
+            .collect()
+    }
+}

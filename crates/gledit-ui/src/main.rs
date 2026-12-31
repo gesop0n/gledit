@@ -1,15 +1,17 @@
 mod layout;
+mod picker;
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::time::Duration;
 
 use gledit_core::{
-    ByteOffset, DisplayLine, KeyCode, KeyEvent, KeyModifiers, LaunchTarget, RequestId, Selection,
-    SelectionGranularity, TaskSlot, ViewId, VimMode, VimOutcome, Workspace, WorkspaceEvent,
-    parse_launch_args,
+    ByteOffset, DisplayLine, Focus, KeyCode, KeyEvent, KeyModifiers, LaunchTarget, RequestId,
+    Selection, SelectionGranularity, TaskSlot, ViewId, VimMode, VimOutcome, Workspace,
+    WorkspaceEffect, WorkspaceEvent, parse_launch_args,
 };
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler, Entity,
+    App, Bounds, Canvas, ClipboardItem, Context, Element, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, Font, GlobalElementId, Hsla, KeyBinding,
     KeyDownEvent, LayoutId, PaintQuad, Pixels, QuitMode, ScrollDelta, ScrollEvent, ShapedLine,
     SharedString, Style, Subscription, Task, TextRun, UTF16Selection, UnderlineStyle, Window,
@@ -19,11 +21,11 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::layout::{
-    CommandLine, EditorLayout, FONT_SIZE_PX, GUTTER_WIDTH_PX, LINE_HEIGHT_PX, RenderedLine,
+    EditorLayout, FONT_SIZE_PX, GUTTER_WIDTH_PX, InputLine, LINE_HEIGHT_PX, RenderedLine,
 };
 
 // OS-level application shortcuts only (ADR-0006). All Vim grammar lives in `gledit-core`.
-actions!(gledit, [Quit, Save, Paste]);
+actions!(gledit, [Quit, Save, Paste, OpenFilePicker]);
 
 const BG_COLOR: u32 = 0x1e1e2e;
 const GUTTER_BG_COLOR: u32 = 0x181825;
@@ -38,6 +40,8 @@ const SELECTION_BG_RGBA: u32 = 0x45475acc;
 const COMPOSITION_FG_COLOR: u32 = 0xf9e2af;
 const COMMAND_FONT_SIZE_PX: f32 = 12.0;
 const COMMAND_LINE_HEIGHT_PX: f32 = 18.0;
+/// 検索欄への入力が続く間は絞り込みを始めないための待ち時間（ADR-0009）。
+const FILTER_DEBOUNCE: Duration = Duration::from_millis(25);
 
 struct GleditAppView {
     focus_handle: FocusHandle,
@@ -65,8 +69,8 @@ impl GleditAppView {
 
         // Closing the window drops the workspace, so it needs the same guard as `Cmd+Q`.
         let view = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_window, cx| {
-            view.update(cx, |this, cx| this.confirm_close(cx))
+        window.on_window_should_close(cx, move |window, cx| {
+            view.update(cx, |this, cx| this.confirm_close(window, cx))
                 .unwrap_or(true)
         });
 
@@ -89,7 +93,16 @@ impl GleditAppView {
         for effect in self.workspace.take_effects() {
             let request = effect.request();
             let slot = effect.slot();
-            let work = cx.background_executor().spawn(async move { effect.run() });
+            let delay =
+                matches!(effect, WorkspaceEffect::FilterFiles { .. }).then_some(FILTER_DEBOUNCE);
+            let executor = cx.background_executor().clone();
+            // 待っている間に次の要求が来ると、タスクごと破棄されて絞り込みは実行されない。
+            let work = cx.background_executor().spawn(async move {
+                if let Some(delay) = delay {
+                    executor.timer(delay).await;
+                }
+                effect.run()
+            });
             let task = cx.spawn_in(window, async move |this, cx| {
                 let event = work.await;
                 // ウィンドウを閉じた後は反映先がないため、エラーは無視する。
@@ -110,7 +123,9 @@ impl GleditAppView {
         }
         // 閉じた文書の処理は、結果を反映する先がないためキャンセルする。
         self.tasks.retain(|slot, _| match slot {
-            TaskSlot::OpenFile => true,
+            // ファイルの列挙は、Workspaceが立てる打ち切りフラグで停止する。
+            TaskSlot::OpenFile | TaskSlot::FileIndex => true,
+            TaskSlot::FileFilter => self.workspace.overlay().is_some(),
             TaskSlot::Reload(document) | TaskSlot::ExternalCheck(document) => {
                 self.workspace.is_open(*document)
             }
@@ -163,11 +178,7 @@ impl GleditAppView {
                 .text_xs()
                 .children(tabs.into_iter().map(|tab| {
                     let dirty_flag = if tab.dirty { " [+]" } else { "" };
-                    let conflict_flag = if tab.external_conflict {
-                        " [CONFLICT]"
-                    } else {
-                        ""
-                    };
+                    let disk_flag = disk_flag(tab.external_conflict, tab.deleted);
                     let (bg, fg) = if tab.active {
                         (BG_COLOR, TEXT_COLOR)
                     } else {
@@ -182,21 +193,23 @@ impl GleditAppView {
                         .px_3()
                         .bg(rgb(bg))
                         .text_color(rgb(fg))
-                        .child(format!("{}{dirty_flag}{conflict_flag}", tab.title))
+                        .child(format!("{}{dirty_flag}{disk_flag}", tab.title))
                 }))
         })
     }
 
-    fn confirm_close(&mut self, cx: &mut Context<Self>) -> bool {
+    fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let may_close = self.workspace.request_quit();
         if !may_close {
+            // 終了を断るとコマンドラインを閉じるため、テキスト入力を受け付けるかが変わる。
+            window.notify_text_input_changed(&self.focus_handle);
             cx.notify();
         }
         may_close
     }
 
-    fn on_quit(&mut self, _: &Quit, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.confirm_close(cx) {
+    fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.confirm_close(window, cx) {
             cx.quit();
         }
     }
@@ -208,14 +221,38 @@ impl GleditAppView {
     }
 
     fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.vim().accepts_text_input()
+        if self.workspace.accepts_text_input()
             && let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
             self.workspace.commit_text_input(&text);
-            self.dispatch_effects(window, cx);
+            self.after_text_input(window, cx);
+        }
+    }
+
+    fn on_open_file_picker(
+        &mut self,
+        _: &OpenFilePicker,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace.open_file_picker();
+        self.dispatch_effects(window, cx);
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn after_text_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch_effects(window, cx);
+        self.sync_scroll_unless_overlaid();
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    /// オーバーレイ内の操作では、ホイールで読んでいる本文の位置を動かさない。
+    fn sync_scroll_unless_overlaid(&mut self) {
+        if self.workspace.overlay().is_none() {
             self.sync_scroll();
-            cx.notify();
         }
     }
 
@@ -229,6 +266,8 @@ impl GleditAppView {
             return;
         };
 
+        let was_overlaid = self.workspace.overlay().is_some();
+        let before = self.cursor_position();
         let outcome = self.workspace.handle_key(core_key);
         self.dispatch_effects(window, cx);
         if self.workspace.should_quit() {
@@ -240,9 +279,16 @@ impl GleditAppView {
             VimOutcome::PassToIme | VimOutcome::ExpectTextInput => {
                 // Do not intercept; allow GPUI / macOS IME to deliver text via EntityInputHandler.
             }
-            VimOutcome::Command(_) | VimOutcome::Pending | VimOutcome::Ignored => {
+            VimOutcome::Command(_)
+            | VimOutcome::Pending
+            | VimOutcome::Ignored
+            | VimOutcome::Consumed => {
                 cx.stop_propagation();
-                self.sync_scroll();
+                // 入力途中のキーやピッカーの取り消しでは、ホイールで読んでいた位置を保つ。
+                let moved_by_picker = was_overlaid && self.cursor_position() != before;
+                if matches!(outcome, VimOutcome::Command(_)) || moved_by_picker {
+                    self.sync_scroll_unless_overlaid();
+                }
                 window.notify_text_input_changed(&self.focus_handle);
                 cx.notify();
             }
@@ -250,6 +296,9 @@ impl GleditAppView {
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.overlay().is_some() {
+            return;
+        }
         // Mouse wheel scrolls the viewport for reading without moving the Vim cursor (ADR-0006).
         let delta_px: f32 = match event.delta {
             ScrollDelta::Lines(delta) => delta.y * LINE_HEIGHT_PX,
@@ -276,7 +325,7 @@ impl Focusable for GleditAppView {
 
 impl EntityInputHandler for GleditAppView {
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.workspace.vim().accepts_text_input()
+        self.workspace.accepts_text_input()
     }
 
     fn text_for_range(
@@ -297,7 +346,7 @@ impl EntityInputHandler for GleditAppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        if !ignore_disabled_input && !self.workspace.vim().accepts_text_input() {
+        if !ignore_disabled_input && !self.workspace.accepts_text_input() {
             return None;
         }
         let (range, reversed) = self.workspace.ime_selected_range();
@@ -328,14 +377,11 @@ impl EntityInputHandler for GleditAppView {
     }
 
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
-        if self.workspace.vim().accepts_text_input()
+        if self.workspace.accepts_text_input()
             && let Some(text) = item.text()
         {
             self.workspace.commit_text_input(&text);
-            self.dispatch_effects(window, cx);
-            self.sync_scroll();
-            window.notify_text_input_changed(&self.focus_handle);
-            cx.notify();
+            self.after_text_input(window, cx);
         }
     }
 
@@ -346,14 +392,11 @@ impl EntityInputHandler for GleditAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.workspace.vim().accepts_text_input() {
+        if !self.workspace.accepts_text_input() {
             return;
         }
         self.workspace.ime_replace_text(range, text);
-        self.dispatch_effects(window, cx);
-        self.sync_scroll();
-        window.notify_text_input_changed(&self.focus_handle);
-        cx.notify();
+        self.after_text_input(window, cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -364,15 +407,12 @@ impl EntityInputHandler for GleditAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.workspace.vim().accepts_text_input() {
+        if !self.workspace.accepts_text_input() {
             return;
         }
         self.workspace
             .ime_replace_and_mark_text(range, new_text, new_selected_range_utf16);
-        self.dispatch_effects(window, cx);
-        self.sync_scroll();
-        window.notify_text_input_changed(&self.focus_handle);
-        cx.notify();
+        self.after_text_input(window, cx);
     }
 
     fn bounds_for_range(
@@ -554,7 +594,7 @@ impl Element for EditorCanvasElement {
             }
 
             // Cursor quad on the active line
-            if line_idx == cursor_line && mode != VimMode::Command {
+            if line_idx == cursor_line && matches!(workspace.active_focus(), Focus::Pane(_)) {
                 let cursor_in_source = if let Some((splice_start, comp_len)) = composition_splice {
                     let comp_cursor = composition
                         .map(|c| c.selected_range.end)
@@ -668,8 +708,10 @@ impl Element for EditorCanvasElement {
         self.view.update(cx, |view, _| {
             view.layout.last_viewport_bounds = Some(bounds);
             view.layout.visible_lines = rendered_lines;
-            // Painted again by the status bar, after this element, while in Command mode.
+            // Commandモードではステータスバーが、ピッカーを開いている間はピッカーが、
+            // この要素の後に描画して設定し直す。
             view.layout.command_line = None;
+            view.layout.picker_query = None;
         });
     }
 }
@@ -699,11 +741,10 @@ impl Render for GleditAppView {
         } else {
             ""
         };
-        let conflict_flag = if self.workspace.has_external_conflict() {
-            " [CONFLICT]"
-        } else {
-            ""
-        };
+        let disk_flag = disk_flag(
+            self.workspace.has_external_conflict(),
+            self.workspace.is_deleted_on_disk(),
+        );
         let eol_label = self
             .workspace
             .file()
@@ -719,12 +760,16 @@ impl Render for GleditAppView {
         let disp_col = buf.byte_to_display_column(cursor, self.workspace.tab_width());
 
         let center = if mode == VimMode::Command {
-            command_line_element(cx.entity()).into_any_element()
+            input_line_element(cx.entity(), InputField::CommandLine)
+                .flex_1()
+                .into_any_element()
         } else if let Some(msg) = self.workspace.status_message() {
             msg.to_string().into_any_element()
         } else {
-            format!("{file_label}{dirty_flag}{conflict_flag}").into_any_element()
+            format!("{file_label}{dirty_flag}{disk_flag}").into_any_element()
         };
+
+        let picker = self.picker_overlay(cx.entity());
 
         div()
             .flex()
@@ -736,17 +781,20 @@ impl Render for GleditAppView {
             .on_action(cx.listener(Self::on_quit))
             .on_action(cx.listener(Self::on_save))
             .on_action(cx.listener(Self::on_paste))
+            .on_action(cx.listener(Self::on_open_file_picker))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(Self::on_scroll))
             .children(self.tab_bar())
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .size_full()
                     .overflow_hidden()
                     .child(EditorCanvasElement {
                         view: cx.entity().clone(),
-                    }),
+                    })
+                    .children(picker),
             )
             .child(
                 div()
@@ -838,24 +886,51 @@ fn text_runs(len: usize, preedit: Option<Range<usize>>, font: &Font) -> Vec<Text
     .collect()
 }
 
-/// The `:` command line in the status bar, drawn by hand so that the preedit can be underlined
-/// and the IME candidate window placed next to it.
-fn command_line_element(view: Entity<GleditAppView>) -> impl IntoElement {
+/// 1行の入力欄。変換中の文字列に下線を引き、IMEの候補ウィンドウを隣に出すために自前で描画する。
+#[derive(Debug, Clone, Copy)]
+enum InputField {
+    CommandLine,
+    PickerQuery,
+}
+
+impl InputField {
+    fn prompt(self) -> &'static str {
+        match self {
+            Self::CommandLine => ":",
+            Self::PickerQuery => "> ",
+        }
+    }
+}
+
+fn input_line_element(
+    view: Entity<GleditAppView>,
+    field: InputField,
+) -> Canvas<(ShapedLine, usize)> {
     let prepaint_view = view.clone();
     canvas(
         move |_bounds, window, cx| {
             let workspace = &prepaint_view.read(cx).workspace;
-            let prompt = ":";
-            let text = format!("{prompt}{}", workspace.command_line_text());
-            let composition = workspace.composition();
-            let preedit = composition.map(|c| {
-                let start = prompt.len() + c.replace_range.start.0;
-                start..start + c.text.len()
-            });
-            let cursor = match composition {
-                Some(c) => prompt.len() + c.replace_range.start.0 + c.selected_range.end,
-                None => text.len(),
+            let prompt = field.prompt();
+            let (content, preedit, cursor) = match field {
+                InputField::CommandLine => {
+                    let content = workspace.command_line_text();
+                    let composition = workspace.composition();
+                    let preedit = composition.map(|c| {
+                        let start = c.replace_range.start.0;
+                        start..start + c.text.len()
+                    });
+                    let cursor = composition.map_or(content.len(), |c| {
+                        c.replace_range.start.0 + c.selected_range.end
+                    });
+                    (content, preedit, cursor)
+                }
+                InputField::PickerQuery => workspace.picker().map_or_else(
+                    || (String::new(), None, 0),
+                    |picker| (picker.query, picker.preedit, picker.cursor),
+                ),
             };
+            let text = format!("{prompt}{content}");
+            let preedit = preedit.map(|r| prompt.len() + r.start..prompt.len() + r.end);
             let runs = text_runs(text.len(), preedit, &mono_font());
             let shaped = window.text_system().shape_line(
                 SharedString::from(text),
@@ -863,7 +938,7 @@ fn command_line_element(view: Entity<GleditAppView>) -> impl IntoElement {
                 &runs,
                 None,
             );
-            (shaped, cursor)
+            (shaped, prompt.len() + cursor)
         },
         move |bounds, (shaped, cursor), window, cx| {
             let line_height = px(COMMAND_LINE_HEIGHT_PX);
@@ -875,7 +950,7 @@ fn command_line_element(view: Entity<GleditAppView>) -> impl IntoElement {
                 window,
                 cx,
             ) {
-                eprintln!("gle: command line paint error: {err:#}");
+                eprintln!("gle: input line paint error: {err:#}");
             }
             let x = bounds.left() + shaped.x_for_index(cursor);
             window.paint_quad(fill(
@@ -883,17 +958,31 @@ fn command_line_element(view: Entity<GleditAppView>) -> impl IntoElement {
                 rgb(CURSOR_INSERT_COLOR),
             ));
             view.update(cx, |view, _| {
-                view.layout.command_line = Some(CommandLine {
+                let line = InputLine {
                     text_origin: bounds.origin,
                     line_height,
                     shaped,
-                    prompt_len: 1,
-                });
+                    prompt_len: field.prompt().len(),
+                };
+                match field {
+                    InputField::CommandLine => view.layout.command_line = Some(line),
+                    InputField::PickerQuery => view.layout.picker_query = Some(line),
+                }
             });
         },
     )
-    .flex_1()
     .h(px(COMMAND_LINE_HEIGHT_PX))
+}
+
+/// タブ名とステータスバーに付ける、ディスクとの食い違いの表示。
+fn disk_flag(external_conflict: bool, deleted: bool) -> &'static str {
+    if deleted {
+        " [DELETED]"
+    } else if external_conflict {
+        " [CONFLICT]"
+    } else {
+        ""
+    }
 }
 
 fn plain_run(len: usize, font: &Font, color: Hsla) -> TextRun {
@@ -964,14 +1053,18 @@ fn initial_workspace_from_cli() -> Workspace {
         }
         LaunchTarget::File { path, line, column } => {
             let mut workspace = Workspace::new();
-            workspace.open_path(&path, line, column);
+            workspace.open_launch_file(&path, line, column);
             workspace
         }
     }
 }
 
 fn main() {
-    let workspace = initial_workspace_from_cli();
+    let mut workspace = initial_workspace_from_cli();
+    // 起動後の描画やキー処理でファイルシステムを参照しないように、ここで取得する。
+    if let Ok(directory) = std::env::current_dir() {
+        workspace.set_initial_directory(directory);
+    }
 
     // Each process has one window (ADR-0007), so closing it ends the process. macOS keeps an app
     // running without windows unless it is told otherwise.
@@ -981,6 +1074,7 @@ fn main() {
             KeyBinding::new("cmd-q", Quit, None),
             KeyBinding::new("cmd-s", Save, Some("Gledit")),
             KeyBinding::new("cmd-v", Paste, Some("Gledit")),
+            KeyBinding::new("cmd-p", OpenFilePicker, Some("Gledit")),
         ]);
 
         let bounds = Bounds::centered(None, size(px(960.0), px(680.0)), cx);

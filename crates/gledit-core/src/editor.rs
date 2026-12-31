@@ -130,7 +130,10 @@ impl Editor<'_> {
             | EditorCommand::InsertNewline
             | EditorCommand::InsertTab
             | EditorCommand::NextTab { .. }
-            | EditorCommand::PreviousTab { .. } => {
+            | EditorCommand::PreviousTab { .. }
+            | EditorCommand::AlternateTab
+            | EditorCommand::OpenFilePicker
+            | EditorCommand::OpenBufferPicker => {
                 unreachable!("handled by the workspace")
             }
         }

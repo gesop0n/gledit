@@ -1,4 +1,4 @@
-use gledit_core::{DisplayLine, VimMode, Workspace};
+use gledit_core::{DisplayLine, Focus, Workspace};
 use gpui::{Bounds, Pixels, Point, ShapedLine, point, px};
 
 pub const LINE_HEIGHT_PX: f32 = 22.0;
@@ -19,7 +19,11 @@ pub struct EditorLayout {
     pub last_viewport_bounds: Option<Bounds<Pixels>>,
     pub visible_lines: Vec<RenderedLine>,
     /// Painted command line, present while in Command mode.
-    pub command_line: Option<CommandLine>,
+    pub command_line: Option<InputLine>,
+    /// 描画したピッカーの検索欄。ピッカーを開いている間だけ値を持つ。
+    pub picker_query: Option<InputLine>,
+    /// ピッカーで表示している先頭の行。
+    pub picker_scroll_top: usize,
     /// Scrolled distance that has not added up to a whole line yet.
     pending_scroll_px: f32,
 }
@@ -32,11 +36,11 @@ pub struct RenderedLine {
     pub display: DisplayLine,
 }
 
-pub struct CommandLine {
+pub struct InputLine {
     pub text_origin: Point<Pixels>,
     pub line_height: Pixels,
     pub shaped: ShapedLine,
-    /// Bytes of the `:` prompt preceding the command text.
+    /// 入力した文字列の前に表示するプロンプトのバイト数。
     pub prompt_len: usize,
 }
 
@@ -62,6 +66,14 @@ impl EditorLayout {
             })
     }
 
+    /// `selected` 行目が、`capacity` 行の表示範囲に入る最小の移動をする。`matched` 件の末尾より
+    /// 下に空きができる位置へは移動しない。
+    pub fn scroll_picker_to(&mut self, selected: usize, capacity: usize, matched: usize) {
+        let lowest_top = (selected + 1).saturating_sub(capacity);
+        let highest_top = selected.min(matched.saturating_sub(capacity));
+        self.picker_scroll_top = self.picker_scroll_top.clamp(lowest_top, highest_top);
+    }
+
     /// Adds `delta_px` (positive scrolls toward the end) and returns the whole lines to scroll,
     /// keeping the remainder so that small trackpad deltas are not lost.
     pub fn consume_scroll_px(&mut self, delta_px: f32) -> isize {
@@ -80,16 +92,21 @@ impl EditorLayout {
         let (line, start_column) = workspace.ime_line_column(range_utf16.start);
         let (end_line, end_column) = workspace.ime_line_column(range_utf16.end);
 
-        if workspace.vim().mode() == VimMode::Command {
-            let command = self.command_line.as_ref()?;
+        let input_line = match workspace.active_focus() {
+            Focus::Overlay(_) => Some(&self.picker_query),
+            Focus::CommandLine => Some(&self.command_line),
+            Focus::Pane(_) => None,
+        };
+        if let Some(input_line) = input_line {
+            let input = input_line.as_ref()?;
             let x = |column: usize| {
-                command.text_origin.x + command.shaped.x_for_index(command.prompt_len + column)
+                input.text_origin.x + input.shaped.x_for_index(input.prompt_len + column)
             };
             return Some(candidate_bounds(
                 x(start_column),
                 x(end_column),
-                command.text_origin.y,
-                command.line_height,
+                input.text_origin.y,
+                input.line_height,
             ));
         }
 
@@ -128,5 +145,22 @@ mod tests {
         assert_eq!(layout.consume_scroll_px(-20.0), 0);
         assert_eq!(layout.consume_scroll_px(-10.0), -1);
         assert_eq!(layout.consume_scroll_px(LINE_HEIGHT_PX * 3.0), 3);
+    }
+
+    #[test]
+    fn picker_scroll_keeps_the_selection_visible_without_leaving_rows_empty() {
+        let mut layout = EditorLayout::default();
+        layout.scroll_picker_to(19, 12, 20);
+        assert_eq!(layout.picker_scroll_top, 8);
+        // 表示範囲内で選択を移しても、スクロールしない。
+        layout.scroll_picker_to(10, 12, 20);
+        assert_eq!(layout.picker_scroll_top, 8);
+        layout.scroll_picker_to(3, 12, 20);
+        assert_eq!(layout.picker_scroll_top, 3);
+
+        // 前のピッカーの位置が残っていても、収まる候補は先頭から表示する。
+        layout.scroll_picker_to(19, 12, 20);
+        layout.scroll_picker_to(1, 12, 2);
+        assert_eq!(layout.picker_scroll_top, 0);
     }
 }

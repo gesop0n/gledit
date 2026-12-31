@@ -1,6 +1,8 @@
 //! タブの追加と切り替え（ADR-0008）。
 
-use super::Workspace;
+use std::path::{Component, Path, PathBuf};
+
+use super::{Workspace, absolute};
 use crate::editor::clamp_normal_cursor;
 use crate::file_io::FileMeta;
 use crate::selection::Selection;
@@ -25,6 +27,36 @@ impl Workspace {
         }
         self.switch_to(view);
         self.check_document(self.view().document_id());
+        self.show_disk_guidance();
+    }
+
+    /// タブの並び順の表示名。同じファイル名のタブには、区別できる最小の親ディレクトリを付ける。
+    pub(super) fn tab_titles(&self) -> Vec<String> {
+        let paths: Vec<Option<PathBuf>> = self
+            .tabs
+            .iter()
+            .map(|view| {
+                let entry = &self.documents[&self.views[view].document_id()];
+                entry.file.as_ref().map(|file| absolute(&file.path))
+            })
+            .collect();
+        paths
+            .iter()
+            .map(|path| match path {
+                Some(path) => distinguishing_suffix(path, paths.iter().flatten()),
+                None => "[No Name]".to_string(),
+            })
+            .collect()
+    }
+
+    pub(super) fn switch_to_previous_tab(&mut self) {
+        match self
+            .previous_view
+            .filter(|previous| self.tabs.contains(previous))
+        {
+            Some(view) => self.activate_view(view),
+            None => self.status_message = Some("No previous tab".to_string()),
+        }
     }
 
     fn switch_to(&mut self, view: ViewId) {
@@ -39,7 +71,9 @@ impl Workspace {
         if let Some(open) = &mut self.pending_open {
             open.left_view = true;
         }
-        self.cancel_composition();
+        // ピッカーの検索欄の未確定文字は、表示の切り替えでは破棄しない。
+        self.active_view_mut().clear_composition();
+        self.command_composition = None;
         self.vim.cancel_command_line();
         self.vim.on_focus_lost();
         if self.vim.leave_insert() {
@@ -144,4 +178,22 @@ impl Workspace {
         view.set_selection(Selection::cursor(head));
         view.set_goal_column(None);
     }
+}
+
+/// `path` の末尾の要素を、`others` のうち別のパスと区別できる数だけつなげる。
+fn distinguishing_suffix<'a>(path: &Path, others: impl Iterator<Item = &'a PathBuf>) -> String {
+    let name = path.file_name();
+    let rivals: Vec<&PathBuf> = others
+        .filter(|other| other.file_name() == name && other.as_path() != path)
+        .collect();
+    let components: Vec<Component<'_>> = path.components().collect();
+    let suffix = (1..=components.len())
+        .map(|len| {
+            components[components.len() - len..]
+                .iter()
+                .collect::<PathBuf>()
+        })
+        .find(|suffix| !rivals.iter().any(|rival| rival.ends_with(suffix)))
+        .unwrap_or_else(|| path.to_path_buf());
+    suffix.display().to_string()
 }

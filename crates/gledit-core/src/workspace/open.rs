@@ -25,7 +25,7 @@ pub(super) struct PendingOpen {
 }
 
 impl Workspace {
-    /// ファイルを開く（起動引数、`:e <path>`）。すでに開いている場合はそのタブへ移る。
+    /// ファイルを開く（`:e <path>`、ファイル名検索）。すでに開いている場合はそのタブへ移る。
     /// `line` と `column` は1始まり。
     ///
     /// 読み込みが終わる前に利用者がタブを離れたりNormalモードを抜けたりした場合と、キー入力の
@@ -38,6 +38,15 @@ impl Workspace {
         if canceled {
             self.report_canceled_quit();
         }
+    }
+
+    /// 起動引数で指定されたファイルを開く。その親ディレクトリは、ファイル名検索のルートになる
+    /// （ADR-0011）。
+    pub fn open_launch_file(&mut self, path: &Path, line: Option<usize>, column: Option<usize>) {
+        self.launch_file_directory = absolute(&self.resolve_path(path))
+            .parent()
+            .map(Path::to_path_buf);
+        self.open_path(path, line, column);
     }
 
     pub(super) fn edit_path(&mut self, path: &Path, force: bool) {
@@ -118,9 +127,12 @@ impl Workspace {
         let Some(open) = self.pending_open.take_if(|open| open.request == request) else {
             return;
         };
-        // 切り替えると入力途中のキー列は破棄され、残りのキーが別の文書を操作する。
-        let take_focus =
-            !open.left_view && self.vim.mode() == VimMode::Normal && !self.vim.has_pending();
+        // 切り替えると入力途中のキー列は破棄され、残りのキーが別の文書を操作する。ピッカーを
+        // 開いている間も、背後の表示は切り替えない。
+        let take_focus = !open.left_view
+            && self.overlay().is_none()
+            && self.vim.mode() == VimMode::Normal
+            && !self.vim.has_pending();
         // 別の表記で開いていた文書や、読み込み中に `:w <path>` などで作った文書がある。
         if let Some(document) = self
             .find_document(&canonical_path)

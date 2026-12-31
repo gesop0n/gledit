@@ -1,0 +1,50 @@
+//! フォーカスのモデル（ADR-0010）。
+
+use super::Workspace;
+use crate::vim::VimMode;
+
+/// 常に表示している領域のうち、キー入力を受け取る対象。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaneFocus {
+    #[default]
+    Editor,
+}
+
+/// ペインの上に一時的に重ねる画面。同時に開けるのは1つ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    /// プロジェクト内のファイル名検索。
+    FilePicker,
+    /// 開いているタブの一覧。
+    BufferPicker,
+}
+
+/// 実際にキー入力とIMEを受け取る対象。`Overlay`、コマンドライン、ペインの順に優先する。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Overlay(Overlay),
+    CommandLine,
+    Pane(PaneFocus),
+}
+
+impl Workspace {
+    pub fn active_focus(&self) -> Focus {
+        if let Some(overlay) = self.overlay() {
+            Focus::Overlay(overlay)
+        } else if self.vim.mode() == VimMode::Command {
+            Focus::CommandLine
+        } else {
+            Focus::Pane(self.pane_focus)
+        }
+    }
+
+    /// OSのテキスト入力（IME）を受け付けるか。ピッカーが確定を待つ間は、確定する候補を
+    /// 変えないように受け付けない。
+    pub fn accepts_text_input(&self) -> bool {
+        match self.active_focus() {
+            Focus::Overlay(_) => !self.is_picker_accepting(),
+            Focus::CommandLine => true,
+            Focus::Pane(PaneFocus::Editor) => self.vim.accepts_text_input(),
+        }
+    }
+}

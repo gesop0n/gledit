@@ -4,17 +4,25 @@
 //! [`Workspace::handle_event`] で受け取る（ADR-0009）。
 
 mod files;
+mod focus;
 mod ime;
 mod lifecycle;
 mod open;
+mod picker;
 mod tabs;
 
 #[cfg(test)]
 mod editing_tests;
 #[cfg(test)]
+mod focus_tests;
+#[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
+mod picker_tests;
+#[cfg(test)]
 mod race_tests;
+#[cfg(test)]
+mod tab_tests;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,27 +33,44 @@ use crate::effect::{RequestId, WorkspaceEffect};
 use crate::file_io::{FileMeta, LineEnding};
 use crate::selection::Selection;
 use crate::vim::{EditorCommand, ExCommand, KeyEvent, VimMode, VimOutcome, VimState};
-use crate::{Document, DocumentId, DocumentRevision, EditorView, ViewId};
+use crate::{Document, DocumentId, EditorView, ViewId};
 
-use files::{InFlightSave, PendingReload, SaveKind, SaveRequest, SaveTarget};
-use lifecycle::{CloseIntent, QUIT_CANCELED, Quit};
+use files::{DiskStatus, InFlightSave, PendingReload, SaveKind, SaveRequest, SaveTarget};
+use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
 use open::PendingOpen;
+use picker::Picker;
+
+pub use focus::{Focus, Overlay, PaneFocus};
+pub use picker::{FILE_LIMIT, PickerRow, PickerState};
 
 /// タブ一覧の表示に使う情報。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabSummary {
     pub view: ViewId,
+    /// ファイル名。同じ名前のタブがある場合は、区別できる親ディレクトリを付ける。
     pub title: String,
     pub dirty: bool,
+    /// ディスクの内容が、文書が最後に読み書きした内容と食い違う。削除された場合を含む。
     pub external_conflict: bool,
+    pub deleted: bool,
     pub active: bool,
+}
+
+/// ディスクと、文書が最後に読み書きした内容との関係。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DiskState {
+    #[default]
+    InSync,
+    /// 外部で変更され、未保存の編集などのため自動で反映できない。
+    Conflict,
+    Deleted,
 }
 
 #[derive(Debug)]
 struct DocumentEntry {
     document: Document,
     file: Option<FileMeta>,
-    external_conflict: bool,
+    disk: DiskState,
     /// 実行中の保存。1つの文書につき同時に1件だけにする（ADR-0009）。
     save: Option<InFlightSave>,
     /// `save` や、同じファイルへの別の保存を待っている保存。最後の1件だけを残す。
@@ -64,7 +89,7 @@ impl DocumentEntry {
         Self {
             document,
             file,
-            external_conflict: false,
+            disk: DiskState::InSync,
             save: None,
             queued_save: None,
             close_after_save: None,
@@ -105,18 +130,25 @@ pub struct Workspace {
     register: Option<Register>,
     /// IME preedit of the command line. The document's preedit lives on [`EditorView`].
     command_composition: Option<Composition>,
+    pane_focus: PaneFocus,
+    picker: Option<Picker>,
     /// Directory given on the command line, kept until there is a file tree to open it in.
     working_directory: Option<PathBuf>,
+    /// 起動引数で指定されたファイルの親ディレクトリ。
+    launch_file_directory: Option<PathBuf>,
+    initial_directory: Option<PathBuf>,
     status_message: Option<String>,
     /// 表示中の保存の失敗を、後から届く結果のメッセージで上書きしないために使う。
     showing_save_error: bool,
+    /// ディスクとの食い違いに関するメッセージを表示している場合の、その内容。
+    disk_status: Option<DiskStatus>,
     tab_width: usize,
     quit: Quit,
     pending_open: Option<PendingOpen>,
     /// 実行中の保存。タブを閉じた文書の保存も、終わるまで残る。
     saves_in_flight: HashMap<RequestId, SaveTarget>,
-    /// `:wqa` の実行中だけ値を持つ。要求した時点の各文書のバージョンを記録する。
-    quit_after_save: Option<HashMap<DocumentId, DocumentRevision>>,
+    /// `:wqa` の実行中だけ値を持つ。
+    quit_after_save: Option<QuitAfterSave>,
     effects: Vec<WorkspaceEffect>,
     next_document_id: u64,
     next_view_id: u64,
@@ -148,9 +180,14 @@ impl Workspace {
             vim: VimState::new(),
             register: None,
             command_composition: None,
+            pane_focus: PaneFocus::default(),
+            picker: None,
             working_directory: None,
+            launch_file_directory: None,
+            initial_directory: None,
             status_message: None,
             showing_save_error: false,
+            disk_status: None,
             tab_width: 4,
             quit: Quit::default(),
             pending_open: None,
@@ -186,8 +223,14 @@ impl Workspace {
         self.active_entry().file.as_ref()
     }
 
+    /// アクティブな文書で、ディスクの内容との食い違いを解消していないか。
     pub fn has_external_conflict(&self) -> bool {
-        self.active_entry().external_conflict
+        self.active_entry().disk != DiskState::InSync
+    }
+
+    /// アクティブな文書のファイルが、外部で削除されたか。
+    pub fn is_deleted_on_disk(&self) -> bool {
+        self.active_entry().disk == DiskState::Deleted
     }
 
     /// タブの並び順のビューID。
@@ -206,21 +249,15 @@ impl Workspace {
     pub fn tab_summaries(&self) -> Vec<TabSummary> {
         self.tabs
             .iter()
-            .map(|&view| {
+            .zip(self.tab_titles())
+            .map(|(&view, title)| {
                 let entry = &self.documents[&self.views[&view].document_id()];
-                let title = entry
-                    .file
-                    .as_ref()
-                    .and_then(|file| file.path.file_name())
-                    .map_or_else(
-                        || "[No Name]".to_string(),
-                        |name| name.to_string_lossy().into_owned(),
-                    );
                 TabSummary {
                     view,
                     title,
                     dirty: entry.document.is_dirty(),
-                    external_conflict: entry.external_conflict,
+                    external_conflict: entry.disk != DiskState::InSync,
+                    deleted: entry.disk == DiskState::Deleted,
                     active: view == self.active_view,
                 }
             })
@@ -265,6 +302,8 @@ impl Workspace {
         self.documents.contains_key(&document)
     }
 
+    /// ウィンドウがフォーカスを失ったときに呼ぶ。入力途中のキー列だけを破棄し、
+    /// オーバーレイとInsertモードは保つ。
     pub fn on_focus_lost(&mut self) {
         self.vim.on_focus_lost();
     }
@@ -284,7 +323,11 @@ impl Workspace {
             .ensure_line_visible(line, capacity, line_count);
     }
 
+    /// キー入力を、オーバーレイ、コマンドライン、本文の順に優先して処理する（ADR-0010）。
     pub fn handle_key(&mut self, key: KeyEvent) -> VimOutcome {
+        if self.picker.is_some() {
+            return self.handle_picker_key(key);
+        }
         let has_comp = self.composition().is_some();
         let in_command_line = self.vim.mode() == VimMode::Command;
         let outcome = self.vim.handle_key(key, has_comp);
@@ -325,13 +368,18 @@ impl Workspace {
     fn execute_command(&mut self, cmd: EditorCommand) {
         self.clear_status();
         match cmd {
-            EditorCommand::EnterCommand | EditorCommand::ExitCommand => self.cancel_composition(),
+            EditorCommand::EnterCommand | EditorCommand::ExitCommand => {
+                self.command_composition = None;
+            }
             EditorCommand::ExecuteExCommand(ex) => {
                 self.command_composition = None;
                 self.execute_ex_command(ex);
             }
             EditorCommand::InsertNewline => self.commit_text_input("\n"),
             EditorCommand::InsertTab => self.commit_text_input("\t"),
+            EditorCommand::AlternateTab => self.switch_to_previous_tab(),
+            EditorCommand::OpenFilePicker => self.open_picker(Overlay::FilePicker),
+            EditorCommand::OpenBufferPicker => self.open_picker(Overlay::BufferPicker),
             EditorCommand::NextTab { index: None } => self.cycle_tabs(1),
             EditorCommand::NextTab { index: Some(index) } => self.go_to_tab(index),
             EditorCommand::PreviousTab { count } => self.cycle_tabs(-(count as isize)),
@@ -359,6 +407,7 @@ impl Workspace {
             ExCommand::Edit { force, path } => self.edit_path(Path::new(&path), force),
             ExCommand::NextTab => self.cycle_tabs(1),
             ExCommand::PreviousTab => self.cycle_tabs(-1),
+            ExCommand::AlternateTab => self.switch_to_previous_tab(),
             ExCommand::Unknown(cmd) => {
                 self.status_message = Some(format!("Unknown command: :{cmd}"));
             }
@@ -455,6 +504,16 @@ impl Workspace {
         ids
     }
 
+    /// `document` を表示するタブの、タブ一覧と同じ名前。1行の通知に収まるように、パスの
+    /// 全体ではなくこの名前を使う。
+    fn tab_title(&self, document: DocumentId) -> String {
+        self.tabs
+            .iter()
+            .zip(self.tab_titles())
+            .find(|(view, _)| self.views[view].document_id() == document)
+            .map_or_else(|| self.label(document), |(_, title)| title)
+    }
+
     fn label(&self, document: DocumentId) -> String {
         self.documents
             .get(&document)
@@ -477,6 +536,7 @@ impl Workspace {
     fn clear_status(&mut self) {
         self.status_message = None;
         self.showing_save_error = false;
+        self.disk_status = None;
     }
 
     fn alloc_document_id(&mut self) -> DocumentId {

@@ -1,57 +1,89 @@
-//! Text input from the OS input method (ADR-0005, ADR-0006).
+//! OSの入力メソッドからのテキスト入力（ADR-0005、ADR-0006、ADR-0010）。
 //!
-//! The text being edited is the document, or the command line in Command mode. All UTF-16 ranges
-//! refer to that text with the uncommitted preedit spliced in (see [`VirtualText`]).
+//! 入力先は、ピッカーが開いていれば検索欄、Commandモードではコマンドライン、それ以外では
+//! 本文である。UTF-16の範囲はすべて、入力先の文字列に変換中の文字列を差し込んだものを指す
+//! （[`VirtualText`] を参照）。
 
 use std::ops::Range;
 
-use super::Workspace;
+use super::{Focus, PaneFocus, Workspace};
 use crate::buffer::TextBuffer;
 use crate::composition::Composition;
 use crate::position::ByteOffset;
 use crate::selection::Selection;
-use crate::vim::VimMode;
 use crate::virtual_text::{Replacement, VirtualText, utf16_offset_to_str_byte};
 
+/// テキスト入力の反映先。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputTarget {
+    PickerQuery,
+    CommandLine,
+    Document,
+}
+
 impl Workspace {
-    /// Active preedit: of the command line in Command mode, of the document otherwise.
+    fn input_target(&self) -> InputTarget {
+        match self.active_focus() {
+            Focus::Overlay(_) => InputTarget::PickerQuery,
+            Focus::CommandLine => InputTarget::CommandLine,
+            Focus::Pane(PaneFocus::Editor) => InputTarget::Document,
+        }
+    }
+
+    /// 入力先の変換中の文字列。
     pub fn composition(&self) -> Option<&Composition> {
-        if self.vim.mode() == VimMode::Command {
-            self.command_composition.as_ref()
-        } else {
-            self.view().composition()
+        match self.input_target() {
+            InputTarget::PickerQuery => self
+                .picker
+                .as_ref()
+                .and_then(|picker| picker.composition.as_ref()),
+            InputTarget::CommandLine => self.command_composition.as_ref(),
+            InputTarget::Document => self.view().composition(),
         }
     }
 
     /// Command line as displayed, including the uncommitted preedit.
     pub fn command_line_text(&self) -> String {
-        self.with_virtual_text(|text| text.text_for_utf16_range(0..text.utf16_len()).0)
+        let command_line = TextBuffer::from_text(self.vim.command_buffer());
+        let text = VirtualText::new(&command_line, self.command_composition.as_ref());
+        text.text_for_utf16_range(0..text.utf16_len()).0
+    }
+
+    /// 1行の入力欄（検索欄、コマンドライン）の内容。本文では `None`。
+    fn input_line(&self) -> Option<&str> {
+        match self.input_target() {
+            InputTarget::PickerQuery => self.picker.as_ref().map(|picker| picker.query.as_str()),
+            InputTarget::CommandLine => Some(self.vim.command_buffer()),
+            InputTarget::Document => None,
+        }
     }
 
     fn with_virtual_text<R>(&self, f: impl FnOnce(VirtualText<'_>) -> R) -> R {
-        if self.vim.mode() == VimMode::Command {
-            let command_line = TextBuffer::from_text(self.vim.command_buffer());
-            f(VirtualText::new(
-                &command_line,
-                self.command_composition.as_ref(),
-            ))
-        } else {
-            f(VirtualText::new(
+        match self.input_line() {
+            Some(line) => {
+                let line = TextBuffer::from_text(line);
+                f(VirtualText::new(&line, self.composition()))
+            }
+            None => f(VirtualText::new(
                 self.document().buffer(),
-                self.view().composition(),
-            ))
+                self.composition(),
+            )),
+        }
+    }
+
+    /// 入力欄ではカーソルが常に末尾にある。
+    fn input_selection(&self) -> Selection {
+        match self.input_line() {
+            Some(line) => Selection::cursor(ByteOffset(line.len())),
+            None => self.view().selection(),
         }
     }
 
     /// Range that input without an explicit range replaces.
     fn input_target_range(&self) -> Range<ByteOffset> {
-        if let Some(composition) = self.composition() {
-            composition.replace_range.clone()
-        } else if self.vim.mode() == VimMode::Command {
-            let end = ByteOffset(self.vim.command_buffer().len());
-            end..end
-        } else {
-            self.view().selection().byte_range()
+        match self.composition() {
+            Some(composition) => composition.replace_range.clone(),
+            None => self.input_selection().byte_range(),
         }
     }
 
@@ -61,18 +93,13 @@ impl Workspace {
 
     /// Text in a UTF-16 range and the range actually returned. `None` when input is disabled.
     pub fn ime_text_for_range(&self, range: Range<usize>) -> Option<(String, Range<usize>)> {
-        self.vim
-            .accepts_text_input()
+        self.accepts_text_input()
             .then(|| self.with_virtual_text(|text| text.text_for_utf16_range(range)))
     }
 
     /// Selected UTF-16 range and whether it is reversed.
     pub fn ime_selected_range(&self) -> (Range<usize>, bool) {
-        let selection = if self.vim.mode() == VimMode::Command {
-            Selection::cursor(ByteOffset(self.vim.command_buffer().len()))
-        } else {
-            self.view().selection()
-        };
+        let selection = self.input_selection();
         self.with_virtual_text(|text| text.selected_utf16_range(selection))
     }
 
@@ -80,8 +107,8 @@ impl Workspace {
         self.with_virtual_text(|text| text.marked_utf16_range())
     }
 
-    /// `(line, byte column in the rendered line)` of a UTF-16 offset. In Command mode the line is
-    /// always 0 and the column is a byte offset into [`Self::command_line_text`].
+    /// UTF-16の位置に対応する `(行, 表示上の行内のバイト位置)`。検索欄とコマンドラインでは
+    /// 行が常に0になる。
     pub fn ime_line_column(&self, offset: usize) -> (usize, usize) {
         self.with_virtual_text(|text| text.utf16_to_line_column(offset))
     }
@@ -89,7 +116,7 @@ impl Workspace {
     /// Commits `text` (`insertText:replacementRange:`), ending any composition. Without a range it
     /// replaces the preedit, or the selection when there is none.
     pub fn ime_replace_text(&mut self, range: Option<Range<usize>>, text: &str) {
-        if !self.vim.accepts_text_input() {
+        if !self.accepts_text_input() {
             return;
         }
         let replacement = match range {
@@ -104,18 +131,20 @@ impl Workspace {
         };
         let cursor = replacement.inserted_at + text.len();
         self.cancel_composition();
-        if self.vim.mode() == VimMode::Command {
-            let range = replacement.range.start.0..replacement.range.end.0;
-            self.vim.replace_command_text(range, &replacement.text);
-        } else {
-            self.editor()
-                .replace_in_insert(replacement.range, &replacement.text, cursor);
-            self.sync_views(self.view().document_id());
+        let range = replacement.range.start.0..replacement.range.end.0;
+        match self.input_target() {
+            InputTarget::PickerQuery => self.replace_picker_query(range, &replacement.text),
+            InputTarget::CommandLine => self.vim.replace_command_text(range, &replacement.text),
+            InputTarget::Document => {
+                self.editor()
+                    .replace_in_insert(replacement.range, &replacement.text, cursor);
+                self.sync_views(self.view().document_id());
+            }
         }
     }
 
-    /// Updates the preedit (`setMarkedText:selectedRange:replacementRange:`). `selected` is a
-    /// UTF-16 range within `text`. Neither the document nor the command line changes.
+    /// 変換中の文字列を更新する（`setMarkedText:selectedRange:replacementRange:`）。
+    /// `selected` は `text` 内のUTF-16の範囲。入力先の文字列は変更しない。
     pub fn ime_replace_and_mark_text(
         &mut self,
         range: Option<Range<usize>>,
@@ -134,7 +163,7 @@ impl Workspace {
     }
 
     fn set_preedit(&mut self, range: Option<Range<usize>>, text: &str, selected: Range<usize>) {
-        if !self.vim.accepts_text_input() {
+        if !self.accepts_text_input() {
             return;
         }
         if let Some(range) = &range
@@ -165,10 +194,14 @@ impl Workspace {
             replacement.inserted_at + selected.start..replacement.inserted_at + selected.end;
         let composition =
             Composition::new(replacement.range, replacement.text).with_selected_range(selected);
-        if self.vim.mode() == VimMode::Command {
-            self.command_composition = Some(composition);
-        } else {
-            self.active_view_mut().set_composition(composition);
+        match self.input_target() {
+            InputTarget::PickerQuery => {
+                if let Some(picker) = &mut self.picker {
+                    picker.composition = Some(composition);
+                }
+            }
+            InputTarget::CommandLine => self.command_composition = Some(composition),
+            InputTarget::Document => self.active_view_mut().set_composition(composition),
         }
     }
 
@@ -177,10 +210,19 @@ impl Workspace {
         self.set_preedit(None, text, selected_range);
     }
 
-    /// Cancels active IME composition without modifying the document or command line.
+    /// 入力先の文字列を変更せずに、変換中の文字列を破棄する。
     pub fn cancel_composition(&mut self) {
-        self.active_view_mut().clear_composition();
-        self.command_composition = None;
+        match self.input_target() {
+            InputTarget::PickerQuery => {
+                if let Some(picker) = &mut self.picker {
+                    picker.composition = None;
+                }
+            }
+            InputTarget::CommandLine => self.command_composition = None,
+            InputTarget::Document => {
+                self.active_view_mut().clear_composition();
+            }
+        }
     }
 
     /// Commits text at the preedit or selection (typed characters and paste).

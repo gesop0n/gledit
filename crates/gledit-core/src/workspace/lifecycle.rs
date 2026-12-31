@@ -1,10 +1,22 @@
 //! タブを閉じる操作とアプリの終了（ADR-0008、ADR-0009）。
 
-use super::Workspace;
+use std::collections::HashMap;
+
+use super::files::DiskStatusKind;
+use super::{DiskState, Workspace};
 use crate::{DocumentId, DocumentRevision, ViewId};
 
 const QUITTING_AFTER_SAVE: &str = "Quitting after the save finishes (:qa! again to quit now)";
 pub(super) const QUIT_CANCELED: &str = "Quit canceled";
+const DELETED_CLOSE_REFUSAL: &str = "File deleted on disk (:w! to recreate, add ! to close)";
+
+/// `:wqa` / `:xa` で保存の完了を待っている終了。
+#[derive(Debug)]
+pub(super) struct QuitAfterSave {
+    force: bool,
+    /// 要求した時点の各文書のバージョン。
+    revisions: HashMap<DocumentId, DocumentRevision>,
+}
 
 /// `:wq` / `:x` で保存の完了を待っているタブ。
 #[derive(Debug, Clone, Copy)]
@@ -27,8 +39,13 @@ impl Workspace {
     /// Returns whether the app may quit (`Cmd+Q`, closing the window). With unsaved changes or a
     /// running save it refuses and explains why in the status message.
     pub fn request_quit(&mut self) -> bool {
+        let mut refused_for = None;
         let message = if !self.saves_in_flight.is_empty() {
             "Save in progress; quit after it finishes".to_string()
+        } else if let Some(document) = self.first_deleted_document() {
+            // 削除されたファイルの内容はバッファにしか残っていないため、未編集でも終了しない。
+            refused_for = Some(document);
+            self.deleted_quit_warning(document)
         } else if let Some(document) = self.first_dirty_document() {
             if self.tabs.len() == 1 {
                 "Unsaved changes (:w to save, :q! to quit without saving)".to_string()
@@ -45,6 +62,9 @@ impl Workspace {
         self.vim.cancel_command_line();
         self.command_composition = None;
         self.status_message = Some(message);
+        if let Some(document) = refused_for {
+            self.track_disk_status(DiskStatusKind::Refused(document));
+        }
         false
     }
 
@@ -68,6 +88,9 @@ impl Workspace {
     pub(super) fn close_tab(&mut self, force: bool) {
         if !force && let Some(reason) = self.reason_to_keep(self.active_view) {
             self.status_message = Some(reason.to_string());
+            if reason == DELETED_CLOSE_REFUSAL {
+                self.track_disk_status(DiskStatusKind::Refused(self.view().document_id()));
+            }
             return;
         }
         self.close_view(self.active_view);
@@ -86,6 +109,8 @@ impl Workspace {
         let entry = &self.documents[&document];
         if entry.is_saving() {
             Some("Save in progress (add ! to close now)")
+        } else if entry.disk == DiskState::Deleted {
+            Some(DELETED_CLOSE_REFUSAL)
         } else if entry.document.is_dirty() {
             Some("Unsaved changes (:w to save, add ! to discard)")
         } else {
@@ -120,6 +145,7 @@ impl Workspace {
         self.remove_view(view);
         if was_active {
             self.check_document(self.view().document_id());
+            self.show_disk_guidance();
         }
     }
 
@@ -165,7 +191,7 @@ impl Workspace {
             .map(|id| (id, self.documents[&id].document.revision()))
             .collect();
         if self.write_all(force) {
-            self.quit_after_save = Some(revisions);
+            self.quit_after_save = Some(QuitAfterSave { force, revisions });
             self.quit_if_all_saved();
         }
     }
@@ -195,9 +221,17 @@ impl Workspace {
         if !self.saves_in_flight.is_empty() {
             return;
         }
-        let Some(revisions) = self.quit_after_save.take() else {
+        let Some(QuitAfterSave { force, revisions }) = self.quit_after_save.take() else {
             return;
         };
+        if !force && let Some(document) = self.first_deleted_document() {
+            if !self.showing_save_error {
+                let warning = self.deleted_quit_warning(document);
+                self.status_message = Some(format!("Not quitting: {warning}"));
+                self.track_disk_status(DiskStatusKind::Refused(document));
+            }
+            return;
+        }
         let unsaved = self.document_ids().into_iter().find(|id| {
             let document = &self.documents[id].document;
             document.is_dirty()
@@ -250,6 +284,41 @@ impl Workspace {
         } else {
             self.quit = Quit::Now;
         }
+    }
+
+    /// 削除されたファイルがあるため終了できないことを知らせる文。`:w!` は表示中のタブを
+    /// 保存するため、表示していないタブについては先に切り替えるように案内する。ほかに未保存の
+    /// タブがあれば、強制終了でそれも失うことを示す。
+    fn deleted_quit_warning(&self, deleted: DocumentId) -> String {
+        let name = self.tab_title(deleted);
+        let recreate = if deleted == self.view().document_id() {
+            ":w! to recreate"
+        } else {
+            "switch to that tab to recreate it"
+        };
+        let quit = if self.tabs.len() == 1 { ":q!" } else { ":qa!" };
+        let unsaved = self
+            .document_ids()
+            .into_iter()
+            .find(|&id| id != deleted && self.documents[&id].document.is_dirty());
+        match unsaved {
+            Some(other) => format!(
+                "{name} was deleted on disk ({recreate}); unsaved changes in {} ({quit} discards all)",
+                self.tab_title(other)
+            ),
+            None => {
+                format!("{name} was deleted on disk ({recreate}, {quit} to quit without saving)")
+            }
+        }
+    }
+
+    fn first_deleted_document(&self) -> Option<DocumentId> {
+        let deleted = |id: DocumentId| self.documents[&id].disk == DiskState::Deleted;
+        let active = self.view().document_id();
+        if deleted(active) {
+            return Some(active);
+        }
+        self.document_ids().into_iter().find(|&id| deleted(id))
     }
 
     fn first_dirty_document(&self) -> Option<DocumentId> {
