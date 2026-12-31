@@ -30,6 +30,8 @@ mod config_tests;
 #[cfg(test)]
 mod editing_tests;
 #[cfg(test)]
+mod external_open_tests;
+#[cfg(test)]
 mod focus_tests;
 #[cfg(test)]
 mod format_tests;
@@ -93,7 +95,7 @@ use files::{DiskStatus, InFlightSave, PendingReload, SaveKind, SaveRequest, Save
 use git::GitState;
 use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
 use lsp::LspState;
-use open::{PendingGoto, PendingOpen};
+use open::{ExternalOpens, PendingGoto, PendingOpen};
 use panes::Pane;
 use picker::Picker;
 use search::SearchState;
@@ -250,6 +252,7 @@ pub struct Workspace {
     disk_status: Option<DiskStatus>,
     quit: Quit,
     pending_open: Option<PendingOpen>,
+    external_opens: ExternalOpens,
     pending_goto: Option<PendingGoto>,
     /// 実行中の保存。タブを閉じた文書の保存も、終わるまで残る。
     saves_in_flight: HashMap<RequestId, SaveTarget>,
@@ -306,6 +309,7 @@ impl Workspace {
             disk_status: None,
             quit: Quit::default(),
             pending_open: None,
+            external_opens: ExternalOpens::default(),
             pending_goto: None,
             saves_in_flight: HashMap::new(),
             quit_after_save: None,
@@ -429,6 +433,8 @@ impl Workspace {
 
     /// まだ呼び出し側へ渡していない外部処理を取り出す。入力や結果を反映するたびに呼ぶ。
     pub fn take_effects(&mut self) -> Vec<WorkspaceEffect> {
+        // 前の読み込みがどの経路で終わっても、ここで次のファイルへ進む。
+        self.start_external_open();
         // IMEの変換の終了など、どの操作で条件がそろっても、ここで保留中の確認を始める。
         self.start_pending_checks();
         // 編集、再読み込み、タブの切り替えのどれで表示中の本文が変わっても、ここで検索し直す。
@@ -668,9 +674,11 @@ impl Workspace {
         let revision = self.document().revision();
         self.editor().execute(cmd);
         self.sync_views(self.view().document_id());
-        // 本文を編集した利用者の表示は、移動履歴で開き直すファイルに切り替えない。
+        // 本文を編集した利用者の表示は、移動履歴で開き直すファイルやOSから指示されたファイルに
+        // 切り替えない。
         if self.document().revision() != revision {
             self.cancel_history_open();
+            self.interrupt_external_open();
         }
     }
 

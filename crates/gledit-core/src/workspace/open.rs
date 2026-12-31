@@ -1,5 +1,6 @@
 //! ファイルを開く要求と、読み込み結果の反映（ADR-0008、ADR-0009）。
 
+use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -31,6 +32,8 @@ pub(super) struct PendingOpen {
     pane: PaneId,
     /// 分割したペインが、読み込みを待つ間だけ仮に表示しているビュー。
     placeholder: Option<ViewId>,
+    /// [`ExternalOpens`] の先頭の読み込み。
+    external: bool,
 }
 
 impl PendingOpen {
@@ -51,8 +54,20 @@ impl PendingOpen {
             kind: OpenKind::Normal,
             pane,
             placeholder: None,
+            external: false,
         }
     }
+}
+
+/// OSから指示され、読み込み結果をまだ反映していないファイル。同時に読み込めるのは1件だけの
+/// ため、先頭から順に読み込む。
+#[derive(Debug, Default)]
+pub(super) struct ExternalOpens {
+    paths: VecDeque<PathBuf>,
+    /// 先頭の読み込みを要求した。
+    requested: bool,
+    /// 利用者が操作を始めたため、残りは表示を切り替えずに後ろのタブで開く。
+    interrupted: bool,
 }
 
 /// 読み込みを要求した操作。
@@ -112,6 +127,115 @@ impl Workspace {
             .parent()
             .map(Path::to_path_buf);
         self.open_path(path, line, column);
+    }
+
+    /// Finderや `open` コマンドなど、OSから指示されたディレクトリとファイルを開く。パスは
+    /// 絶対パスで渡す。
+    ///
+    /// `directory` は、作業ディレクトリもファイルもない空の無名バッファだけで、利用者が操作の
+    /// 途中でない場合に限って作業ディレクトリにする。それ以外では切り替えず、ステータス
+    /// メッセージで知らせる。
+    ///
+    /// `files` は指定した順に1件ずつ読み込み、それぞれをタブで開く。読み込みを待つ間に利用者が
+    /// 操作を始めたか本文を編集した場合は、残りを後ろのタブで開く。
+    pub fn open_from_os(&mut self, directory: Option<&Path>, files: Vec<PathBuf>) {
+        if directory.is_none() && files.is_empty() {
+            return;
+        }
+        // 起動時の設定の警告は、利用者が操作するまで残す。
+        if !self.settings.keep_notice {
+            self.clear_status();
+        }
+        if let Some(directory) = directory {
+            if self.is_untouched() {
+                self.working_directory = Some(directory.to_path_buf());
+                if files.is_empty() {
+                    self.report_after_config_notice(format!("[Directory] {}", directory.display()));
+                }
+            } else {
+                self.report_after_config_notice(format!(
+                    "Kept the current workspace; directory not opened: {}",
+                    directory.display()
+                ));
+            }
+        }
+        let Some(first) = files.first() else {
+            return;
+        };
+        // Finderから起動するとカレントディレクトリが `/` になり、ファイル名検索がディスク全体を
+        // 走査するため、`gle <file>` と同じく親ディレクトリをルートにする（ADR-0011）。
+        let rootless = self
+            .initial_directory
+            .as_deref()
+            .is_none_or(|directory| directory.parent().is_none());
+        if rootless && self.is_untouched() {
+            self.launch_file_directory = first.parent().map(Path::to_path_buf);
+        }
+        self.cancel_waiting_quit();
+        self.external_opens.interrupted = false;
+        self.external_opens.paths.extend(files);
+        self.start_external_open();
+    }
+
+    /// 本文を表示するNormalモードで、入力途中の操作がないか。
+    fn is_idle(&self) -> bool {
+        self.vim.mode() == VimMode::Normal
+            && !self.vim.has_pending()
+            && self.overlay().is_none()
+            && !self.is_git_view_open()
+            && self.composition().is_none()
+    }
+
+    /// 作業ディレクトリもファイルを開く要求もなく、空の無名バッファだけがあるか。操作の途中で
+    /// ルートを変えると、入力中の相対パスの基準や表示中の候補が変わるため、途中も `false`。
+    fn is_untouched(&self) -> bool {
+        let entry = self.active_entry();
+        self.is_idle()
+            && self.working_directory.is_none()
+            && self.launch_file_directory.is_none()
+            && self.pending_open.is_none()
+            && self.external_opens.paths.is_empty()
+            && self.documents.len() == 1
+            && entry.file.is_none()
+            && !entry.is_saving()
+            && !entry.document.is_dirty()
+            && entry.document.buffer().is_empty()
+    }
+
+    /// 読み込み中の要求がなければ、OSから指示されたファイルの先頭を読み込む。
+    pub(super) fn start_external_open(&mut self) {
+        if self.pending_open.is_some() {
+            return;
+        }
+        let Some(path) = self.external_opens.paths.front().cloned() else {
+            return;
+        };
+        // 要求済みなのに読み込み中でなければ、利用者の別の操作が要求を置き換えている。
+        self.external_opens.interrupted |= self.external_opens.requested;
+        self.external_opens.requested = true;
+        let request = self.alloc_request_id();
+        self.pending_open = Some(PendingOpen {
+            interrupted: self.external_opens.interrupted,
+            external: true,
+            ..PendingOpen::new(request, path, None, self.active_pane)
+        });
+        self.request_load();
+    }
+
+    /// OSから指示されたファイルの読み込み結果を反映するときに呼び、次のファイルへ進めるようにする。
+    fn finish_external_open(&mut self, open: &PendingOpen) {
+        if open.external {
+            self.external_opens.paths.pop_front();
+            self.external_opens.requested = false;
+        }
+    }
+
+    /// 利用者が本文を編集したときに呼び、OSから指示されたファイルを後ろのタブで開くようにする。
+    pub(super) fn interrupt_external_open(&mut self) {
+        self.external_opens.interrupted = true;
+        if let Some(open) = self.pending_open.as_mut().filter(|open| open.external) {
+            open.interrupted = true;
+        }
     }
 
     pub(super) fn edit_path(&mut self, path: &Path, force: bool) {
@@ -210,6 +334,7 @@ impl Workspace {
         self.cancel_history_open();
         if let Some(open) = &mut self.pending_open {
             open.interrupted = true;
+            self.external_opens.interrupted |= open.external;
         }
     }
 
@@ -319,12 +444,7 @@ impl Workspace {
         // 切り替えると入力途中のキー列は破棄され、残りのキーが別の文書を操作する。ピッカーや
         // Gitビューを開いている間も、背後の表示は切り替えない。要求したペインから移っていれば、
         // そのペインの後ろのタブで開く。
-        let take_focus = !open.interrupted
-            && open.pane == self.active_pane
-            && self.overlay().is_none()
-            && !self.is_git_view_open()
-            && self.vim.mode() == VimMode::Normal
-            && !self.vim.has_pending();
+        let take_focus = !open.interrupted && open.pane == self.active_pane && self.is_idle();
         if !take_focus && matches!(open.kind, OpenKind::History { .. }) {
             return;
         }
@@ -333,6 +453,7 @@ impl Workspace {
             .find_document(&canonical_path)
             .or_else(|| self.find_document(&open.path))
         {
+            self.finish_external_open(&open);
             match open.kind {
                 OpenKind::History { entry, .. } => {
                     self.arrive_at_jump(entry, document, open.position);
@@ -355,6 +476,7 @@ impl Workspace {
             self.status_message = Some("Opening after the save finishes".to_string());
             return;
         }
+        self.finish_external_open(&open);
 
         let (text, file) = match result {
             Ok(loaded) => loaded,

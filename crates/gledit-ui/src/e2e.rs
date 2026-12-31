@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use gledit_core::{
     BackgroundKind, ByteOffset, DiffLineKind, DiffRowKind, DisplayColumn, Overlay, PaneFocus,
-    TextStyleKind, ThemeColor, TokenKind, VimMode, Workspace,
+    TextStyleKind, ThemeColor, TokenKind, VimMode, Workspace, file_uri,
 };
 use gpui::{
     App, AppContext as _, ClipboardItem, Entity, EntityInputHandler, HeadlessAppContext,
@@ -22,7 +22,10 @@ use gpui::{
 use crate::git_view::header_height;
 use crate::layout::gutter_width;
 use crate::theme::Theme;
-use crate::{CopySelection, GleditAppView, OpenFilePicker, Paste, Quit, Save, config_file};
+use crate::{
+    CopySelection, GleditAppView, OpenFilePicker, Paste, Quit, Save, config_file,
+    open_received_urls,
+};
 
 struct E2eHarness {
     cx: HeadlessAppContext,
@@ -437,7 +440,7 @@ impl E2eHarness {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 18] = [
+    let cases: [(&str, fn()); 19] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -489,6 +492,10 @@ pub fn run_all() {
             e2e_language_server_runs_with_the_app,
         ),
         ("e2e_project_grep_picker", e2e_project_grep_picker),
+        (
+            "e2e_received_urls_open_in_order",
+            e2e_received_urls_open_in_order,
+        ),
     ];
 
     for (name, case) in cases {
@@ -1478,6 +1485,53 @@ fn e2e_block_cursor_and_translucent_background() {
     assert!(git_view_open);
     let image = harness.capture("20_translucent_background_git_view");
     assert!(harness.is_painted(&image, 600.0, 220.0, painted_once));
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn e2e_received_urls_open_in_order() {
+    let temp = std::env::temp_dir().join(format!("gledit_e2e_urls_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).expect("create temp directory");
+    let [first, second, later] = ["a.txt", "日本語 の b.txt", "c.txt"].map(|name| {
+        std::fs::write(temp.join(name), name).expect("write file");
+        file_uri(&temp.join(name))
+    });
+    let mut harness = E2eHarness::open(Workspace::new(), 760.0, 420.0);
+    harness.press_key("i", Some("i"), Modifiers::none());
+    harness.type_text("draft");
+    harness.press_key("escape", None, Modifiers::none());
+
+    // 受信を始める前に届いていた2件と、始めた後に届く1件を、届いた順に開く。
+    let (sender, receiver) = async_channel::unbounded();
+    sender.try_send(vec![first]).expect("queue the first url");
+    sender.try_send(vec![second]).expect("queue the second url");
+    let window = harness.window;
+    harness.cx.update(|app| {
+        app.spawn(async move |cx| open_received_urls(receiver, window, cx).await)
+            .detach();
+    });
+    sender.try_send(vec![later]).expect("send a later url");
+    harness.settle();
+
+    let tabs = harness
+        .cx
+        .read_entity(&harness.view, |view, _| view.workspace.tab_summaries());
+    let shown: Vec<_> = tabs
+        .iter()
+        .map(|tab| (tab.title.as_str(), tab.dirty, tab.active))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("[No Name]", true, false),
+            ("a.txt", false, false),
+            ("日本語 の b.txt", false, false),
+            ("c.txt", false, true),
+        ]
+    );
+    assert_eq!(harness.text(), "c.txt");
+    harness.capture("19_opened_urls");
 
     let _ = std::fs::remove_dir_all(&temp);
 }

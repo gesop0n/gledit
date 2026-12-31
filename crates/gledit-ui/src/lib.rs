@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod bundle;
 mod canvas;
 mod config_file;
 #[cfg(feature = "e2e")]
@@ -7,6 +9,7 @@ mod git;
 mod git_view;
 mod layout;
 mod lsp;
+mod open_request;
 mod picker;
 mod theme;
 
@@ -22,10 +25,11 @@ use gledit_core::{
     WorkspaceEvent, formatter_input, parse_launch_args,
 };
 use gpui::{
-    AnyElement, App, Bounds, Canvas, ClipboardItem, Context, Entity, EntityInputHandler,
+    AnyElement, App, AsyncApp, Bounds, Canvas, ClipboardItem, Context, Entity, EntityInputHandler,
     FocusHandle, Focusable, Font, Hsla, KeyBinding, KeyDownEvent, Pixels, QuitMode, ScrollEvent,
     ShapedLine, SharedString, Subscription, Task, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WindowBounds, WindowOptions, actions, canvas, div, fill, point, prelude::*, px, size,
+    WindowBounds, WindowHandle, WindowOptions, actions, canvas, div, fill, point, prelude::*, px,
+    size,
 };
 use gpui_platform::application;
 
@@ -33,6 +37,7 @@ use crate::canvas::EditorCanvasElement;
 use crate::git_view::{GitViewElement, GitViewLayout};
 use crate::layout::{EditorLayout, InputLine};
 use crate::lsp::LspHost;
+use crate::open_request::OpenRequest;
 use crate::theme::Theme;
 
 // OS-level application shortcuts only (ADR-0006). All Vim grammar lives in `gledit-core`.
@@ -450,6 +455,19 @@ impl GleditAppView {
         self.sync_scroll();
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
+    }
+
+    /// `open` コマンドや Finder から届いた対象を開き、ウィンドウを前面に出す。
+    fn open_requested(
+        &mut self,
+        request: OpenRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        request.open_in(&mut self.workspace);
+        self.after_text_input(window, cx);
+        window.activate_window();
+        cx.activate(true);
     }
 
     fn after_text_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1155,7 +1173,33 @@ fn initial_workspace_from_cli() -> Workspace {
     }
 }
 
+/// `open` コマンドや Finder から届く URL を、届いた順に開く。起動と同時に開く URL は起動の
+/// 完了より先にチャネルへ入るため、起動後の分より先に開かれる。
+async fn open_received_urls(
+    urls: async_channel::Receiver<Vec<String>>,
+    window: WindowHandle<GleditAppView>,
+    cx: &mut AsyncApp,
+) {
+    while let Ok(urls) = urls.recv().await {
+        // 応答の遅いマウント先の判定で、UIスレッドを止めない。
+        let request = cx
+            .background_executor()
+            .spawn(async move { OpenRequest::from_urls(&urls) })
+            .await;
+        let opened = window.update(cx, |view, window, cx| {
+            view.open_requested(request, window, cx);
+        });
+        // ウィンドウを閉じた後は開く先がない。
+        if opened.is_err() {
+            break;
+        }
+    }
+}
+
 pub fn run() {
+    #[cfg(target_os = "macos")]
+    bundle::relaunch_from_bundle();
+
     let mut workspace = initial_workspace_from_cli();
     // 起動後の描画やキー処理でファイルシステムを参照しないように、ここで取得する。
     if let Ok(directory) = std::env::current_dir() {
@@ -1167,6 +1211,11 @@ pub fn run() {
     // Each process has one window (ADR-0007), so closing it ends the process. macOS keeps an app
     // running without windows unless it is told otherwise.
     let app = application().with_quit_mode(QuitMode::LastWindowClosed);
+    let (url_sender, urls) = async_channel::unbounded();
+    app.on_open_urls(move |opened| {
+        // 受信側がなくなるのは終了するときだけのため、エラーは無視する。
+        let _ = url_sender.try_send(opened);
+    });
     app.run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new("cmd-q", Quit, None),
@@ -1184,10 +1233,9 @@ pub fn run() {
             },
             move |window, cx| cx.new(|cx| GleditAppView::new(workspace, true, window, cx)),
         );
-        cx.spawn(async move |_| {
-            if let Err(err) = open_task.await {
-                eprintln!("gle: open_window failed: {err:#}");
-            }
+        cx.spawn(async move |cx| match open_task.await {
+            Ok(window) => open_received_urls(urls, window, cx).await,
+            Err(err) => eprintln!("gle: open_window failed: {err:#}"),
         })
         .detach();
         cx.activate(true);
