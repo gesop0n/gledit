@@ -35,6 +35,7 @@ pub const DEFAULT_CAPACITY: Capacity = Capacity {
 
 /// 選択がない位置でも、IMEの候補ウィンドウの位置を示せるようにする矩形の幅。
 const MIN_CANDIDATE_WIDTH: Pixels = px(2.0);
+pub const INPUT_CURSOR_WIDTH: Pixels = px(2.0);
 
 /// 行番号とその左右の余白を含むガターの幅。5桁以上の行番号が欠けないように広げる。
 pub fn gutter_width(line_count: usize, cell_width: f32) -> f32 {
@@ -52,6 +53,10 @@ pub struct EditorLayout {
     pub last_viewport_bounds: Option<Bounds<Pixels>>,
     /// ペインを配置する領域。Gitビューを表示している間は、直前の本文の領域を保つ。
     pub editor_area: Option<Bounds<Pixels>>,
+    /// 直近に描画したファイルツリーのサイドバー。表示していない場合は `None`。
+    pub file_tree_bounds: Option<Bounds<Pixels>>,
+    /// 直近にステータスバーへ描画した、幅に合わせて省略したパス。
+    pub status_path: Option<String>,
     /// 直近に描画したペイン。Gitビューの表示中は空。
     pub panes: Vec<PaneArea>,
     /// Painted command line, present while in Command mode.
@@ -70,6 +75,8 @@ pub struct EditorLayout {
     pub cell_width: f32,
     /// 1行、1列に満たないスクロール量。ペインごとに持ち、Gitビューは `None` にためる。
     pending_scroll: HashMap<Option<PaneId>, PendingScroll>,
+    /// サイドバーの、1行に満たない縦のスクロール量。
+    pending_tree_y: f32,
 }
 
 #[derive(Default)]
@@ -96,6 +103,8 @@ impl Default for EditorLayout {
         Self {
             last_viewport_bounds: None,
             editor_area: None,
+            file_tree_bounds: None,
+            status_path: None,
             panes: Vec::new(),
             command_line: None,
             picker_query: None,
@@ -105,6 +114,7 @@ impl Default for EditorLayout {
             line_height_px: editor.line_height,
             cell_width: DEFAULT_CELL_WIDTH_PX,
             pending_scroll: HashMap::new(),
+            pending_tree_y: 0.0,
         }
     }
 }
@@ -117,6 +127,9 @@ pub struct RenderedLine {
 }
 
 pub struct InputLine {
+    /// 入力欄の範囲。
+    pub bounds: Bounds<Pixels>,
+    /// 先頭の文字の左上。横スクロールした分だけ、入力欄の左端より左になる。
     pub text_origin: Point<Pixels>,
     pub line_height: Pixels,
     pub shaped: ShapedLine,
@@ -159,6 +172,7 @@ impl EditorLayout {
         self.line_height_px = line_height;
         self.cell_width = cell_width;
         self.pending_scroll.clear();
+        self.pending_tree_y = 0.0;
         true
     }
 
@@ -249,6 +263,11 @@ impl EditorLayout {
         consume_steps(&mut pending.x_px, delta_px, self.cell_width)
     }
 
+    /// [`Self::consume_scroll_px`] のファイルツリー版。
+    pub fn consume_tree_scroll_px(&mut self, delta_px: f32) -> isize {
+        consume_steps(&mut self.pending_tree_y, delta_px, self.line_height_px)
+    }
+
     /// Computes screen pixel bounds for a UTF-16 range (used to position the OS IME candidate popup).
     pub fn bounds_for_utf16_range(
         &self,
@@ -268,10 +287,10 @@ impl EditorLayout {
             let x = |column: usize| {
                 input.text_origin.x + input.shaped.x_for_index(input.prompt_len + column)
             };
-            return Some(candidate_bounds(
+            return Some(input_candidate_bounds(
+                input.bounds,
                 x(start_column),
                 x(end_column),
-                input.text_origin.y,
                 input.line_height,
             ));
         }
@@ -323,11 +342,25 @@ fn consume_steps(pending: &mut f32, delta_px: f32, step_px: f32) -> isize {
     steps as isize
 }
 
-fn candidate_bounds(x1: Pixels, x2: Pixels, top: Pixels, height: Pixels) -> Bounds<Pixels> {
-    Bounds::from_corners(
-        point(x1, top),
-        point(x2.max(x1 + MIN_CANDIDATE_WIDTH), top + height),
-    )
+/// 幅が `width` の入力欄で、文字列を左へ送る量。`cursor` と `preedit_end` は、文字列の先頭から
+/// カーソルと変換中の文字列の末尾までの距離。変換中の文字列が欄より長い場合は、カーソルを欄の
+/// 中に残す。
+pub fn input_scroll(width: Pixels, cursor: Pixels, preedit_end: Pixels) -> Pixels {
+    let needed = (cursor + INPUT_CURSOR_WIDTH).max(preedit_end) - width;
+    needed.max(px(0.0)).min(cursor)
+}
+
+/// 入力欄 `field` の外へ出る位置の候補ウィンドウは、欄の端に寄せる。
+fn input_candidate_bounds(
+    field: Bounds<Pixels>,
+    x1: Pixels,
+    x2: Pixels,
+    height: Pixels,
+) -> Bounds<Pixels> {
+    let width = MIN_CANDIDATE_WIDTH.min(field.size.width);
+    let left = x1.min(field.right() - width).max(field.left());
+    let right = x2.min(field.right()).max(left + width);
+    Bounds::from_corners(point(left, field.top()), point(right, field.top() + height))
 }
 
 #[cfg(test)]
@@ -347,6 +380,33 @@ mod tests {
             body,
             lines,
         }]);
+    }
+
+    #[test]
+    fn a_long_input_scrolls_to_keep_the_cursor_and_the_composition_visible() {
+        let width = px(100.0);
+        // 収まる場合は送らない。
+        assert_eq!(input_scroll(width, px(40.0), px(60.0)), px(0.0));
+        // 末尾のカーソルが欄の右端に収まる分だけ送る。
+        assert_eq!(input_scroll(width, px(250.0), px(250.0)), px(152.0));
+        // 変換中の文字列は、末尾まで欄に収める。
+        assert_eq!(input_scroll(width, px(250.0), px(280.0)), px(180.0));
+        // 変換中の文字列が欄より長ければ、カーソルを欄の左端に置く。
+        assert_eq!(input_scroll(width, px(250.0), px(500.0)), px(250.0));
+    }
+
+    #[test]
+    fn ime_candidates_for_an_input_stay_inside_its_field() {
+        let field = Bounds::new(point(px(10.0), px(50.0)), size(px(100.0), px(20.0)));
+        for (x1, x2) in [(-80.0, -40.0), (40.0, 60.0), (90.0, 400.0), (500.0, 600.0)] {
+            let candidate = input_candidate_bounds(field, px(x1), px(x2), px(20.0));
+            assert!(
+                candidate.left() >= field.left()
+                    && candidate.right() <= field.right()
+                    && candidate.size.width > px(0.0),
+                "{x1}..{x2}: {candidate:?}"
+            );
+        }
     }
 
     #[test]

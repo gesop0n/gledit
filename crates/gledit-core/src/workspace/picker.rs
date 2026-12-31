@@ -330,6 +330,7 @@ impl Workspace {
         self.cancel_command_line();
         self.vim.on_focus_lost();
         self.git.drop_pending();
+        self.file_tree.drop_pending();
         self.picker = Some(Picker::new(kind));
         match kind {
             Overlay::FilePicker => self.start_listing(),

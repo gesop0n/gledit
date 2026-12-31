@@ -152,6 +152,12 @@ pub enum FileIoError {
     ExternalConflict,
     /// 保存先を別の文書が開いている。
     OpenElsewhere,
+    /// 操作の対象が、リンクを解決するとワークスペースの外にある。
+    OutsideWorkspace,
+    /// 削除を確認した後に、対象の種類が変わった。
+    EntryChanged,
+    /// 削除や移動の対象に、未保存の内容がある文書がある。
+    UnsavedChanges,
 }
 
 impl fmt::Display for FileIoError {
@@ -164,6 +170,9 @@ impl fmt::Display for FileIoError {
                 write!(f, "file was modified externally on disk")
             }
             Self::OpenElsewhere => write!(f, "file is open in another document"),
+            Self::OutsideWorkspace => write!(f, "outside the workspace"),
+            Self::EntryChanged => write!(f, "the entry changed since it was listed"),
+            Self::UnsavedChanges => write!(f, "an open document has unsaved changes"),
         }
     }
 }

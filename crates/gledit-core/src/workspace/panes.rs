@@ -108,8 +108,13 @@ impl Workspace {
     }
 
     pub(super) fn move_to_pane(&mut self, direction: PaneDirection) {
-        if let Some(pane) = self.pane_tree.neighbor(self.active_pane, direction) {
-            self.focus_pane(pane);
+        match self.pane_tree.neighbor(self.active_pane, direction) {
+            Some(pane) => self.focus_pane(pane),
+            // サイドバーは、ペインの配置の左端の外側にある（ADR-0026）。
+            None if direction == PaneDirection::Left && self.is_file_tree_open() => {
+                self.focus_file_tree();
+            }
+            None => {}
         }
     }
 
@@ -129,7 +134,7 @@ impl Workspace {
 
     /// `:split` / `:vsplit [path]`。表示中のビューを複製したペインを作って移る。`path` の指定が
     /// あれば、新しいペインで開く。
-    pub(super) fn split_pane(&mut self, axis: SplitAxis, path: Option<&str>) {
+    pub(super) fn split_pane(&mut self, axis: SplitAxis, path: Option<&Path>) {
         self.leave_active_view();
         let source = self.active_pane;
         let original = self.active_view_id();
@@ -150,7 +155,7 @@ impl Workspace {
         self.pane_tree.split(source, axis, pane);
         self.active_pane = pane;
         if let Some(path) = path {
-            self.open_in_split(Path::new(path), view);
+            self.open_in_split(path, view);
         }
     }
 

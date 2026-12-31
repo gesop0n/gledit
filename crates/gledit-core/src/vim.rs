@@ -104,6 +104,10 @@ pub enum CommandLineKind {
     Ex,
     /// `/` / `?` の検索。
     Search(SearchDirection),
+    /// ファイルツリーで作るファイルかディレクトリの相対パス（ADR-0026）。
+    NewEntry,
+    /// ファイルツリーでリネームする先の名前（ADR-0026）。
+    Rename,
 }
 
 /// 操作の対象にするレジスタ。
@@ -487,6 +491,10 @@ pub enum EditorCommand {
     OpenBufferPicker,
     /// `<Space>g`。
     OpenGitView,
+    /// `<Space>e`。ファイルツリーを開くか、開いていればフォーカスを移す（ADR-0026）。
+    OpenFileTree,
+    /// ファイルツリーのコマンド欄の確定。
+    ConfirmFileTreeInput(String),
     /// `<Space>/`。
     OpenGrepPicker,
     /// `Ctrl+o`。移動履歴を1つ戻る。
@@ -862,6 +870,9 @@ impl VimState {
                         direction,
                         pattern: raw,
                     },
+                    CommandLineKind::NewEntry | CommandLineKind::Rename => {
+                        EditorCommand::ConfirmFileTreeInput(raw)
+                    }
                 })
             }
             KeyCode::Char(_) if !key.modifiers.ctrl && !key.modifiers.meta => {
@@ -974,7 +985,7 @@ impl VimState {
         VimOutcome::Command(EditorCommand::ApplyVisualOperator { operator, register })
     }
 
-    fn enter_command_line(&mut self, kind: CommandLineKind) {
+    pub(crate) fn enter_command_line(&mut self, kind: CommandLineKind) {
         self.pending.clear();
         self.command_buffer.clear();
         self.command_kind = kind;
@@ -990,6 +1001,7 @@ impl VimState {
             KeyCode::Char('f') => EditorCommand::OpenFilePicker,
             KeyCode::Char('b') => EditorCommand::OpenBufferPicker,
             KeyCode::Char('g') => EditorCommand::OpenGitView,
+            KeyCode::Char('e') => EditorCommand::OpenFileTree,
             KeyCode::Char('/') => EditorCommand::OpenGrepPicker,
             KeyCode::Char(' ') => EditorCommand::AlternateTab,
             _ => return VimOutcome::Ignored,

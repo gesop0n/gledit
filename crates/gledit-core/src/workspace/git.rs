@@ -152,7 +152,7 @@ impl Workspace {
     }
 
     pub(super) fn is_git_view_open(&self) -> bool {
-        self.pane_focus != PaneFocus::Editor
+        matches!(self.pane_focus, PaneFocus::GitChanges | PaneFocus::DiffView)
     }
 
     /// `<Space>g`。
@@ -162,6 +162,7 @@ impl Workspace {
         self.cancel_command_line();
         self.vim.on_focus_lost();
         self.git.drop_pending();
+        self.file_tree.drop_pending();
         self.pane_focus = PaneFocus::GitChanges;
         // 開き直す操作では、別のプロジェクトを開いた場合に備えてリポジトリを探し直す。
         let (root, fallback) = self.git_start_directories();

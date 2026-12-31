@@ -4,9 +4,10 @@ use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use super::{Workspace, absolute};
+use super::{PaneFocus, Workspace, absolute};
 use crate::effect::{LoadResult, RequestId, WorkspaceEffect};
 use crate::file_io::{FileFingerprint, FileFormat, FileIoError, FileMeta};
+use crate::file_operation::rebase;
 use crate::jump::{JumpDirection, JumpEntry, TargetPosition};
 use crate::pane::PaneId;
 use crate::selection::Selection;
@@ -201,7 +202,7 @@ impl Workspace {
         self.vim.mode() == VimMode::Normal
             && !self.vim.has_pending()
             && self.overlay().is_none()
-            && !self.is_git_view_open()
+            && self.pane_focus == PaneFocus::Editor
             && self.composition().is_none()
     }
 
@@ -342,6 +343,50 @@ impl Workspace {
         self.pending_open.take_if(|open| open.pane == pane);
     }
 
+    /// ファイルツリーで `from` を `to` へリネームしたか、削除した（`to` が `None`）ときに呼ぶ。
+    /// `from` とその配下を開く要求は、新しいパスに変更するか取り消す。
+    pub(super) fn move_pending_opens(&mut self, from: &Path, to: Option<&Path>) {
+        let under = |path: &Path| {
+            let rest = absolute(path).strip_prefix(from).ok()?.to_path_buf();
+            Some(rest)
+        };
+        let paths = &mut self.external_opens.paths;
+        match to {
+            Some(to) => {
+                for path in paths {
+                    if let Some(rest) = under(path) {
+                        *path = rebase(to, &rest);
+                    }
+                }
+            }
+            None => {
+                // 先頭を取り除く場合は、次のファイルをまだ要求していない状態にする。
+                if paths.front().is_some_and(|path| under(path).is_some()) {
+                    self.external_opens.requested = false;
+                }
+                paths.retain(|path| under(path).is_none());
+            }
+        }
+        let Some(open) = &mut self.pending_open else {
+            return;
+        };
+        if let Some(rest) = under(&open.path) {
+            match to {
+                Some(to) => open.path = rebase(to, &rest),
+                None => self.pending_open = None,
+            }
+        }
+    }
+
+    /// ディスクの名前を変えるか消す操作の後に呼ぶ。操作の前に読んだ内容を開かないように、読み込みを
+    /// 出し直す。別の表記で同じファイルを指す要求があるため、パスによらず出し直す。
+    pub(super) fn reissue_pending_open(&mut self) {
+        // 保存の完了を待つ要求は、完了した時点で出し直す。
+        if self.pending_open.as_ref().is_some_and(|open| !open.waiting) {
+            self.request_load();
+        }
+    }
+
     /// 読み込みを待っている移動履歴の開き直しを取り消す。
     pub(super) fn cancel_history_open(&mut self) {
         self.pending_open
@@ -370,6 +415,11 @@ impl Workspace {
             self.check_document(active);
         }
         self.open_resolved(path, position, None);
+        self.require_pending_file();
+    }
+
+    /// 読み込み中の要求を、ファイルがない場合に新しいファイルとして開かないものにする。
+    pub(super) fn require_pending_file(&mut self) {
         if let Some(open) = &mut self.pending_open {
             open.must_exist = true;
         }

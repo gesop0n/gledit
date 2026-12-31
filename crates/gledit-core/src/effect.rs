@@ -17,7 +17,8 @@ use crate::file_io::{
     ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, check_external_change,
     load_utf8_file, normalize_path, save_file_atomic,
 };
-use crate::file_walk::{FileListing, list_files};
+use crate::file_operation::{self, FileOperation, FileOperationResult, OpenPath};
+use crate::file_walk::{DirectoryListing, FileListing, list_files, read_directory};
 use crate::formatter::FormatterSpec;
 use crate::fuzzy::{Candidates, FuzzyMatcher};
 use crate::git::{FileDiff, GitDiffKind, GitStatus};
@@ -33,6 +34,10 @@ use crate::{DocumentId, DocumentRevision};
 /// 非同期要求の識別子。単調増加し、再利用しない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RequestId(pub u64);
+
+/// ファイルツリーで読み込むディレクトリの識別子。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DirectoryId(pub u64);
 
 /// 後から出した要求が前の要求を置き換える単位。呼び出し側は、同じスロットの古いタスクを
 /// 破棄してよい。
@@ -67,6 +72,8 @@ pub enum TaskSlot {
     LspSync(DocumentId),
     /// 言語サーバーへのリクエストの応答を待つ時間の計測。
     LspRequestTimeout,
+    /// ファイルツリーの1階層の読み込み。
+    ReadDirectory(DirectoryId),
 }
 
 #[derive(Debug)]
@@ -194,6 +201,23 @@ pub enum WorkspaceEffect {
         request: RequestId,
         path: PathBuf,
     },
+    /// ファイルツリーに表示するディレクトリ `path` の直下を読む（ADR-0026）。`show_hidden` でなければ、
+    /// 隠しファイルと、`root` から見たgitignoreの対象を除く。
+    ReadDirectory {
+        request: RequestId,
+        directory: DirectoryId,
+        root: PathBuf,
+        path: PathBuf,
+        show_hidden: bool,
+    },
+    /// ファイルツリーから指示されたファイル操作（ADR-0026）。呼び出し側は、最後まで実行する。
+    FileOperation {
+        request: RequestId,
+        operation: FileOperation,
+        workspace_root: PathBuf,
+        /// 削除や移動で失ってはならない内容と、上書きしてはならないファイル。
+        open_paths: Vec<OpenPath>,
+    },
     ReloadFile {
         request: RequestId,
         document: DocumentId,
@@ -231,6 +255,16 @@ pub type ConfigFileResult = Result<Option<String>, String>;
 
 #[derive(Debug)]
 pub enum WorkspaceEvent {
+    DirectoryLoaded {
+        request: RequestId,
+        path: PathBuf,
+        result: Result<DirectoryListing, FileIoError>,
+    },
+    FileOperationFinished {
+        request: RequestId,
+        operation: FileOperation,
+        result: FileOperationResult,
+    },
     ConfigLoaded {
         request: RequestId,
         result: ConfigFileResult,
@@ -356,12 +390,14 @@ impl WorkspaceEffect {
             | Self::ResolveLspRoot { request, .. }
             | Self::ScheduleLspSync { request, .. }
             | Self::ScheduleLspRequestTimeout { request }
+            | Self::ReadDirectory { request, .. }
+            | Self::FileOperation { request, .. }
             | Self::LoadConfig { request, .. } => Some(*request),
             Self::WriteClipboard(_) | Self::Lsp(_) => None,
         }
     }
 
-    /// 置き換えの単位。保存は最後まで実行する必要があるため `None` を返す。
+    /// 置き換えの単位。保存とファイル操作は最後まで実行する必要があるため `None` を返す。
     pub fn slot(&self) -> Option<TaskSlot> {
         match self {
             Self::ListFiles { .. } => Some(TaskSlot::FileIndex),
@@ -380,7 +416,11 @@ impl WorkspaceEffect {
             Self::ResolveLspRoot { document, .. } => Some(TaskSlot::LspRoot(*document)),
             Self::ScheduleLspSync { document, .. } => Some(TaskSlot::LspSync(*document)),
             Self::ScheduleLspRequestTimeout { .. } => Some(TaskSlot::LspRequestTimeout),
-            Self::SaveFile { .. } | Self::WriteClipboard(_) | Self::Lsp(_) => None,
+            Self::ReadDirectory { directory, .. } => Some(TaskSlot::ReadDirectory(*directory)),
+            Self::SaveFile { .. }
+            | Self::FileOperation { .. }
+            | Self::WriteClipboard(_)
+            | Self::Lsp(_) => None,
         }
     }
 
@@ -466,6 +506,27 @@ impl WorkspaceEffect {
             } => WorkspaceEvent::ProjectGrepped {
                 request,
                 result: grep_project(&root, &query, &overlays, limit, &cancel),
+            },
+            Self::ReadDirectory {
+                request,
+                root,
+                path,
+                show_hidden,
+                ..
+            } => WorkspaceEvent::DirectoryLoaded {
+                request,
+                result: read_directory(&root, &path, show_hidden),
+                path,
+            },
+            Self::FileOperation {
+                request,
+                operation,
+                workspace_root,
+                open_paths,
+            } => WorkspaceEvent::FileOperationFinished {
+                request,
+                result: file_operation::run(&operation, &workspace_root, &open_paths),
+                operation,
             },
             Self::LoadFile { request, path } => WorkspaceEvent::FileLoaded {
                 request,

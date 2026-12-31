@@ -13,6 +13,7 @@ mod open_request;
 mod pane_layout;
 mod picker;
 mod theme;
+mod tree_view;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -26,7 +27,7 @@ use gledit_core::{
     WorkspaceEffect, WorkspaceEvent, formatter_input, parse_launch_args,
 };
 use gpui::{
-    AnyElement, App, AsyncApp, Bounds, Canvas, ClipboardItem, Context, Div, Entity,
+    AnyElement, App, AsyncApp, Bounds, Canvas, ClipboardItem, ContentMask, Context, Div, Entity,
     EntityInputHandler, FocusHandle, Focusable, Font, Hsla, KeyBinding, KeyDownEvent, Pixels,
     QuitMode, ScrollEvent, ShapedLine, SharedString, Subscription, Task, TextRun, UTF16Selection,
     UnderlineStyle, Window, WindowBounds, WindowHandle, WindowOptions, actions, canvas, div, fill,
@@ -36,11 +37,14 @@ use gpui_platform::application;
 
 use crate::canvas::EditorCanvasElement;
 use crate::git_view::{GitViewElement, GitViewLayout};
-use crate::layout::{Capacity, DEFAULT_CAPACITY, EditorLayout, InputLine};
+use crate::layout::{
+    Capacity, DEFAULT_CAPACITY, EditorLayout, INPUT_CURSOR_WIDTH, InputLine, input_scroll,
+};
 use crate::lsp::LspHost;
 use crate::open_request::OpenRequest;
 use crate::pane_layout::{TAB_BAR_HEIGHT_PX, below_tab_bar, pane_frames};
 use crate::theme::Theme;
+use crate::tree_view::{FileTreeElement, fit_framed};
 
 // OS-level application shortcuts only (ADR-0006). All Vim grammar lives in `gledit-core`.
 actions!(gledit, [Quit, Save, CopySelection, Paste, OpenFilePicker]);
@@ -258,6 +262,8 @@ impl GleditAppView {
             // Gitビューを閉じた後の結果は、次に開いたときの表示に使う。
             TaskSlot::GitStatus | TaskSlot::GitDiff => true,
             TaskSlot::LoadConfig => true,
+            // 古い結果は、Workspaceが無視する。
+            TaskSlot::ReadDirectory(_) => true,
             // 取り消した要求の知らせは、Workspaceが無視する。
             TaskSlot::LspRequestTimeout => true,
             TaskSlot::DocumentDiff(document)
@@ -377,6 +383,14 @@ impl GleditAppView {
             WorkspaceEvent::LspSyncDue { .. } | WorkspaceEvent::LspRequestTimedOut { .. }
         ) {
             self.apply_background(window, cx, |this| this.workspace.handle_event(event));
+            return;
+        }
+        // サイドバーの一覧だけが変わる。本文でのIMEの変換を妨げないように、テキスト入力の
+        // 通知はしない。
+        if matches!(event, WorkspaceEvent::DirectoryLoaded { .. }) {
+            self.workspace.handle_event(event);
+            self.dispatch_effects(window, cx);
+            cx.notify();
             return;
         }
         self.workspace.handle_event(event);
@@ -562,6 +576,14 @@ impl GleditAppView {
         if self.workspace.overlay().is_some() {
             return;
         }
+        if self
+            .layout
+            .file_tree_bounds
+            .is_some_and(|bounds| bounds.contains(&event.position))
+        {
+            self.scroll_file_tree(event, cx);
+            return;
+        }
         // Gitビューは全画面のため、ペインを選ぶのは本文を表示している場合だけ。
         let target = if self.workspace.git_view().is_some() {
             None
@@ -586,6 +608,20 @@ impl GleditAppView {
         match target {
             Some(pane) => self.scroll_pane(pane, lines, columns),
             None => self.scroll_git_view(event.position.x, lines, columns),
+        }
+        cx.notify();
+    }
+
+    /// サイドバーを、フォーカスと選択を変えずにスクロールする（ADR-0006）。
+    fn scroll_file_tree(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let delta = event.delta.pixel_delta(self.layout.line_height());
+        let (x, y): (f32, f32) = (delta.x.into(), delta.y.into());
+        // 本文と同じく、大きい方の軸だけを使う。
+        if x.abs() > y.abs() {
+            self.workspace.scroll_file_tree_by(0, -x);
+        } else {
+            let rows = self.layout.consume_tree_scroll_px(-y);
+            self.workspace.scroll_file_tree_by(rows, 0.0);
         }
         cx.notify();
     }
@@ -821,6 +857,19 @@ impl Render for GleditAppView {
                 format!("Ln {}, Col {}  |  {eol_label}", pt.line + 1, disp_col.0 + 1),
             )
         });
+        if self.workspace.file_tree().is_some() {
+            let viewport_width: f32 = window.viewport_size().width.into();
+            self.workspace.set_file_tree_max_width(viewport_width / 2.0);
+        }
+        let tree = self.workspace.file_tree();
+        let tree_width = tree.as_ref().map(|tree| tree.width);
+        let confirm_delete = tree.as_ref().and_then(|tree| tree.confirm_delete.clone());
+        let tree_path = tree
+            .filter(|tree| tree.focused)
+            .and_then(|tree| tree.selected_path);
+        if tree_width.is_none() {
+            self.layout.file_tree_bounds = None;
+        }
         // 長いパスや警告で折り返したり右端の表示が押し出されたりしないように、収まらない分は
         // 切る。
         let single_line = |text: String| {
@@ -831,12 +880,19 @@ impl Render for GleditAppView {
                 .child(text)
                 .into_any_element()
         };
+        self.layout.status_path = None;
         let center = if mode == VimMode::Command {
             input_line_element(cx.entity(), InputField::CommandLine)
                 .flex_1()
+                .mr_3()
                 .into_any_element()
+        } else if let Some(path) = confirm_delete {
+            // 非同期の通知が届いても、次のキーが確認への返答であることを示し続ける。
+            fitted_path_element(cx.entity(), "Delete ", path, "? (y/N)").into_any_element()
         } else if let Some(msg) = self.workspace.status_message() {
             single_line(msg.to_string())
+        } else if let Some(path) = tree_path {
+            fitted_path_element(cx.entity(), "", path, "").into_any_element()
         } else {
             single_line(location)
         };
@@ -849,6 +905,10 @@ impl Render for GleditAppView {
             EditorCanvasElement { view: cx.entity() }.into_any_element()
         };
 
+        let sidebar = tree_width.map(|width| FileTreeElement {
+            view: cx.entity(),
+            width,
+        });
         let picker = self.picker_overlay(window, cx.entity());
 
         div()
@@ -872,7 +932,13 @@ impl Render for GleditAppView {
                     .flex_1()
                     .size_full()
                     .overflow_hidden()
-                    .child(content)
+                    .child(
+                        div()
+                            .flex()
+                            .size_full()
+                            .children(sidebar)
+                            .child(div().flex_1().min_w_0().h_full().child(content)),
+                    )
                     .children(picker),
             )
             .child(
@@ -951,6 +1017,8 @@ impl InputField {
                 CommandLineKind::Ex => ":",
                 CommandLineKind::Search(SearchDirection::Forward) => "/",
                 CommandLineKind::Search(SearchDirection::Backward) => "?",
+                CommandLineKind::NewEntry => "New: ",
+                CommandLineKind::Rename => "Rename: ",
             },
             Self::PickerQuery => "> ",
         }
@@ -960,7 +1028,7 @@ impl InputField {
 fn input_line_element(
     view: Entity<GleditAppView>,
     field: InputField,
-) -> Canvas<(ShapedLine, usize, usize)> {
+) -> Canvas<(ShapedLine, usize, usize, usize)> {
     let prepaint_view = view.clone();
     canvas(
         move |_bounds, window, cx| {
@@ -987,6 +1055,8 @@ fn input_line_element(
             };
             let text = format!("{prompt}{content}");
             let preedit = preedit.map(|r| prompt.len() + r.start..prompt.len() + r.end);
+            let cursor = prompt.len() + cursor;
+            let preedit_end = preedit.as_ref().map_or(cursor, |range| range.end);
             let runs = text_runs(text.len(), preedit, &view.layout.font, &view.theme);
             let shaped = window.text_system().shape_line(
                 SharedString::from(text),
@@ -994,29 +1064,37 @@ fn input_line_element(
                 &runs,
                 None,
             );
-            (shaped, prompt.len(), prompt.len() + cursor)
+            (shaped, prompt.len(), cursor, preedit_end)
         },
-        move |bounds, (shaped, prompt_len, cursor), window, cx| {
+        move |bounds, (shaped, prompt_len, cursor, preedit_end), window, cx| {
             let line_height = px(COMMAND_LINE_HEIGHT_PX);
-            if let Err(err) = shaped.paint(
-                bounds.origin,
-                line_height,
-                gpui::TextAlign::Left,
-                None,
-                window,
-                cx,
-            ) {
-                eprintln!("gle: input line paint error: {err:#}");
-            }
-            let x = bounds.left() + shaped.x_for_index(cursor);
+            let cursor_x = shaped.x_for_index(cursor);
+            let scroll = input_scroll(bounds.size.width, cursor_x, shaped.x_for_index(preedit_end));
+            let text_origin = point(bounds.left() - scroll, bounds.top());
             let cursor_color = view.read(cx).theme.cursor_color(CursorStyle::Bar);
-            window.paint_quad(fill(
-                Bounds::new(point(x, bounds.top()), size(px(2.0), line_height)),
-                cursor_color,
-            ));
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                if let Err(err) = shaped.paint(
+                    text_origin,
+                    line_height,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                ) {
+                    eprintln!("gle: input line paint error: {err:#}");
+                }
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(text_origin.x + cursor_x, bounds.top()),
+                        size(INPUT_CURSOR_WIDTH, line_height),
+                    ),
+                    cursor_color,
+                ));
+            });
             view.update(cx, |view, _| {
                 let line = InputLine {
-                    text_origin: bounds.origin,
+                    bounds,
+                    text_origin,
                     line_height,
                     shaped,
                     prompt_len,
@@ -1028,6 +1106,50 @@ fn input_line_element(
             });
         },
     )
+    .h(px(COMMAND_LINE_HEIGHT_PX))
+}
+
+/// 残りの幅に収まるようにパスの左側を省略して、ステータスバーに1行で描画する。
+fn fitted_path_element(
+    view: Entity<GleditAppView>,
+    prefix: &'static str,
+    path: String,
+    suffix: &'static str,
+) -> Canvas<ShapedLine> {
+    canvas(
+        move |bounds, window, _cx| {
+            let style = window.text_style();
+            let font_size = style.font_size.to_pixels(window.rem_size());
+            let shape = |text: String| {
+                let run = style.to_run(text.len());
+                window
+                    .text_system()
+                    .shape_line(SharedString::from(text), font_size, &[run], None)
+            };
+            let text = fit_framed(prefix, &path, suffix, |text| {
+                shape(text.to_string()).width() <= bounds.size.width
+            });
+            shape(text)
+        },
+        move |bounds, shaped, window, cx| {
+            if let Err(err) = shaped.paint(
+                bounds.origin,
+                px(COMMAND_LINE_HEIGHT_PX),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            ) {
+                eprintln!("gle: status path paint error: {err:#}");
+            }
+            view.update(cx, |view, _| {
+                view.layout.status_path = Some(shaped.text.to_string());
+            });
+        },
+    )
+    .flex_1()
+    // 省略が必要な幅でも、右端の行と列の表示に接しないようにする。
+    .mr_3()
     .h(px(COMMAND_LINE_HEIGHT_PX))
 }
 
@@ -1257,7 +1379,7 @@ fn gpui_key_to_core(event: &KeyDownEvent) -> Option<KeyEvent> {
 fn initial_workspace_from_cli() -> Workspace {
     match parse_launch_args(std::env::args().skip(1)) {
         LaunchTarget::Empty => Workspace::new(),
-        // Opening a directory lands on an empty scratch buffer until a file tree exists.
+        // ディレクトリを指定した場合は、空の無名バッファを表示する。
         LaunchTarget::Directory(dir) => {
             Workspace::new_in_directory(&std::fs::canonicalize(&dir).unwrap_or(dir))
         }

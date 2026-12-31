@@ -147,6 +147,8 @@ impl Editor<'_> {
             | EditorCommand::OpenFilePicker
             | EditorCommand::OpenBufferPicker
             | EditorCommand::OpenGitView
+            | EditorCommand::OpenFileTree
+            | EditorCommand::ConfirmFileTreeInput(_)
             | EditorCommand::OpenGrepPicker
             | EditorCommand::JumpBack
             | EditorCommand::JumpForward

@@ -222,7 +222,8 @@ impl Theme {
     /// ステータスバーの、Gitビューのペインの文言と背景色。
     pub fn pane_badge(&self, focus: PaneFocus) -> Option<(&'static str, Rgba)> {
         match focus {
-            PaneFocus::Editor => None,
+            // Gitビュー以外は、Vimのモードを表示する。
+            PaneFocus::Editor | PaneFocus::FileTree => None,
             PaneFocus::GitChanges => Some(("GIT", self.color(ThemeColor::PaneGitChanges))),
             PaneFocus::DiffView => Some(("DIFF", self.color(ThemeColor::PaneDiffView))),
         }

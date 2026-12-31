@@ -7,6 +7,8 @@ pub mod display;
 mod editor;
 pub mod effect;
 pub mod file_io;
+mod file_operation;
+mod file_tree;
 mod file_walk;
 pub mod formatter;
 mod fuzzy;
@@ -43,13 +45,15 @@ pub use config::{
 };
 pub use display::{DisplayCell, DisplayLine, fit_path};
 pub use effect::{
-    ConfigFileResult, LoadResult, RequestId, TaskSlot, WorkspaceEffect, WorkspaceEvent,
+    ConfigFileResult, DirectoryId, LoadResult, RequestId, TaskSlot, WorkspaceEffect, WorkspaceEvent,
 };
 pub use file_io::{
     ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, FinalNewline, LineEnding,
     check_external_change, load_utf8_file, save_file_atomic,
 };
-pub use file_walk::FileListing;
+pub use file_operation::{EntryKind, FileOperation, FileOperationResult, OpenPath, Renamed};
+pub use file_tree::{FileTreeRow, FileTreeRowKind};
+pub use file_walk::{DirectoryEntry, DirectoryEntryKind, DirectoryListing, FileListing};
 pub use formatter::{FormatterSpec, formatter_input};
 pub use fuzzy::Candidates;
 pub use git::{
@@ -83,8 +87,9 @@ pub use vim::{
 };
 pub use virtual_text::{Replacement, VirtualText, utf16_offset_to_str_byte};
 pub use workspace::{
-    FILE_LIMIT, Focus, GitViewState, Overlay, PaneFocus, PickerRow, PickerState, TabSummary,
-    Workspace,
+    FILE_LIMIT, FILE_TREE_DEFAULT_WIDTH, FILE_TREE_INDENT, FILE_TREE_MARKER_COLUMNS,
+    FILE_TREE_MIN_WIDTH, FILE_TREE_PADDING, FILE_TREE_WIDTH_STEP, FileTreeView, Focus,
+    GitViewState, Overlay, PaneFocus, PickerRow, PickerState, TabSummary, Workspace,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

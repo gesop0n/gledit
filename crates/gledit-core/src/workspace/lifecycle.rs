@@ -7,6 +7,8 @@ use super::{DiskState, Workspace};
 use crate::{DocumentId, DocumentRevision, ViewId};
 
 const QUITTING_AFTER_SAVE: &str = "Quitting after the save finishes (:qa! again to quit now)";
+const QUITTING_AFTER_FILE_OPERATION: &str =
+    "Quitting after the file operation finishes (:qa! again to quit now)";
 pub(super) const QUIT_CANCELED: &str = "Quit canceled";
 const DELETED_CLOSE_REFUSAL: &str = "File deleted on disk (:w! to recreate, add ! to close)";
 
@@ -38,18 +40,21 @@ pub(super) enum Loss {
 pub(super) enum Quit {
     #[default]
     No,
-    /// 実行中の保存が終わってから終了する。
-    AfterSaves,
+    /// 実行中の保存とファイル操作が終わってから終了する。
+    AfterWrites,
     Now,
 }
 
 impl Workspace {
-    /// Returns whether the app may quit (`Cmd+Q`, closing the window). With unsaved changes or a
-    /// running save it refuses and explains why in the status message.
+    /// Returns whether the app may quit (`Cmd+Q`, closing the window). With unsaved changes, a
+    /// running save or a running file operation it refuses and explains why in the status
+    /// message.
     pub fn request_quit(&mut self) -> bool {
         let mut refused_for = None;
         let message = if !self.saves_in_flight.is_empty() {
             "Save in progress; quit after it finishes".to_string()
+        } else if !self.file_operations.is_empty() {
+            "File operation in progress; quit after it finishes".to_string()
         } else if let Some(document) = self.first_deleted_document() {
             // 削除されたファイルの内容はバッファにしか残っていないため、未編集でも終了しない。
             refused_for = Some(document);
@@ -293,10 +298,10 @@ impl Workspace {
         }
     }
 
-    /// 保存に失敗したときは、その保存を待っていた終了を取り消す。
+    /// 保存かファイル操作に失敗したときは、その完了を待っていた終了を取り消す。
     pub(super) fn cancel_pending_quit(&mut self) {
         self.quit_after_save = None;
-        if self.quit == Quit::AfterSaves {
+        if self.quit == Quit::AfterWrites {
             self.quit = Quit::No;
         }
     }
@@ -307,10 +312,10 @@ impl Workspace {
         self.cancel_pending_quit();
     }
 
-    /// 強制終了が保存の完了を待っている間に利用者が別の操作を始めた場合は、その後の入力を
+    /// 強制終了が保存やファイル操作の完了を待っている間に利用者が別の操作を始めた場合は、その後の入力を
     /// 失わないように終了を取り消す。取り消した場合は `true` を返す。
     pub(super) fn cancel_waiting_quit(&mut self) -> bool {
-        if self.quit != Quit::AfterSaves {
+        if self.quit != Quit::AfterWrites {
             return false;
         }
         self.quit = Quit::No;
@@ -318,12 +323,22 @@ impl Workspace {
         true
     }
 
-    /// 終了する。実行中の保存がある場合は完了を待ち、待っている間にもう一度呼ばれると
-    /// すぐに終了する。
+    /// 途中で終了すると、ファイルが半端な状態で残る処理を実行しているか。
+    pub(super) fn is_writing(&self) -> bool {
+        !self.saves_in_flight.is_empty() || !self.file_operations.is_empty()
+    }
+
+    /// 終了する。実行中の保存やファイル操作がある場合は完了を待ち、待っている間にもう一度
+    /// 呼ばれるとすぐに終了する。
     fn quit_when_saved(&mut self) {
-        if self.quit == Quit::No && !self.saves_in_flight.is_empty() {
-            self.status_message = Some(QUITTING_AFTER_SAVE.to_string());
-            self.quit = Quit::AfterSaves;
+        if self.quit == Quit::No && self.is_writing() {
+            let message = if self.saves_in_flight.is_empty() {
+                QUITTING_AFTER_FILE_OPERATION
+            } else {
+                QUITTING_AFTER_SAVE
+            };
+            self.status_message = Some(message.to_string());
+            self.quit = Quit::AfterWrites;
         } else {
             self.quit = Quit::Now;
         }

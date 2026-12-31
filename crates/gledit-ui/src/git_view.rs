@@ -535,7 +535,7 @@ fn placeholder(state: &GitViewState) -> Option<String> {
 }
 
 /// ファイル名に含まれうる改行などの制御文字は、整形できないため置き換える。
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     text.replace(|ch: char| ch.is_control() && ch != '\t', "\u{fffd}")
 }
 

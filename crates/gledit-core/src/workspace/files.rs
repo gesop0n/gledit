@@ -7,6 +7,7 @@ use super::lsp::LspSave;
 use super::{DiskState, Workspace, absolute};
 use crate::effect::{LoadResult, RequestId, WorkspaceEffect, WorkspaceEvent};
 use crate::file_io::{ExternalChange, FileFormat, FileIoError, FileMeta};
+use crate::file_operation::OpenPath;
 use crate::history::HistoryNodeId;
 use crate::selection::Selection;
 use crate::vim::VimMode;
@@ -89,6 +90,26 @@ impl SaveTarget {
     /// 別の表記で同じファイルを指しているかもしれない。
     pub(super) fn may_write(&self, path: &Path, canonical_path: &Path) -> bool {
         self.canonical.is_none() || self.is(path) || self.is(canonical_path)
+    }
+
+    /// `directory` かその配下への書き込みだと分かるか。
+    pub(super) fn is_under(&self, directory: &Path, canonical: Option<&Path>) -> bool {
+        absolute(&self.path).starts_with(directory)
+            || self
+                .canonical
+                .as_ref()
+                .zip(canonical)
+                .is_some_and(|(own, canonical)| own.starts_with(canonical))
+    }
+
+    /// ファイル操作の実行時に照合する書き込み先。
+    pub(super) fn open_path(&self) -> OpenPath {
+        let path = absolute(&self.path);
+        OpenPath {
+            canonical_path: self.canonical.clone().unwrap_or_else(|| path.clone()),
+            path,
+            unsaved: true,
+        }
     }
 
     fn overlaps(&self, other: &Self) -> bool {
@@ -461,6 +482,19 @@ impl Workspace {
                 self.on_git_diff_loaded(request, result);
                 return;
             }
+            WorkspaceEvent::DirectoryLoaded {
+                request,
+                path,
+                result,
+            } => {
+                self.on_directory_loaded(request, &path, result);
+                return;
+            }
+            WorkspaceEvent::FileOperationFinished {
+                request,
+                operation,
+                result,
+            } => self.on_file_operation_finished(request, &operation, result),
             WorkspaceEvent::DocumentDiffLoaded {
                 request,
                 document,
@@ -508,6 +542,9 @@ impl Workspace {
                 target_exists,
             } => {
                 self.saves_in_flight.remove(&request);
+                if result.is_ok() {
+                    self.refresh_tree_for_saved_file(&path);
+                }
                 let save = self
                     .documents
                     .get_mut(&document)

@@ -5,6 +5,7 @@
 
 mod config;
 mod definition;
+mod file_tree;
 mod files;
 mod focus;
 mod format;
@@ -34,6 +35,8 @@ mod definition_tests;
 mod editing_tests;
 #[cfg(test)]
 mod external_open_tests;
+#[cfg(test)]
+mod file_tree_tests;
 #[cfg(test)]
 mod focus_tests;
 #[cfg(test)]
@@ -69,7 +72,7 @@ mod syntax_tests;
 #[cfg(test)]
 mod tab_tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -95,6 +98,7 @@ use crate::{DisplayColumn, Document, DocumentId, EditorView, ViewId};
 
 use config::Settings;
 use definition::PendingDefinition;
+use file_tree::FileTreeState;
 use files::{DiskStatus, InFlightSave, PendingReload, SaveKind, SaveRequest, SaveTarget};
 use git::GitState;
 use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
@@ -106,6 +110,10 @@ use render::ComposedLine;
 use search::SearchState;
 use syntax::ParseRequest;
 
+pub use file_tree::{
+    FILE_TREE_DEFAULT_WIDTH, FILE_TREE_INDENT, FILE_TREE_MARKER_COLUMNS, FILE_TREE_MIN_WIDTH,
+    FILE_TREE_PADDING, FILE_TREE_WIDTH_STEP, FileTreeView,
+};
 pub use focus::{Focus, Overlay, PaneFocus};
 pub use git::GitViewState;
 pub use picker::{FILE_LIMIT, PickerRow, PickerState};
@@ -244,8 +252,9 @@ pub struct Workspace {
     pane_focus: PaneFocus,
     picker: Option<Picker>,
     git: GitState,
+    file_tree: FileTreeState,
     lsp: LspState,
-    /// Directory given on the command line, kept until there is a file tree to open it in.
+    /// コマンドラインで指定されたディレクトリ。
     working_directory: Option<PathBuf>,
     /// 起動引数で指定されたファイルの親ディレクトリ。
     launch_file_directory: Option<PathBuf>,
@@ -263,6 +272,8 @@ pub struct Workspace {
     definition: Option<PendingDefinition>,
     /// 実行中の保存。タブを閉じた文書の保存も、終わるまで残る。
     saves_in_flight: HashMap<RequestId, SaveTarget>,
+    /// 実行中のファイル操作。
+    file_operations: HashSet<RequestId>,
     /// `:wqa` の実行中だけ値を持つ。
     quit_after_save: Option<QuitAfterSave>,
     effects: Vec<WorkspaceEffect>,
@@ -307,6 +318,7 @@ impl Workspace {
             pane_focus: PaneFocus::default(),
             picker: None,
             git: GitState::default(),
+            file_tree: FileTreeState::default(),
             lsp: LspState::default(),
             working_directory: None,
             launch_file_directory: None,
@@ -320,6 +332,7 @@ impl Workspace {
             pending_goto: None,
             definition: None,
             saves_in_flight: HashMap::new(),
+            file_operations: HashSet::new(),
             quit_after_save: None,
             effects: Vec::new(),
             next_document_id: 2,
@@ -429,12 +442,12 @@ impl Workspace {
         Some(self.documents[&document].indent.width())
     }
 
-    /// 呼び出し側がプロセスを終了してよいか。強制終了でも、実行中の保存が終わるまでは
-    /// `false` を返す。
+    /// 呼び出し側がプロセスを終了してよいか。強制終了でも、実行中の保存とファイル操作が
+    /// 終わるまでは `false` を返す。
     pub fn should_quit(&self) -> bool {
         match self.quit {
             Quit::No => false,
-            Quit::AfterSaves => self.saves_in_flight.is_empty(),
+            Quit::AfterWrites => !self.is_writing(),
             Quit::Now => true,
         }
     }
@@ -443,6 +456,8 @@ impl Workspace {
     pub fn take_effects(&mut self) -> Vec<WorkspaceEffect> {
         // 前の読み込みがどの経路で終わっても、ここで次のファイルへ進む。
         self.start_external_open();
+        // OSから開いたディレクトリなどでルートが変わった場合は、ここでツリーを作り直す。
+        self.sync_file_tree();
         // IMEの変換の終了など、どの操作で条件がそろっても、ここで保留中の確認を始める。
         self.start_pending_checks();
         // 編集、再読み込み、タブの切り替えのどれで表示中の本文が変わっても、ここで検索し直す。
@@ -494,6 +509,7 @@ impl Workspace {
     pub fn on_focus_lost(&mut self) {
         self.vim.on_focus_lost();
         self.git.drop_pending();
+        self.file_tree.drop_pending();
     }
 
     /// Scrolls the viewport without moving the cursor (ADR-0006).
@@ -663,8 +679,13 @@ impl Workspace {
         if self.picker.is_some() {
             return self.handle_picker_key(key);
         }
-        if self.is_git_view_open() && self.vim.mode() != VimMode::Command {
-            return self.handle_git_key(key);
+        if self.vim.mode() != VimMode::Command {
+            if self.is_git_view_open() {
+                return self.handle_git_key(key);
+            }
+            if self.pane_focus == PaneFocus::FileTree {
+                return self.handle_file_tree_key(key);
+            }
         }
         // 利用者が本文を操作した後は、再読み込みで行を指定し直さない。
         self.pending_goto = None;
@@ -758,6 +779,11 @@ impl Workspace {
             EditorCommand::OpenFilePicker => self.open_picker(Overlay::FilePicker),
             EditorCommand::OpenBufferPicker => self.open_picker(Overlay::BufferPicker),
             EditorCommand::OpenGitView => self.open_git_view(),
+            EditorCommand::OpenFileTree => self.open_file_tree(),
+            EditorCommand::ConfirmFileTreeInput(text) => {
+                self.command_composition = None;
+                self.confirm_file_tree_input(&text);
+            }
             EditorCommand::OpenGrepPicker => self.open_picker(Overlay::GrepPicker),
             EditorCommand::NextTab { index: None } => self.cycle_tabs(1),
             EditorCommand::NextTab { index: Some(index) } => self.go_to_tab(index),
@@ -795,7 +821,9 @@ impl Workspace {
             ExCommand::Quit { force } => self.quit_tab(force),
             ExCommand::QuitAll { force } => self.quit_all(force),
             ExCommand::CloseTab { force } => self.close_tab(force),
-            ExCommand::Split { axis, path } => self.split_pane(axis, path.as_deref()),
+            ExCommand::Split { axis, path } => {
+                self.split_pane(axis, path.as_deref().map(Path::new))
+            }
             ExCommand::Only { force } => self.close_other_panes(force),
             ExCommand::WriteAndQuit { force, path } => self.write_and_close(path.as_deref(), force),
             ExCommand::WriteAllAndQuit { force } => self.write_all_and_quit(force),
