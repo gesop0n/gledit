@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use tree_sitter::Tree;
+
 use crate::buffer::TextSnapshot;
 use crate::file_io::{
     ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, check_external_change,
@@ -17,8 +19,10 @@ use crate::file_io::{
 use crate::file_walk::{FileListing, list_files};
 use crate::formatter::FormatterSpec;
 use crate::fuzzy::{Candidates, FuzzyMatcher};
+use crate::language::{LanguageDefinition, LanguageId};
 use crate::position::ByteOffset;
 use crate::search::{SearchMatches, SearchQuery, find_matches};
+use crate::syntax;
 use crate::{DocumentId, DocumentRevision};
 
 /// 非同期要求の識別子。単調増加し、再利用しない。
@@ -40,6 +44,8 @@ pub enum TaskSlot {
     DocumentSearch,
     /// 外部フォーマッタでの整形。
     Format(DocumentId),
+    /// 構文解析。
+    SyntaxParse(DocumentId),
 }
 
 #[derive(Debug)]
@@ -81,6 +87,20 @@ pub enum WorkspaceEffect {
         revision: DocumentRevision,
         snapshot: TextSnapshot,
         formatter: FormatterSpec,
+    },
+    /// 本文を解析して、構文ハイライトに使う構文木を作る（ADR-0015）。
+    ParseSyntax {
+        request: RequestId,
+        document: DocumentId,
+        revision: DocumentRevision,
+        language: Arc<LanguageDefinition>,
+        snapshot: TextSnapshot,
+        /// 前回の構文木に、本文へ適用した編集を反映したもの。`None` は全体を解析する。
+        old_tree: Option<Tree>,
+        /// 連続する編集に追従する要求。呼び出し側は、短く待ってから実行してよい。
+        debounce: bool,
+        /// Workspaceが結果を使わなくなると `true` にする。
+        cancel: Arc<AtomicBool>,
     },
     /// システムクリップボードへの書き込み。呼び出し側はすぐに実行する。結果のイベントはない。
     WriteClipboard(String),
@@ -138,6 +158,14 @@ pub enum WorkspaceEvent {
         revision: DocumentRevision,
         matches: SearchMatches,
     },
+    SyntaxParsed {
+        request: RequestId,
+        document: DocumentId,
+        /// 解析した本文のバージョン。
+        revision: DocumentRevision,
+        language: LanguageId,
+        tree: Tree,
+    },
     DocumentFormatted {
         request: RequestId,
         document: DocumentId,
@@ -189,7 +217,8 @@ impl WorkspaceEffect {
             | Self::ReloadFile { request, .. }
             | Self::CheckExternalChange { request, .. }
             | Self::SaveFile { request, .. }
-            | Self::FormatDocument { request, .. } => Some(*request),
+            | Self::FormatDocument { request, .. }
+            | Self::ParseSyntax { request, .. } => Some(*request),
             Self::WriteClipboard(_) => None,
         }
     }
@@ -204,16 +233,33 @@ impl WorkspaceEffect {
             Self::ReloadFile { document, .. } => Some(TaskSlot::Reload(*document)),
             Self::CheckExternalChange { document, .. } => Some(TaskSlot::ExternalCheck(*document)),
             Self::FormatDocument { document, .. } => Some(TaskSlot::Format(*document)),
+            Self::ParseSyntax { document, .. } => Some(TaskSlot::SyntaxParse(*document)),
             Self::SaveFile { .. } | Self::WriteClipboard(_) => None,
         }
     }
 
-    /// ファイルI/O、絞り込み、検索を実行して結果を返す。時間がかかるため、UIスレッドの外で
-    /// 呼ぶ。[`Self::WriteClipboard`] と [`Self::FormatDocument`] は呼び出し側が実行するため、
-    /// `None` を返す。
+    /// ファイルI/O、絞り込み、検索、構文解析を実行して結果を返す。時間がかかるため、UIスレッドの
+    /// 外で呼ぶ。[`Self::WriteClipboard`] と [`Self::FormatDocument`] は呼び出し側が実行するため、
+    /// `None` を返す。打ち切られた構文解析も `None` を返す。
     pub fn run(self) -> Option<WorkspaceEvent> {
         let event = match self {
             Self::WriteClipboard(_) | Self::FormatDocument { .. } => return None,
+            Self::ParseSyntax {
+                request,
+                document,
+                revision,
+                language,
+                snapshot,
+                old_tree,
+                cancel,
+                ..
+            } => WorkspaceEvent::SyntaxParsed {
+                request,
+                document,
+                revision,
+                language: language.id().clone(),
+                tree: syntax::parse(&language, &snapshot, old_tree.as_ref(), &cancel)?,
+            },
             Self::SearchDocument {
                 request,
                 document,

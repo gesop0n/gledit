@@ -9,15 +9,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gledit_core::{BackgroundKind, ByteOffset, DisplayColumn, VimMode, Workspace};
+use gledit_core::{
+    BackgroundKind, ByteOffset, DisplayColumn, TextStyleKind, TokenKind, VimMode, Workspace,
+};
 use gpui::{
     App, AppContext as _, ClipboardItem, Entity, EntityInputHandler, HeadlessAppContext,
-    KeyBinding, KeyDownEvent, Keystroke, Modifiers, PlatformInput, ScrollDelta, ScrollEvent,
+    KeyBinding, KeyDownEvent, Keystroke, Modifiers, PlatformInput, Rgba, ScrollDelta, ScrollEvent,
     ScrollSource, TouchPhase, WindowHandle, point, px, size,
 };
 
-use crate::layout::gutter_width;
-use crate::{CopySelection, GleditAppView, OpenFilePicker, Paste, Quit, Save};
+use crate::layout::{LINE_HEIGHT_PX, gutter_width};
+use crate::{CopySelection, GleditAppView, OpenFilePicker, Paste, Quit, Save, theme};
 
 struct E2eHarness {
     cx: HeadlessAppContext,
@@ -194,6 +196,60 @@ impl E2eHarness {
         raw[index..index + 4].try_into().expect("RGBA pixel")
     }
 
+    /// `line` 行目で最初に現れる `needle` の、表示列の範囲と見た目。
+    fn token(&self, line: usize, needle: &str) -> (Range<usize>, TextStyleKind) {
+        self.cx.read_entity(&self.view, |view, _| {
+            let visible = view.workspace.visible_lines(line..line + 1).remove(0);
+            let text = visible.display.text();
+            let start = text.find(needle).expect("needle in line");
+            let style = visible
+                .style_spans
+                .iter()
+                .find(|span| span.range.contains(&start))
+                .expect("styled span")
+                .style;
+            let columns =
+                visible.display.column_of(start)..visible.display.column_of(start + needle.len());
+            (columns, style)
+        })
+    }
+
+    /// 撮影した画像の、`line` 行目の表示列 `columns` に、`color` に近い画素があるか。
+    fn paints_color(
+        &self,
+        image: &(u32, u32, Vec<u8>),
+        line: usize,
+        columns: Range<usize>,
+        color: Rgba,
+    ) -> bool {
+        let (left, right, top) = self.cx.read_entity(&self.view, |view, _| {
+            let rendered = view
+                .layout
+                .visible_lines
+                .iter()
+                .find(|rendered| rendered.line_index == line)
+                .expect("rendered line");
+            let x =
+                |column| -> f32 { (rendered.text_origin.x + view.layout.column_x(column)).into() };
+            let top: f32 = rendered.text_origin.y.into();
+            (x(columns.start), x(columns.end), top)
+        });
+        let (image_width, _, raw) = image;
+        let image_width = *image_width as usize;
+        let scale = image_width as f32 / self.width;
+        let pixels = |from: f32, to: f32| (from * scale) as usize..(to * scale) as usize;
+        let target = [color.r, color.g, color.b].map(|channel| (channel * 255.0).round() as i32);
+        pixels(top, top + LINE_HEIGHT_PX).any(|y| {
+            pixels(left, right).any(|x| {
+                let at = (y * image_width + x) * 4;
+                raw[at..at + 3]
+                    .iter()
+                    .zip(target)
+                    .all(|(&channel, target)| (i32::from(channel) - target).abs() <= 24)
+            })
+        })
+    }
+
     fn scroll_pixels(&mut self, dx: f32, dy: f32) {
         let event = PlatformInput::Scroll(ScrollEvent {
             position: point(px(200.0), px(120.0)),
@@ -230,7 +286,7 @@ impl E2eHarness {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 9] = [
+    let cases: [(&str, fn()); 10] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -261,6 +317,7 @@ pub fn run_all() {
             "e2e_go_indent_and_matching_bracket",
             e2e_go_indent_and_matching_bracket,
         ),
+        ("e2e_syntax_highlighting", e2e_syntax_highlighting),
     ];
 
     for (name, case) in cases {
@@ -592,6 +649,66 @@ fn e2e_go_indent_and_matching_bracket() {
     assert!(
         status == "Formatted" || status == "gofmt not found in PATH",
         "{status}"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn e2e_syntax_highlighting() {
+    let temp = std::env::temp_dir().join(format!("gledit_e2e_syntax_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).expect("create temp project");
+    let path = temp.join("main.go");
+    std::fs::write(
+        &path,
+        "package main\n\n// 合計を表示する。\nfunc total(values []int) string {\n\tsum := 42\n\treturn \"total\"\n}\n",
+    )
+    .expect("write main.go");
+
+    let mut workspace = Workspace::new();
+    workspace.open_path(&path, None, None);
+    let mut harness = E2eHarness::open(workspace, 640.0, 300.0);
+    let image = harness.capture("10_syntax_highlighting");
+
+    for (line, needle, kind) in [
+        (0, "package", TokenKind::Keyword),
+        (2, "合計を表示する。", TokenKind::Comment),
+        (3, "func", TokenKind::Keyword),
+        (3, "total", TokenKind::Function),
+        (3, "string", TokenKind::Type),
+        (4, "42", TokenKind::Number),
+        (5, "return", TokenKind::Keyword),
+        (5, "\"total\"", TokenKind::String),
+    ] {
+        let style = TextStyleKind::Syntax(kind);
+        let (columns, actual) = harness.token(line, needle);
+        assert_eq!(actual, style, "line {line}: {needle}");
+        assert!(
+            harness.paints_color(&image, line, columns, theme::text_color(style)),
+            "line {line}: {needle} is not painted in its color"
+        );
+    }
+    let (columns, _) = harness.token(4, "sum");
+    assert!(!harness.paints_color(
+        &image,
+        4,
+        columns,
+        theme::text_color(TextStyleKind::Syntax(TokenKind::Keyword))
+    ));
+
+    // 入力後の解析はデバウンスするため、時計を進める。
+    harness.press_key("g", Some("G"), Modifiers::shift());
+    harness.press_key("o", Some("o"), Modifiers::none());
+    harness.type_text("func two() {}");
+    harness.cx.advance_clock(Duration::from_millis(50));
+    harness.settle();
+    assert_eq!(
+        harness.token(7, "func").1,
+        TextStyleKind::Syntax(TokenKind::Keyword)
+    );
+    assert_eq!(
+        harness.token(7, "two").1,
+        TextStyleKind::Syntax(TokenKind::Function)
     );
 
     let _ = std::fs::remove_dir_all(&temp);

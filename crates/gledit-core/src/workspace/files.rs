@@ -392,6 +392,16 @@ impl Workspace {
                 // タブやディスクの状態は変わらない。
                 return;
             }
+            WorkspaceEvent::SyntaxParsed {
+                request,
+                document,
+                revision,
+                language,
+                tree,
+            } => {
+                self.on_syntax_parsed(request, document, revision, &language, tree);
+                return;
+            }
             WorkspaceEvent::DocumentFormatted {
                 request,
                 document,
@@ -542,6 +552,8 @@ impl Workspace {
             .get_mut(&document)
             .expect("the document is open");
         entry.document.reload_from_text(text);
+        // 再読み込みした本文は、待たずに全体を解析し直す。
+        entry.parse = None;
         entry.file = Some(file);
         entry.disk = DiskState::InSync;
 

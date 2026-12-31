@@ -10,12 +10,14 @@ pub mod formatter;
 mod fuzzy;
 pub mod history;
 mod indent;
+pub mod language;
 mod pair;
 pub mod position;
 mod register;
 pub mod render;
 pub mod search;
 pub mod selection;
+mod syntax;
 pub mod vim;
 pub mod virtual_text;
 mod word;
@@ -34,6 +36,7 @@ pub use file_walk::FileListing;
 pub use formatter::{FormatterSpec, formatter_input};
 pub use fuzzy::Candidates;
 pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};
+pub use language::{HighlightQuery, LanguageDefinition, LanguageId, LanguageRegistry};
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
 pub use render::{
     BackgroundHighlight, BackgroundKind, CursorDraw, CursorStyle, Decorations, DiagnosticUnderline,
@@ -86,6 +89,8 @@ pub struct Document {
     history: EditHistory,
     revision: DocumentRevision,
     saved_node: HistoryNodeId,
+    /// 最新の構文木。編集のたびに位置を追従させる（ADR-0015）。
+    syntax_tree: Option<tree_sitter::Tree>,
 }
 
 impl Document {
@@ -102,6 +107,7 @@ impl Document {
             history,
             revision: DocumentRevision::default(),
             saved_node,
+            syntax_tree: None,
         }
     }
 
@@ -177,6 +183,31 @@ impl Document {
         self.history.reset();
         self.saved_node = self.history.current_node();
         self.revision = self.revision.next();
+        self.syntax_tree = None;
+    }
+
+    pub(crate) fn syntax_tree(&self) -> Option<&tree_sitter::Tree> {
+        self.syntax_tree.as_ref()
+    }
+
+    /// `tree` は、現在の本文を解析した構文木。
+    pub(crate) fn set_syntax_tree(&mut self, tree: Option<tree_sitter::Tree>) {
+        self.syntax_tree = tree;
+    }
+
+    /// 本文を置き換え、構文木があれば同じ編集を反映する。
+    fn replace_text(&mut self, edit: TextEdit) -> AppliedEdit {
+        let Some(tree) = &mut self.syntax_tree else {
+            return history::apply_text_edit(&mut self.buffer, edit);
+        };
+        let start = self.buffer.floor_char_boundary(edit.range.start);
+        let end = self.buffer.floor_char_boundary(edit.range.end).max(start);
+        let before = syntax::EditStart::measure(&self.buffer, &(start..end));
+        let applied = history::apply_text_edit(&mut self.buffer, edit);
+        if applied.old_text != applied.new_text {
+            before.apply(tree, &self.buffer, applied.new_text.len());
+        }
+        applied
     }
 
     /// Applies a single [`TextEdit`] to the document, recording it in the active transaction
@@ -191,7 +222,7 @@ impl Document {
         selection_before: Selection,
         selection_after: Selection,
     ) -> AppliedEdit {
-        let applied = history::apply_text_edit(&mut self.buffer, edit);
+        let applied = self.replace_text(edit);
         if applied.old_text == applied.new_text {
             return applied;
         }
@@ -230,7 +261,7 @@ impl Document {
         let mut applied_edits = Vec::with_capacity(entry.edits.len());
         for edit in entry.edits.iter().rev() {
             let inverse = edit.inverse_edit();
-            history::apply_text_edit(&mut self.buffer, inverse.clone());
+            self.replace_text(inverse.clone());
             applied_edits.push(inverse);
         }
         self.revision = self.revision.next();
@@ -246,7 +277,7 @@ impl Document {
         let mut applied_edits = Vec::with_capacity(entry.edits.len());
         for edit in &entry.edits {
             let forward = edit.forward_edit();
-            history::apply_text_edit(&mut self.buffer, forward.clone());
+            self.replace_text(forward.clone());
             applied_edits.push(forward);
         }
         self.revision = self.revision.next();

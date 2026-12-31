@@ -37,6 +37,8 @@ const COMMAND_FONT_SIZE_PX: f32 = 12.0;
 const COMMAND_LINE_HEIGHT_PX: f32 = 18.0;
 /// 検索欄への入力が続く間は、絞り込みや文書内検索を始めないための待ち時間（ADR-0009）。
 const INPUT_DEBOUNCE: Duration = Duration::from_millis(25);
+/// 連続する編集の間は、構文解析を始めないための待ち時間（ADR-0015）。
+const SYNTAX_DEBOUNCE: Duration = Duration::from_millis(40);
 
 struct GleditAppView {
     focus_handle: FocusHandle,
@@ -106,12 +108,12 @@ impl GleditAppView {
             };
             let request = effect.request();
             let slot = effect.slot();
-            let delay = matches!(
-                effect,
+            let delay = match effect {
                 WorkspaceEffect::FilterFiles { .. }
-                    | WorkspaceEffect::SearchDocument { debounce: true, .. }
-            )
-            .then_some(INPUT_DEBOUNCE);
+                | WorkspaceEffect::SearchDocument { debounce: true, .. } => Some(INPUT_DEBOUNCE),
+                WorkspaceEffect::ParseSyntax { debounce: true, .. } => Some(SYNTAX_DEBOUNCE),
+                _ => None,
+            };
             let executor = cx.background_executor().clone();
             // 待っている間に次の要求が来ると、タスクごと破棄されて実行されない。
             let work = cx.background_executor().spawn(async move {
@@ -149,7 +151,8 @@ impl GleditAppView {
             TaskSlot::FileFilter => self.workspace.overlay().is_some(),
             TaskSlot::Reload(document)
             | TaskSlot::ExternalCheck(document)
-            | TaskSlot::Format(document) => self.workspace.is_open(*document),
+            | TaskSlot::Format(document)
+            | TaskSlot::SyntaxParse(document) => self.workspace.is_open(*document),
         });
     }
 

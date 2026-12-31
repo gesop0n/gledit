@@ -156,6 +156,13 @@ impl TextBuffer {
         self.rope.chunks()
     }
 
+    /// `range` の本文を分割して返す。両端は文書内の文字の境界にそろえる。
+    pub(crate) fn chunks_in(&self, range: Range<usize>) -> impl Iterator<Item = &str> {
+        let start = self.floor_char_boundary(ByteOffset(range.start)).0;
+        let end = self.floor_char_boundary(ByteOffset(range.end)).0.max(start);
+        self.rope.byte_slice(start..end).chunks()
+    }
+
     /// `range` のバイトを順に返す。両端は文書内の文字の境界でなければならない。
     pub(crate) fn bytes(
         &self,

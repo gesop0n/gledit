@@ -121,30 +121,32 @@ fn snap(buffer: &TextBuffer, range: &Range<ByteOffset>) -> Range<ByteOffset> {
 }
 
 impl Workspace {
-    /// `lines` のうち、アクティブな文書にある行の描画データ。検索と対応括弧の強調を含む。
+    /// `lines` のうち、アクティブな文書にある行の描画データ。構文、検索、対応括弧の強調を含む。
     pub fn visible_lines(&self, lines: Range<usize>) -> Vec<VisibleLine> {
         let mut decorations = self.search_decorations(&lines);
-        decorations.matching_brackets = self.matching_brackets(&lines);
+        if let Some(window) = self.line_window(&lines) {
+            decorations.matching_brackets = self.matching_brackets(window.clone());
+            decorations.syntax = self.syntax_decorations(window);
+        }
         self.visible_lines_with_decorations(lines, &decorations)
     }
 
+    /// `lines` のうち文書にある行が占める範囲。該当する行がなければ `None`。
+    fn line_window(&self, lines: &Range<usize>) -> Option<Range<ByteOffset>> {
+        let buffer = self.document().buffer();
+        let end_line = lines.end.min(buffer.line_count());
+        let start = buffer.line_start_byte(lines.start)?;
+        let end = buffer.line_end_byte(end_line.checked_sub(1)?)?;
+        Some(start..end)
+    }
+
     /// 本文にフォーカスがある場合に、カーソル位置の括弧と相手の範囲を返す。毎フレーム文書全体を
-    /// 走査しないように、`lines` の中に組がそろうときだけ返す。
-    fn matching_brackets(&self, lines: &Range<usize>) -> Vec<Range<ByteOffset>> {
+    /// 走査しないように、`window` の中に組がそろうときだけ返す。
+    fn matching_brackets(&self, window: Range<ByteOffset>) -> Vec<Range<ByteOffset>> {
         if !matches!(self.active_focus(), Focus::Pane(_)) {
             return Vec::new();
         }
         let buffer = self.document().buffer();
-        let end_line = lines.end.min(buffer.line_count());
-        let (Some(start), Some(end)) = (
-            buffer.line_start_byte(lines.start),
-            end_line
-                .checked_sub(1)
-                .and_then(|line| buffer.line_end_byte(line)),
-        ) else {
-            return Vec::new();
-        };
-        let window = start..end;
 
         let head = self.view().selection().head;
         // Insertモードのカーソルは文字の間にあるため、打ったばかりの手前の括弧を優先する。
@@ -234,9 +236,11 @@ impl Workspace {
         let mut bg_highlights: Vec<_> = whole_line.chain(ranged).collect();
         bg_highlights.sort_by_key(|highlight| (highlight.kind, highlight.range.start));
 
+        // 装飾は可視範囲の全行分を持つため、行に重ならないものは文字の境界にそろえる前に除く。
         let syntax: Vec<_> = decorations
             .syntax
             .iter()
+            .filter(|(range, _)| range.start < composed.end && range.end > composed.start)
             .filter_map(|(range, token)| Some((composed.overlap(&snap(buffer, range))?, *token)))
             .collect();
         let diagnostics: Vec<_> = decorations

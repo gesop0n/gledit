@@ -12,6 +12,7 @@ mod open;
 mod picker;
 mod render;
 mod search;
+mod syntax;
 mod tabs;
 
 #[cfg(test)]
@@ -39,16 +40,20 @@ mod scroll_tests;
 #[cfg(test)]
 mod search_tests;
 #[cfg(test)]
+mod syntax_tests;
+#[cfg(test)]
 mod tab_tests;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::composition::Composition;
 use crate::editor::{Editor, clamp_normal_cursor};
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::file_io::{FileMeta, LineEnding};
 use crate::indent::IndentStyle;
+use crate::language::{LanguageDefinition, LanguageRegistry};
 use crate::pair::Syntax;
 use crate::register::Registers;
 use crate::selection::Selection;
@@ -63,6 +68,7 @@ use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
 use open::PendingOpen;
 use picker::Picker;
 use search::SearchState;
+use syntax::ParseRequest;
 
 pub use focus::{Focus, Overlay, PaneFocus};
 pub use picker::{FILE_LIMIT, PickerRow, PickerState};
@@ -112,6 +118,10 @@ struct DocumentEntry {
     unnamed_line_ending: LineEnding,
     /// 最新の整形要求。これより古い結果は破棄する。
     format: Option<RequestId>,
+    /// ファイル名で決まる構文ハイライトの言語。
+    language: Option<Arc<LanguageDefinition>>,
+    /// 最新の構文解析の要求。これより古い結果は破棄する。
+    parse: Option<ParseRequest>,
 }
 
 impl DocumentEntry {
@@ -132,6 +142,8 @@ impl DocumentEntry {
             indent,
             unnamed_line_ending: LineEnding::default(),
             format: None,
+            language: None,
+            parse: None,
         }
     }
 
@@ -177,6 +189,7 @@ pub struct Workspace {
     vim: VimState,
     registers: Registers,
     search: SearchState,
+    languages: Arc<LanguageRegistry>,
     /// IME preedit of the command line. The document's preedit lives on [`EditorView`].
     command_composition: Option<Composition>,
     pane_focus: PaneFocus,
@@ -229,6 +242,7 @@ impl Workspace {
             vim: VimState::new(),
             registers: Registers::default(),
             search: SearchState::default(),
+            languages: LanguageRegistry::builtin(),
             command_composition: None,
             pane_focus: PaneFocus::default(),
             picker: None,
@@ -346,6 +360,8 @@ impl Workspace {
         self.start_pending_checks();
         // 編集、再読み込み、タブの切り替えのどれで表示中の本文が変わっても、ここで検索し直す。
         self.refresh_search();
+        // 同じく、本文や言語が変わった文書の解析をここで要求する。
+        self.refresh_syntax();
         if let Some(text) = self.registers.take_clipboard_write() {
             self.effects.push(WorkspaceEffect::WriteClipboard(text));
         }
