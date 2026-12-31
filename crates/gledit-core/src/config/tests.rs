@@ -32,6 +32,13 @@ fn indent(config: &Config, name: &str) -> IndentStyle {
     config.indent_for_path(Path::new(name))
 }
 
+fn lsp(program: &str, args: &[&str]) -> Option<LspSpec> {
+    Some(LspSpec {
+        program: program.to_string(),
+        args: args.iter().map(ToString::to_string).collect(),
+    })
+}
+
 #[test]
 fn an_empty_file_keeps_the_built_in_defaults() {
     let config = valid("");
@@ -48,7 +55,20 @@ fn an_empty_file_keeps_the_built_in_defaults() {
     for name in ["lib.rs", "flake.nix", "a.cpp", "notes.txt"] {
         assert_eq!(config.formatter_for_path(Path::new(name)), None, "{name}");
     }
-    assert_eq!(config.lsp_for_path(Path::new("main.go")), None);
+    for (name, program) in [
+        ("main.go", "gopls"),
+        ("a.c", "clangd"),
+        ("a.cpp", "clangd"),
+        ("lib.rs", "rust-analyzer"),
+        ("flake.nix", "nil"),
+    ] {
+        assert_eq!(
+            config.lsp_for_path(Path::new(name)),
+            lsp(program, &[]),
+            "{name}"
+        );
+    }
+    assert_eq!(config.lsp_for_path(Path::new("a.json")), None);
 }
 
 #[test]
@@ -157,12 +177,18 @@ fn each_language_overrides_only_the_specified_fields() {
     }
     assert_eq!(
         config.lsp_for_path(Path::new("src/lib.rs")),
-        Some(LspSpec {
-            program: "rust-analyzer".to_string(),
-            args: Vec::new(),
-        })
+        lsp("rust-analyzer", &[])
     );
-    assert_eq!(config.lsp_for_path(Path::new("main.go")), None);
+}
+
+#[test]
+fn a_built_in_language_server_can_take_arguments_without_naming_the_program() {
+    let config = valid("[languages.go]\nlsp = { args = [\"-remote=auto\"] }\n");
+
+    assert_eq!(
+        config.lsp_for_path(Path::new("main.go")),
+        lsp("gopls", &["-remote=auto"])
+    );
 }
 
 #[test]

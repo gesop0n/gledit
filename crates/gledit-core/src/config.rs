@@ -125,6 +125,22 @@ pub struct LanguageConfig {
     pub lsp: CommandOverride,
 }
 
+/// 言語キーと、組み込みの言語サーバーのプログラム名。
+const LANGUAGE_SERVERS: &[(&str, &str)] = &[
+    ("go", "gopls"),
+    ("cpp", "clangd"),
+    ("rust", "rust-analyzer"),
+    ("nix", "nil"),
+];
+
+/// 言語キー `key` の組み込みの言語サーバー。
+fn builtin_lsp(key: &str) -> Option<(&'static str, &'static [&'static str])> {
+    LANGUAGE_SERVERS
+        .iter()
+        .find(|(language, _)| *language == key)
+        .map(|&(_, program)| (program, &[][..]))
+}
+
 /// 言語サーバーを起動するコマンド。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LspSpec {
@@ -236,10 +252,17 @@ impl Config {
         Some(FormatterSpec { program, args })
     }
 
-    /// `path` のファイルの言語サーバー。指定がないか、無効にした場合は `None`。
+    /// `path` のファイルの言語サーバー。組み込みも指定もないか、無効にした場合は `None`。
     pub fn lsp_for_path(&self, path: &Path) -> Option<LspSpec> {
-        let language = self.languages.get(language_key_for_path(path)?)?;
-        let (program, args) = language.lsp.resolve(None)?;
+        self.lsp_for_language(language_key_for_path(path)?)
+    }
+
+    /// 言語キー `key` の言語サーバー。
+    pub(crate) fn lsp_for_language(&self, key: &str) -> Option<LspSpec> {
+        let command = self.languages.get(key).map(|language| &language.lsp);
+        let (program, args) = command
+            .unwrap_or(&CommandOverride::default())
+            .resolve(builtin_lsp(key))?;
         Some(LspSpec { program, args })
     }
 }
@@ -487,7 +510,7 @@ impl Validator {
                 "formatter",
                 builtin_formatter(&key).is_some(),
             );
-            let lsp = self.command(&mut table, &path, "lsp", false);
+            let lsp = self.command(&mut table, &path, "lsp", builtin_lsp(&key).is_some());
             self.unknown_keys(&path, &table);
             languages.insert(
                 key,

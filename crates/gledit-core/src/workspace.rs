@@ -11,6 +11,7 @@ mod git;
 mod ime;
 mod jump;
 mod lifecycle;
+mod lsp;
 mod open;
 mod picker;
 mod render;
@@ -38,6 +39,8 @@ mod indent_tests;
 mod jump_tests;
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod lsp_tests;
 #[cfg(test)]
 mod picker_tests;
 #[cfg(test)]
@@ -79,6 +82,7 @@ use config::Settings;
 use files::{DiskStatus, InFlightSave, PendingReload, SaveKind, SaveRequest, SaveTarget};
 use git::GitState;
 use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
+use lsp::LspState;
 use open::{PendingGoto, PendingOpen};
 use picker::Picker;
 use search::SearchState;
@@ -220,6 +224,7 @@ pub struct Workspace {
     pane_focus: PaneFocus,
     picker: Option<Picker>,
     git: GitState,
+    lsp: LspState,
     /// Directory given on the command line, kept until there is a file tree to open it in.
     working_directory: Option<PathBuf>,
     /// 起動引数で指定されたファイルの親ディレクトリ。
@@ -279,6 +284,7 @@ impl Workspace {
             pane_focus: PaneFocus::default(),
             picker: None,
             git: GitState::default(),
+            lsp: LspState::default(),
             working_directory: None,
             launch_file_directory: None,
             initial_directory: None,
@@ -417,6 +423,7 @@ impl Workspace {
         self.refresh_search();
         // 同じく、本文や言語が変わった文書の解析をここで要求する。
         self.refresh_syntax();
+        self.sync_language_servers();
         if let Some(text) = self.registers.take_clipboard_write() {
             self.effects.push(WorkspaceEffect::WriteClipboard(text));
         }
@@ -671,6 +678,7 @@ impl Workspace {
             ExCommand::NoHighlight => self.clear_search_highlight(),
             ExCommand::Format => self.format_document(),
             ExCommand::ReloadConfig => self.reload_config(),
+            ExCommand::LspRestart => self.restart_language_server(),
             ExCommand::Unknown(cmd) => {
                 self.status_message = Some(format!("Unknown command: :{cmd}"));
             }

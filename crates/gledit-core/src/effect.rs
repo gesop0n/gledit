@@ -3,7 +3,7 @@
 //! Workspaceは必要な外部処理を [`WorkspaceEffect`] として返し、呼び出し側が実行した結果を
 //! [`WorkspaceEvent`] として受け取る。このクレートはスレッドも非同期ランタイムも持たないため、
 //! どのExecutorで実行するかは呼び出し側が決める。子プロセスも起動しないため、クリップボード、
-//! 外部フォーマッタ、`git` は呼び出し側が実行する。
+//! 外部フォーマッタ、`git`、言語サーバーは呼び出し側が実行する。
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -22,6 +22,7 @@ use crate::formatter::FormatterSpec;
 use crate::fuzzy::{Candidates, FuzzyMatcher};
 use crate::git::{FileDiff, GitDiffKind, GitStatus};
 use crate::language::{LanguageDefinition, LanguageId};
+use crate::lsp::{LspCommand, LspEvent};
 use crate::position::ByteOffset;
 use crate::render::DiffLineKind;
 use crate::search::{SearchMatches, SearchQuery, find_matches};
@@ -57,6 +58,8 @@ pub enum TaskSlot {
     DocumentDiff(DocumentId),
     /// 設定ファイルの読み込み。
     LoadConfig,
+    /// LSPプロジェクトルートの解決。
+    LspRoot(DocumentId),
 }
 
 #[derive(Debug)]
@@ -144,6 +147,18 @@ pub enum WorkspaceEffect {
         request: RequestId,
         path: PathBuf,
     },
+    /// 絶対パス `path` のLSPプロジェクトルートを、[`ProjectScope::lsp_root`](crate::ProjectScope::lsp_root)
+    /// の規則で解決し、[`WorkspaceEvent::LspRootResolved`] で返す（ADR-0017、ADR-0020）。
+    ResolveLspRoot {
+        request: RequestId,
+        document: DocumentId,
+        language: LanguageId,
+        path: PathBuf,
+        workspace_root: PathBuf,
+    },
+    /// 常駐する言語サーバーのプロセスへの操作。呼び出し側は、受け取った順にすぐ実行し、
+    /// 結果を [`WorkspaceEvent::Lsp`] で返す（ADR-0020）。
+    Lsp(LspCommand),
     LoadFile {
         request: RequestId,
         path: PathBuf,
@@ -189,6 +204,12 @@ pub enum WorkspaceEvent {
         request: RequestId,
         result: ConfigFileResult,
     },
+    LspRootResolved {
+        request: RequestId,
+        document: DocumentId,
+        root: PathBuf,
+    },
+    Lsp(LspEvent),
     FilesListed {
         request: RequestId,
         result: Result<FileListing, FileIoError>,
@@ -287,8 +308,9 @@ impl WorkspaceEffect {
             | Self::LoadGitStatus { request, .. }
             | Self::LoadGitDiff { request, .. }
             | Self::LoadDocumentDiff { request, .. }
+            | Self::ResolveLspRoot { request, .. }
             | Self::LoadConfig { request, .. } => Some(*request),
-            Self::WriteClipboard(_) => None,
+            Self::WriteClipboard(_) | Self::Lsp(_) => None,
         }
     }
 
@@ -307,18 +329,21 @@ impl WorkspaceEffect {
             Self::LoadGitDiff { .. } => Some(TaskSlot::GitDiff),
             Self::LoadDocumentDiff { document, .. } => Some(TaskSlot::DocumentDiff(*document)),
             Self::LoadConfig { .. } => Some(TaskSlot::LoadConfig),
-            Self::SaveFile { .. } | Self::WriteClipboard(_) => None,
+            Self::ResolveLspRoot { document, .. } => Some(TaskSlot::LspRoot(*document)),
+            Self::SaveFile { .. } | Self::WriteClipboard(_) | Self::Lsp(_) => None,
         }
     }
 
     /// ファイルI/O、絞り込み、検索、構文解析を実行して結果を返す。時間がかかるため、UIスレッドの
     /// 外で呼ぶ。[`Self::WriteClipboard`]、[`Self::FormatDocument`]、[`Self::LoadConfig`]、
-    /// `git` を実行する要求は呼び出し側が実行するため、`None` を返す。打ち切られた構文解析も
-    /// `None` を返す。
+    /// [`Self::ResolveLspRoot`]、[`Self::Lsp`]、`git` を実行する要求は呼び出し側が実行するため、
+    /// `None` を返す。打ち切られた構文解析も `None` を返す。
     pub fn run(self) -> Option<WorkspaceEvent> {
         let event = match self {
             Self::WriteClipboard(_)
             | Self::LoadConfig { .. }
+            | Self::ResolveLspRoot { .. }
+            | Self::Lsp(_)
             | Self::FormatDocument { .. }
             | Self::LoadGitStatus { .. }
             | Self::LoadGitDiff { .. }

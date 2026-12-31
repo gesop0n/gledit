@@ -1,0 +1,561 @@
+//! 常駐する言語サーバーとの接続を管理する、純同期の状態機械（ADR-0020）。
+//!
+//! このクレートはプロセスを起動しない。状態機械は [`LspCommand`] で起動、送信、停止を指示し、
+//! 呼び出し側がその結果を [`LspEvent`] として返す。
+
+mod rpc;
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+
+pub use rpc::{FrameDecoder, JsonRpcError, JsonRpcId, JsonRpcMessage, encode_frame};
+
+use crate::config::{Config, LspSpec};
+
+/// この時間内の自動再起動が [`RESTART_LIMIT`] 回を超えたサーバーは、再起動しない。
+const RESTART_WINDOW: Duration = Duration::from_secs(60);
+const RESTART_LIMIT: usize = 3;
+/// `window/showMessage` の `MessageType` のうち、表示する `Error` と `Warning`。
+const SHOWN_MESSAGE_TYPES: [u64; 2] = [1, 2];
+
+/// サーバーを起動する単位。同じ言語でも、プロジェクトルートが違えば別のサーバーにする。
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LspServerKey {
+    /// [`language_key_for_path`](crate::language_key_for_path) の言語キー。
+    pub language: String,
+    /// LSPプロジェクトルート。
+    pub root: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LspServerId(pub u64);
+
+/// プロセスを起動するたびに増える番号。古いプロセスのイベントを捨てるために使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ServerGeneration(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LspServerState {
+    /// プロセスの起動を待っている。
+    Starting,
+    /// `initialize` の応答を待っている。
+    Initializing,
+    Ready,
+    /// 終了を待っている。
+    Stopping,
+    Stopped,
+    /// 起動できないか、繰り返し終了した。`:lsp-restart` か設定の変更まで起動しない。
+    Failed,
+}
+
+/// 呼び出し側が実行する、サーバーのプロセスへの操作。
+#[derive(Debug, Clone, PartialEq)]
+pub enum LspCommand {
+    /// `root` をカレントディレクトリにして起動し、[`LspEvent::Started`] か
+    /// [`LspEvent::StartFailed`] を返す。
+    StartServer {
+        server: LspServerId,
+        generation: ServerGeneration,
+        program: String,
+        args: Vec<String>,
+        root: PathBuf,
+    },
+    /// 指示した順に標準入力へ書く。起動の完了前に指示されることがある。
+    SendMessage {
+        server: LspServerId,
+        generation: ServerGeneration,
+        message: JsonRpcMessage,
+    },
+    /// プロセスを停止する。呼び出し側は猶予時間の間、後続の [`Self::SendMessage`]（`exit`通知）
+    /// を送って終了を待ち、終了しなければ強制終了する。どちらの場合も [`LspEvent::Exited`] を
+    /// 返す。
+    StopServer {
+        server: LspServerId,
+        generation: ServerGeneration,
+    },
+}
+
+/// サーバーのプロセスで起きたこと。
+#[derive(Debug, Clone, PartialEq)]
+pub enum LspEvent {
+    Started {
+        server: LspServerId,
+        generation: ServerGeneration,
+    },
+    Message {
+        server: LspServerId,
+        generation: ServerGeneration,
+        message: JsonRpcMessage,
+    },
+    /// JSON-RPC 2.0のメッセージとして解釈できない本文が届いた。
+    InvalidMessage {
+        server: LspServerId,
+        generation: ServerGeneration,
+        error: String,
+    },
+    Exited {
+        server: LspServerId,
+        generation: ServerGeneration,
+        /// 終了コード。シグナルで終了した場合は `None`。
+        code: Option<i32>,
+        /// 終了を検知した時刻。短時間の再起動の繰り返しを数える。
+        at: Instant,
+    },
+    StartFailed {
+        server: LspServerId,
+        generation: ServerGeneration,
+        /// ステータスバーに表示する説明。
+        error: String,
+    },
+}
+
+impl LspEvent {
+    fn source(&self) -> (LspServerId, ServerGeneration) {
+        match *self {
+            Self::Started { server, generation }
+            | Self::Message {
+                server, generation, ..
+            }
+            | Self::InvalidMessage {
+                server, generation, ..
+            }
+            | Self::Exited {
+                server, generation, ..
+            }
+            | Self::StartFailed {
+                server, generation, ..
+            } => (server, generation),
+        }
+    }
+}
+
+/// 状態機械がWorkspaceへ知らせること。
+pub(crate) enum LspNotice {
+    /// ステータスバーに表示する説明。
+    Status(String),
+    /// `textDocument/publishDiagnostics` の内容。
+    Diagnostics(Value),
+}
+
+/// サーバーごとの状態と、呼び出し側へ渡していない指示。
+#[derive(Debug, Default)]
+pub(crate) struct LspManager {
+    servers: BTreeMap<LspServerId, Server>,
+    next_server: u64,
+    next_generation: u64,
+    commands: Vec<LspCommand>,
+}
+
+#[derive(Debug)]
+struct Server {
+    id: LspServerId,
+    key: LspServerKey,
+    spec: LspSpec,
+    generation: ServerGeneration,
+    state: LspServerState,
+    /// このサーバーを使う文書が開いている。
+    referenced: bool,
+    next_request: i64,
+    /// 応答を待っている `initialize` か `shutdown` のリクエスト。
+    awaiting: Option<i64>,
+    /// 直近の自動再起動の時刻。
+    restarts: Vec<Instant>,
+    /// 終了を確かめた後は、起動し直さずに `Failed` にする。
+    fails_after_exit: bool,
+}
+
+impl LspManager {
+    pub(crate) fn take_commands(&mut self) -> Vec<LspCommand> {
+        std::mem::take(&mut self.commands)
+    }
+
+    pub(crate) fn state(&self, key: &LspServerKey) -> Option<LspServerState> {
+        self.servers
+            .values()
+            .find(|server| server.key == *key)
+            .map(|server| server.state)
+    }
+
+    /// 開いている文書が使うサーバーに合わせて、起動と停止を指示する。起動に失敗したサーバーは
+    /// 起動し直さない。
+    pub(crate) fn sync(&mut self, wanted: &BTreeMap<LspServerKey, LspSpec>) {
+        for server in self.servers.values_mut() {
+            server.referenced = wanted.contains_key(&server.key);
+            if !server.referenced {
+                server.stop(&mut self.commands);
+            }
+        }
+        for (key, spec) in wanted {
+            let server = self.servers.values_mut().find(|server| server.key == *key);
+            match server {
+                Some(server) if server.state == LspServerState::Stopped => {
+                    server.spec = spec.clone();
+                    server.start(&mut self.next_generation, &mut self.commands);
+                }
+                Some(_) => {}
+                None => {
+                    self.next_server += 1;
+                    let id = LspServerId(self.next_server);
+                    let mut server = Server {
+                        id,
+                        key: key.clone(),
+                        spec: spec.clone(),
+                        generation: ServerGeneration(0),
+                        state: LspServerState::Stopped,
+                        referenced: true,
+                        next_request: 0,
+                        awaiting: None,
+                        restarts: Vec::new(),
+                        fails_after_exit: false,
+                    };
+                    server.start(&mut self.next_generation, &mut self.commands);
+                    self.servers.insert(id, server);
+                }
+            }
+        }
+    }
+
+    /// 設定の反映で起動コマンドが変わったサーバーは、起動の失敗による抑止を解除し、起動中なら
+    /// 停止して新しいコマンドで起動し直す。無効にした言語のサーバーは、次の [`Self::sync`] で
+    /// 停止する。
+    pub(crate) fn reconfigure(&mut self, config: &Config) {
+        for server in self.servers.values_mut() {
+            let spec = config.lsp_for_language(&server.key.language);
+            if spec.as_ref() == Some(&server.spec) {
+                continue;
+            }
+            server.restarts.clear();
+            server.fails_after_exit = false;
+            if server.state == LspServerState::Failed {
+                server.state = LspServerState::Stopped;
+            }
+            if let Some(spec) = spec {
+                server.spec = spec;
+                server.stop(&mut self.commands);
+            }
+        }
+    }
+
+    /// `key` のサーバーを、起動の失敗による抑止を解除して起動し直す。起動するコマンドの
+    /// プログラム名を返す。
+    pub(crate) fn restart(&mut self, key: &LspServerKey) -> Option<String> {
+        let server = self
+            .servers
+            .values_mut()
+            .find(|server| server.key == *key)?;
+        server.restarts.clear();
+        server.fails_after_exit = false;
+        match server.state {
+            LspServerState::Failed | LspServerState::Stopped => {
+                server.start(&mut self.next_generation, &mut self.commands);
+            }
+            // 使う文書があれば、終了の通知を受けてから起動し直す。
+            _ => server.stop(&mut self.commands),
+        }
+        Some(server.spec.program.clone())
+    }
+
+    /// 終了を待っているものを含めて、プロセスが残っているサーバーがあるか。
+    pub(crate) fn has_running(&self) -> bool {
+        self.servers.values().any(|server| {
+            !matches!(
+                server.state,
+                LspServerState::Stopped | LspServerState::Failed
+            )
+        })
+    }
+
+    /// 呼び出し側の結果を反映する。今のプロセスより古いものは捨てる。
+    pub(crate) fn handle_event(&mut self, event: LspEvent) -> Option<LspNotice> {
+        let (id, generation) = event.source();
+        let server = self
+            .servers
+            .get_mut(&id)
+            .filter(|server| server.generation == generation)?;
+        let next_generation = &mut self.next_generation;
+        let commands = &mut self.commands;
+        match event {
+            LspEvent::Started { .. } => {
+                if server.state == LspServerState::Starting {
+                    let params = initialize_params(&server.key.root);
+                    server.request("initialize", Some(params), commands);
+                    server.state = LspServerState::Initializing;
+                }
+                None
+            }
+            LspEvent::Message { message, .. } => server.receive(message, commands),
+            // `initialize` の応答が解釈できないと準備を終えられないため、失敗にする。
+            LspEvent::InvalidMessage { error, .. } => (server.state
+                == LspServerState::Initializing)
+                .then(|| server.fail_initialize(&error, commands)),
+            LspEvent::Exited { code, at, .. } => match server.state {
+                LspServerState::Stopping => {
+                    server.stopped(next_generation, commands);
+                    None
+                }
+                LspServerState::Starting | LspServerState::Initializing | LspServerState::Ready => {
+                    server.crashed(code, at, next_generation, commands)
+                }
+                LspServerState::Stopped | LspServerState::Failed => None,
+            },
+            LspEvent::StartFailed { error, .. } => match server.state {
+                // 設定の変更で停止していた場合は、新しいコマンドで起動し直す。
+                LspServerState::Stopping => {
+                    server.stopped(next_generation, commands);
+                    None
+                }
+                LspServerState::Starting | LspServerState::Initializing | LspServerState::Ready => {
+                    Some(server.fail(&error))
+                }
+                LspServerState::Stopped | LspServerState::Failed => None,
+            },
+        }
+    }
+}
+
+impl Server {
+    fn start(&mut self, next_generation: &mut u64, commands: &mut Vec<LspCommand>) {
+        *next_generation += 1;
+        self.generation = ServerGeneration(*next_generation);
+        self.state = LspServerState::Starting;
+        self.next_request = 0;
+        self.awaiting = None;
+        commands.push(LspCommand::StartServer {
+            server: self.id,
+            generation: self.generation,
+            program: self.spec.program.clone(),
+            args: self.spec.args.clone(),
+            root: self.key.root.clone(),
+        });
+    }
+
+    /// 起動しているプロセスに終了を指示する。初期化を終えていれば `shutdown` の応答を待って
+    /// `exit` を送り、終えていなければすぐに `exit` を送る。
+    fn stop(&mut self, commands: &mut Vec<LspCommand>) {
+        match self.state {
+            LspServerState::Ready => {
+                self.request("shutdown", None, commands);
+            }
+            LspServerState::Starting | LspServerState::Initializing => {
+                self.awaiting = None;
+                self.notify("exit", None, commands);
+            }
+            LspServerState::Stopping | LspServerState::Stopped | LspServerState::Failed => return,
+        }
+        self.state = LspServerState::Stopping;
+        self.stop_process(commands);
+    }
+
+    fn stop_process(&self, commands: &mut Vec<LspCommand>) {
+        commands.push(LspCommand::StopServer {
+            server: self.id,
+            generation: self.generation,
+        });
+    }
+
+    fn send(&self, message: JsonRpcMessage, commands: &mut Vec<LspCommand>) {
+        commands.push(LspCommand::SendMessage {
+            server: self.id,
+            generation: self.generation,
+            message,
+        });
+    }
+
+    fn request(&mut self, method: &str, params: Option<Value>, commands: &mut Vec<LspCommand>) {
+        self.next_request += 1;
+        self.awaiting = Some(self.next_request);
+        let id = JsonRpcId::Number(self.next_request);
+        let method = method.to_string();
+        self.send(JsonRpcMessage::Request { id, method, params }, commands);
+    }
+
+    fn notify(&self, method: &str, params: Option<Value>, commands: &mut Vec<LspCommand>) {
+        let method = method.to_string();
+        self.send(JsonRpcMessage::Notification { method, params }, commands);
+    }
+
+    fn stopped(&mut self, next_generation: &mut u64, commands: &mut Vec<LspCommand>) {
+        if std::mem::take(&mut self.fails_after_exit) {
+            self.state = LspServerState::Failed;
+        } else if self.referenced {
+            self.start(next_generation, commands);
+        } else {
+            self.state = LspServerState::Stopped;
+        }
+    }
+
+    fn crashed(
+        &mut self,
+        code: Option<i32>,
+        at: Instant,
+        next_generation: &mut u64,
+        commands: &mut Vec<LspCommand>,
+    ) -> Option<LspNotice> {
+        self.restarts
+            .retain(|&restart| at.saturating_duration_since(restart) < RESTART_WINDOW);
+        if self.restarts.len() < RESTART_LIMIT {
+            self.restarts.push(at);
+            self.start(next_generation, commands);
+            return None;
+        }
+        let status = code.map_or_else(|| "a signal".to_string(), |code| format!("code {code}"));
+        let reason = format!(
+            "{} exited repeatedly, last with {status}",
+            self.spec.program
+        );
+        Some(self.fail(&reason))
+    }
+
+    /// `initialize` の失敗として、起動したプロセスを終了させる。終了を確かめるまでは `Stopping`
+    /// にして、終了を待つ処理と `:lsp-restart` が、残っているプロセスを追い越さないようにする。
+    fn fail_initialize(&mut self, error: &str, commands: &mut Vec<LspCommand>) -> LspNotice {
+        self.notify("exit", None, commands);
+        self.stop_process(commands);
+        self.state = LspServerState::Stopping;
+        self.awaiting = None;
+        self.fails_after_exit = true;
+        failure_notice(&format!(
+            "{} failed to initialize: {}",
+            self.spec.program,
+            single_line(error)
+        ))
+    }
+
+    fn fail(&mut self, reason: &str) -> LspNotice {
+        self.state = LspServerState::Failed;
+        self.awaiting = None;
+        failure_notice(reason)
+    }
+
+    fn receive(
+        &mut self,
+        message: JsonRpcMessage,
+        commands: &mut Vec<LspCommand>,
+    ) -> Option<LspNotice> {
+        if matches!(
+            self.state,
+            LspServerState::Stopped | LspServerState::Failed | LspServerState::Starting
+        ) {
+            return None;
+        }
+        match message {
+            JsonRpcMessage::Response { id, result } => {
+                if self.awaiting.map(JsonRpcId::Number) != id || id.is_none() {
+                    return None;
+                }
+                self.awaiting = None;
+                match (self.state, result) {
+                    (LspServerState::Initializing, Ok(Value::Object(_))) => {
+                        self.notify("initialized", Some(json!({})), commands);
+                        self.state = LspServerState::Ready;
+                        None
+                    }
+                    (LspServerState::Initializing, Ok(_)) => {
+                        Some(self.fail_initialize("the result is not an object", commands))
+                    }
+                    (LspServerState::Initializing, Err(error)) => {
+                        Some(self.fail_initialize(&error.message, commands))
+                    }
+                    (LspServerState::Stopping, _) => {
+                        self.notify("exit", None, commands);
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            JsonRpcMessage::Request { id, method, params } => {
+                let result = answer(&method, params.as_ref());
+                let id = Some(id);
+                self.send(JsonRpcMessage::Response { id, result }, commands);
+                None
+            }
+            JsonRpcMessage::Notification { method, params } => match method.as_str() {
+                "window/showMessage" => {
+                    let params = params?;
+                    let kind = params.get("type")?.as_u64()?;
+                    let message = params.get("message")?.as_str()?;
+                    SHOWN_MESSAGE_TYPES.contains(&kind).then(|| {
+                        let text = single_line(message);
+                        LspNotice::Status(format!("{}: {text}", self.spec.program))
+                    })
+                }
+                "textDocument/publishDiagnostics" => params.map(LspNotice::Diagnostics),
+                _ => None,
+            },
+        }
+    }
+}
+
+fn failure_notice(reason: &str) -> LspNotice {
+    LspNotice::Status(format!("LSP: {reason} (:lsp-restart to retry)"))
+}
+
+/// サーバーからのリクエストへの最小の応答。応答しないと、サーバーが待ち続けることがある。
+fn answer(method: &str, params: Option<&Value>) -> Result<Value, JsonRpcError> {
+    match method {
+        // 設定は渡さず、要求された項目の数だけ `null` を返してサーバーの既定値を使わせる。
+        "workspace/configuration" => {
+            let items = params
+                .and_then(|params| params.get("items"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            Ok(Value::Array(vec![Value::Null; items]))
+        }
+        "client/registerCapability"
+        | "client/unregisterCapability"
+        | "window/workDoneProgress/create" => Ok(Value::Null),
+        _ => Err(JsonRpcError {
+            code: JsonRpcError::METHOD_NOT_FOUND,
+            message: format!("Method not found: {method}"),
+            data: None,
+        }),
+    }
+}
+
+fn initialize_params(root: &Path) -> Value {
+    let uri = file_uri(root);
+    let name = root
+        .file_name()
+        .unwrap_or(root.as_os_str())
+        .to_string_lossy();
+    json!({
+        // このプロセスが終了した場合に、サーバーも終了できるようにする。
+        "processId": std::process::id(),
+        "clientInfo": {"name": "gledit", "version": env!("CARGO_PKG_VERSION")},
+        "rootUri": uri,
+        "workspaceFolders": [{"uri": uri, "name": name}],
+        // 宣言した機能のリクエストはサーバーから届くため、応答できるものだけを宣言する。
+        "capabilities": {
+            "general": {"positionEncodings": ["utf-16"]},
+            "window": {"workDoneProgress": true},
+            "workspace": {"configuration": true},
+            "textDocument": {"publishDiagnostics": {}},
+        },
+    })
+}
+
+/// 絶対パスの `file` URI。
+fn file_uri(path: &Path) -> String {
+    let mut uri = String::from("file://");
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            uri.push(char::from(byte));
+        } else {
+            write!(uri, "%{byte:02X}").expect("writing to a string succeeds");
+        }
+    }
+    uri
+}
+
+/// ステータスバーに収まるように、改行を空白にする。
+fn single_line(text: &str) -> String {
+    text.split(char::is_control)
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}

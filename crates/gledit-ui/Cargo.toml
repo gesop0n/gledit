@@ -17,6 +17,7 @@ required-features = ["e2e"]
 e2e = ["gpui/test-support", "gpui_platform/test-support"]
 
 [dependencies]
+async-channel = "2.5"
 gledit-core = { path = "../gledit-core" }
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders"] }

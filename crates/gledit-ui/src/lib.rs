@@ -6,23 +6,25 @@ mod formatter;
 mod git;
 mod git_view;
 mod layout;
+mod lsp;
 mod picker;
 mod theme;
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gledit_core::{
     CommandLineKind, CursorStyle, DEFAULT_FONT_FAMILY, KeyCode, KeyEvent, KeyModifiers,
-    LaunchTarget, RequestId, SearchDirection, TaskSlot, TextStyleKind, ThemeColor, ThemeConfig,
-    VimMode, VimOutcome, Workspace, WorkspaceEffect, WorkspaceEvent, formatter_input,
-    parse_launch_args,
+    LaunchTarget, LspEvent, ProjectScope, RequestId, SearchDirection, TaskSlot, TextStyleKind,
+    ThemeColor, ThemeConfig, VimMode, VimOutcome, Workspace, WorkspaceEffect, WorkspaceEvent,
+    formatter_input, parse_launch_args,
 };
 use gpui::{
-    App, Bounds, Canvas, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle,
-    Focusable, Font, Hsla, KeyBinding, KeyDownEvent, Pixels, QuitMode, ScrollEvent, ShapedLine,
-    SharedString, Subscription, Task, TextRun, UTF16Selection, UnderlineStyle, Window,
+    AnyElement, App, Bounds, Canvas, ClipboardItem, Context, Entity, EntityInputHandler,
+    FocusHandle, Focusable, Font, Hsla, KeyBinding, KeyDownEvent, Pixels, QuitMode, ScrollEvent,
+    ShapedLine, SharedString, Subscription, Task, TextRun, UTF16Selection, UnderlineStyle, Window,
     WindowBounds, WindowOptions, actions, canvas, div, fill, point, prelude::*, px, size,
 };
 use gpui_platform::application;
@@ -30,6 +32,7 @@ use gpui_platform::application;
 use crate::canvas::EditorCanvasElement;
 use crate::git_view::{GitViewElement, GitViewLayout};
 use crate::layout::{EditorLayout, InputLine};
+use crate::lsp::LspHost;
 use crate::theme::Theme;
 
 // OS-level application shortcuts only (ADR-0006). All Vim grammar lives in `gledit-core`.
@@ -39,6 +42,15 @@ const TAB_BAR_HEIGHT_PX: f32 = 24.0;
 const COMMAND_FONT_SIZE_PX: f32 = 12.0;
 const COMMAND_LINE_HEIGHT_PX: f32 = 18.0;
 /// 検索欄への入力が続く間は、絞り込みや文書内検索を始めないための待ち時間（ADR-0009）。
+/// 言語サーバーから届き、まだ反映していないイベントの上限。超える間は読み取りのスレッドが
+/// 待つため、サーバーの出力もパイプで止まる。
+const LSP_EVENT_CAPACITY: usize = 512;
+/// 1回の更新で反映する言語サーバーのイベントの上限。
+const LSP_EVENT_BATCH: usize = 64;
+/// イベントが残っている場合に、次の反映までに入力と描画へ譲る時間。
+const LSP_EVENT_YIELD: Duration = Duration::from_millis(1);
+/// 終了を要求してから、言語サーバーの停止を待つ時間の上限。
+const QUIT_TIMEOUT: Duration = Duration::from_secs(1);
 const INPUT_DEBOUNCE: Duration = Duration::from_millis(25);
 /// 連続する編集の間は、構文解析を始めないための待ち時間（ADR-0015）。
 const SYNTAX_DEBOUNCE: Duration = Duration::from_millis(40);
@@ -53,11 +65,22 @@ struct GleditAppView {
     applied_config_revision: u64,
     /// 置き換え可能な外部処理の、実行中のタスク。破棄するとキャンセルされる。
     tasks: HashMap<TaskSlot, (RequestId, Task<()>)>,
+    /// 言語サーバーを起動しない場合は `None`。
+    lsp: Option<LspConnection>,
+    /// 終了を要求し、言語サーバーの停止を待っている。
+    closing: bool,
+    _quit_sub: Subscription,
     _activation_sub: Subscription,
 }
 
 impl GleditAppView {
-    fn new(workspace: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `language_servers` が `false` なら、言語サーバーのプロセスを起動しない。
+    fn new(
+        workspace: Workspace,
+        language_servers: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
@@ -75,9 +98,20 @@ impl GleditAppView {
         // Closing the window drops the workspace, so it needs the same guard as `Cmd+Q`.
         let view = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            view.update(cx, |this, cx| this.confirm_close(window, cx))
-                .unwrap_or(true)
+            view.update(cx, |this, cx| {
+                // 停止を待つ間は終了を確認済みのため、もう一度閉じると待たずに閉じる。
+                this.closing || (this.confirm_close(window, cx) && !this.defer_quit(cx))
+            })
+            .unwrap_or(true)
         });
+        // 停止を待たずに終了する場合は、残っているプロセスを強制終了する。
+        let quit_sub = cx.on_app_quit(|this, _| {
+            if let Some(lsp) = &mut this.lsp {
+                lsp.host.kill_all();
+            }
+            async {}
+        });
+        let lsp = language_servers.then(|| LspConnection::new(window, cx));
 
         let mut view = Self {
             focus_handle,
@@ -87,6 +121,9 @@ impl GleditAppView {
             theme: Theme::new(&ThemeConfig::default()),
             applied_config_revision: 0,
             tasks: HashMap::new(),
+            lsp,
+            closing: false,
+            _quit_sub: quit_sub,
             _activation_sub: activation_sub,
         };
         view.apply_appearance(window);
@@ -148,6 +185,13 @@ impl GleditAppView {
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                     continue;
                 }
+                // 送る順を保つため、ここですぐに実行する。
+                WorkspaceEffect::Lsp(command) => {
+                    if let Some(lsp) = &mut self.lsp {
+                        lsp.host.execute(command);
+                    }
+                    continue;
+                }
                 effect => effect,
             };
             let request = effect.request();
@@ -199,11 +243,75 @@ impl GleditAppView {
             TaskSlot::GitStatus | TaskSlot::GitDiff => true,
             TaskSlot::LoadConfig => true,
             TaskSlot::DocumentDiff(document)
+            | TaskSlot::LspRoot(document)
             | TaskSlot::Reload(document)
             | TaskSlot::ExternalCheck(document)
             | TaskSlot::Format(document)
             | TaskSlot::SyntaxParse(document) => self.workspace.is_open(*document),
         });
+    }
+
+    /// 言語サーバーからのイベントを反映する。本文は変わらないため、表示はステータスメッセージが
+    /// 変わった場合だけ更新する。IMEの変換を妨げないように、テキスト入力の通知はしない。
+    fn apply_lsp_events(&mut self, events: Vec<LspEvent>, window: &Window, cx: &mut Context<Self>) {
+        let status = self.workspace.status_message().map(str::to_string);
+        for event in events {
+            if let Some(lsp) = &mut self.lsp {
+                lsp.host.release_exited(&event);
+            }
+            self.workspace.handle_event(WorkspaceEvent::Lsp(event));
+        }
+        self.dispatch_effects(window, cx);
+        if self.closing && !self.workspace.has_running_language_servers() {
+            cx.quit();
+        }
+        if self.workspace.status_message() != status.as_deref() {
+            cx.notify();
+        }
+    }
+
+    /// 終了する。言語サーバーが動いていれば、停止を待ってから終了する。
+    fn quit(&mut self, cx: &mut Context<Self>) {
+        if !self.closing && !self.defer_quit(cx) {
+            cx.quit();
+        }
+    }
+
+    /// 言語サーバーへ終了を指示する。停止を待つ必要があれば `true` を返し、停止を終えるか
+    /// [`QUIT_TIMEOUT`] が過ぎるとアプリを終了する。UIスレッドは止めない。
+    fn defer_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(lsp) = &mut self.lsp else {
+            return false;
+        };
+        for command in self.workspace.shutdown_language_servers() {
+            lsp.host.execute(command);
+        }
+        if !self.workspace.has_running_language_servers() {
+            return false;
+        }
+        self.closing = true;
+        let timeout = cx.background_executor().timer(QUIT_TIMEOUT);
+        cx.spawn(async move |_, cx| {
+            timeout.await;
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+        cx.notify();
+        true
+    }
+
+    /// 言語サーバーの停止を待つ間の画面。入力で内容が変わらないように、入力を受け付ける要素を
+    /// 置かない。
+    fn closing_view(&self) -> AnyElement {
+        div()
+            .flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .bg(self.theme.color(ThemeColor::Background))
+            .text_color(self.theme.color(ThemeColor::Text))
+            .child("Closing…")
+            .into_any_element()
     }
 
     /// 完了したタスクを取り除く。同じスロットの新しい要求のタスクは残す。
@@ -222,7 +330,7 @@ impl GleditAppView {
         self.sync_appearance(window);
         self.dispatch_effects(window, cx);
         if self.workspace.should_quit() {
-            cx.quit();
+            self.quit(cx);
             return;
         }
         self.sync_scroll();
@@ -278,7 +386,7 @@ impl GleditAppView {
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
         if self.confirm_close(window, cx) {
-            cx.quit();
+            self.quit(cx);
         }
     }
 
@@ -356,7 +464,9 @@ impl GleditAppView {
         let outcome = self.workspace.handle_key(core_key);
         self.dispatch_effects(window, cx);
         if self.workspace.should_quit() {
-            cx.quit();
+            // 停止を待つ間に、このキーが文字として入力されないようにする。
+            cx.stop_propagation();
+            self.quit(cx);
             return;
         }
 
@@ -541,6 +651,9 @@ impl EntityInputHandler for GleditAppView {
 
 impl Render for GleditAppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.closing {
+            return self.closing_view();
+        }
         let mode = self.workspace.vim().mode();
         let git_focus = self.workspace.git_view().map(|state| state.focus);
         let (mode_label, mode_bg) = git_focus
@@ -663,6 +776,7 @@ impl Render for GleditAppView {
                     )
                     .child(position),
             )
+            .into_any_element()
     }
 }
 
@@ -788,6 +902,48 @@ fn input_line_element(
     .h(px(COMMAND_LINE_HEIGHT_PX))
 }
 
+/// 言語サーバーのプロセスと、そのイベントの受け取り。
+struct LspConnection {
+    host: LspHost,
+    /// イベントをUIスレッドで反映する。
+    _apply: Task<()>,
+}
+
+impl LspConnection {
+    fn new(window: &Window, cx: &mut Context<GleditAppView>) -> Self {
+        let (sender, events) = async_channel::bounded(LSP_EVENT_CAPACITY);
+        let host = LspHost::new(move |event| {
+            // サーバーごとのスレッドから呼ばれるため、空きを待ってもUIは止まらない。
+            // ウィンドウを閉じた後は受け取る側がないため、エラーは無視する。
+            let _ = sender.send_blocking(event);
+        });
+        let apply = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(first) = events.recv().await {
+                let batch = event_batch(first, &events);
+                let applied = this.update_in(cx, |this, window, cx| {
+                    this.apply_lsp_events(batch, window, cx);
+                });
+                if applied.is_err() {
+                    break;
+                }
+                if !events.is_empty() {
+                    cx.background_executor().timer(LSP_EVENT_YIELD).await;
+                }
+            }
+        });
+        Self {
+            host,
+            _apply: apply,
+        }
+    }
+}
+
+/// `first` に続けて届いているイベントを、合わせて [`LSP_EVENT_BATCH`] 件まで取り出す。
+fn event_batch(first: LspEvent, events: &async_channel::Receiver<LspEvent>) -> Vec<LspEvent> {
+    let rest = std::iter::from_fn(|| events.try_recv().ok()).take(LSP_EVENT_BATCH - 1);
+    std::iter::once(first).chain(rest).collect()
+}
+
 /// `family` を、本文に使えるフォントの名前にする。使えない場合は理由を返す。
 fn usable_font_family(
     window: &Window,
@@ -833,8 +989,9 @@ fn installed_font_family(window: &Window, family: &str) -> Option<String> {
         .find(|name| name.eq_ignore_ascii_case(family))
 }
 
-/// 外部処理を実行する。子プロセスを起動する整形と `git`、設定ファイルの読み込みはここで、
-/// それ以外はコアが実行する。
+/// 外部処理を実行する。子プロセスを起動する整形と `git`、設定ファイルの読み込み、LSP
+/// プロジェクトルートの解決はここで、それ以外はコアが実行する。言語サーバーは常駐するため、
+/// [`LspHost`] が実行する。
 fn run_effect(effect: WorkspaceEffect) -> Option<WorkspaceEvent> {
     match effect {
         WorkspaceEffect::FormatDocument {
@@ -881,6 +1038,26 @@ fn run_effect(effect: WorkspaceEffect) -> Option<WorkspaceEvent> {
             request,
             result: config_file::read(&path),
         }),
+        WorkspaceEffect::ResolveLspRoot {
+            request,
+            document,
+            language,
+            path,
+            workspace_root,
+        } => {
+            // ルートはサーバーを分ける単位のため、同じディレクトリは同じ表記にそろえる。
+            let canonical = |path: PathBuf| std::fs::canonicalize(&path).unwrap_or(path);
+            let scope = ProjectScope {
+                workspace_root: canonical(workspace_root),
+                git_root: None,
+            };
+            let root = scope.lsp_root(&path, Some(&language), |marker| marker.exists());
+            Some(WorkspaceEvent::LspRootResolved {
+                request,
+                document,
+                root: canonical(root),
+            })
+        }
         effect => effect.run(),
     }
 }
@@ -990,7 +1167,7 @@ pub fn run() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| GleditAppView::new(workspace, window, cx)),
+            move |window, cx| cx.new(|cx| GleditAppView::new(workspace, true, window, cx)),
         );
         cx.spawn(async move |_| {
             if let Err(err) = open_task.await {

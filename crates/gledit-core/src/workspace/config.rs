@@ -168,6 +168,7 @@ impl Workspace {
         self.settings.shown_cursors = shown;
         self.settings.config = config;
         self.settings.revision += 1;
+        self.lsp.manager.reconfigure(&self.settings.config);
         if self.diff_tab_width() != diff_tab_width {
             self.clamp_diff_scroll_left();
         }
@@ -184,6 +185,18 @@ impl Workspace {
         self.status_message = Some(match self.status_message.take() {
             Some(other) if other != *notice => format!("{notice}  |  {other}"),
             _ => notice.clone(),
+        });
+    }
+
+    /// 利用者の操作を待たずに届いた `message` を表示する。設定の警告を表示している間は、読まれる
+    /// 前に消えないように、警告の後に並べる。
+    pub(super) fn report_after_config_notice(&mut self, message: String) {
+        let shown = self.status_message.as_deref();
+        self.status_message = Some(match &self.settings.notice {
+            Some(notice) if shown.is_some_and(|shown| shown.starts_with(notice.as_str())) => {
+                format!("{notice}  |  {message}")
+            }
+            _ => message,
         });
     }
 

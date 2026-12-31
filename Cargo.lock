@@ -1670,6 +1670,7 @@ dependencies = [
  "ignore",
  "nucleo-matcher",
  "serde",
+ "serde_json",
  "toml 1.2.3+spec-1.1.0",
  "tree-sitter",
  "tree-sitter-c",
@@ -1687,6 +1688,7 @@ dependencies = [
 name = "gledit-ui"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "gledit-core",
  "gpui",
  "gpui_platform",

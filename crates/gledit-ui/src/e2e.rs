@@ -44,6 +44,17 @@ impl E2eHarness {
         height: f32,
         clipboard: Option<&str>,
     ) -> Self {
+        // テストを動かす環境の言語サーバーで結果が変わらないように、起動しない。
+        Self::launch(workspace, false, width, height, clipboard)
+    }
+
+    fn launch(
+        workspace: Workspace,
+        language_servers: bool,
+        width: f32,
+        height: f32,
+        clipboard: Option<&str>,
+    ) -> Self {
         let text_system = gpui_platform::current_platform(true).text_system();
         let mut cx = HeadlessAppContext::with_platform(
             text_system,
@@ -65,7 +76,7 @@ impl E2eHarness {
 
         let window = cx
             .open_window(size(px(width), px(height)), |window, app| {
-                app.new(|cx| GleditAppView::new(workspace, window, cx))
+                app.new(|cx| GleditAppView::new(workspace, language_servers, window, cx))
             })
             .expect("open headless Metal window");
         let view = window.entity(&cx).expect("root GleditAppView");
@@ -426,7 +437,7 @@ impl E2eHarness {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 15] = [
+    let cases: [(&str, fn()); 16] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -472,6 +483,10 @@ pub fn run_all() {
             e2e_block_cursor_and_translucent_background,
         ),
         ("e2e_jump_history_keys", e2e_jump_history_keys),
+        (
+            "e2e_language_server_runs_with_the_app",
+            e2e_language_server_runs_with_the_app,
+        ),
     ];
 
     for (name, case) in cases {
@@ -821,6 +836,73 @@ fn e2e_jump_history_keys() {
     assert_eq!(harness.cursor(), (0, 0));
     harness.press_key("i", None, Modifiers::control());
     assert_eq!(harness.cursor(), (2, 0));
+}
+
+/// 実際のプロセスを起動して、イベントの反映と終了時の停止を通す。
+fn e2e_language_server_runs_with_the_app() {
+    let temp = std::env::temp_dir().join(format!("gledit_e2e_lsp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).expect("create temp project");
+    let source = temp.join("main.go");
+    let mock = temp.join("mock_server.sh");
+    let log = temp.join("received.log");
+    std::fs::write(&source, "package main\n").expect("write main.go");
+    std::fs::write(&mock, include_str!("lsp/mock_server.sh")).expect("write the mock server");
+
+    let mut workspace = Workspace::new();
+    workspace.load_startup_config(Ok(Some(format!(
+        "[languages.go]\nlsp = {{ program = 'sh', args = ['{}', '{}'] }}\n",
+        mock.display(),
+        log.display()
+    ))));
+    workspace.open_path(&source, None, None);
+    let mut harness = E2eHarness::launch(workspace, true, 640.0, 300.0, None);
+    // サーバーの出力は別のスレッドから届くため、実時間で待つ。
+    harness.cx.allow_parking();
+    for _ in 0..1000 {
+        if harness.status() == "sh: mock warning" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        // イベントを分けて反映する場合の待ち時間は、時計を進めないと終わらない。
+        harness.cx.advance_clock(crate::LSP_EVENT_YIELD);
+        harness.settle();
+    }
+    assert_eq!(harness.status(), "sh: mock warning");
+
+    harness.command("q");
+    // 停止を待つ間は、入力を受け付けない。
+    harness.type_text("ix");
+    assert_eq!(harness.text(), "package main");
+
+    let running = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            view.workspace.has_running_language_servers()
+        })
+    };
+    for _ in 0..1000 {
+        if !running(&harness) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        harness.cx.advance_clock(crate::LSP_EVENT_YIELD);
+        harness.settle();
+    }
+    assert!(!running(&harness));
+
+    let received = std::fs::read_to_string(&log).expect("read the received messages");
+    let position = |method: &str| {
+        received
+            .lines()
+            .position(|line| line.contains(&format!(r#""method":"{method}""#)))
+    };
+    assert!(
+        position("initialize") < position("initialized"),
+        "{received}"
+    );
+    assert!(position("initialized") < position("shutdown"), "{received}");
+    assert!(position("shutdown") < position("exit"), "{received}");
+    let _ = std::fs::remove_dir_all(&temp);
 }
 
 fn e2e_syntax_highlighting() {

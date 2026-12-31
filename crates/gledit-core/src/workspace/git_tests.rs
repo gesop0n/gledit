@@ -687,7 +687,7 @@ fn a_line_diff_without_marks_clears_the_marks_over_unsaved_edits() {
         repo.marks.clear();
         repo.keys(&mut ws, " grq");
 
-        assert_eq!(marked_lines(&ws), [], "{keys:?}");
+        assert_eq!(marked_lines(&ws), [0_usize; 0], "{keys:?}");
     }
 }
 
@@ -788,7 +788,7 @@ fn a_line_diff_of_a_conflicting_file_only_clears_marks() {
 
     repo.marks.clear();
     repo.keys(&mut ws, " grq");
-    assert_eq!(marked_lines(&ws), []);
+    assert_eq!(marked_lines(&ws), [0_usize; 0]);
 }
 
 #[test]

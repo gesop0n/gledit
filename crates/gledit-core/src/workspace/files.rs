@@ -388,6 +388,18 @@ impl Workspace {
                 // タブやディスクの状態は変わらない。
                 return;
             }
+            WorkspaceEvent::LspRootResolved {
+                request,
+                document,
+                root,
+            } => {
+                self.on_lsp_root_resolved(request, document, root);
+                return;
+            }
+            WorkspaceEvent::Lsp(event) => {
+                self.on_lsp_event(event);
+                return;
+            }
             WorkspaceEvent::SearchCompleted {
                 request,
                 document,

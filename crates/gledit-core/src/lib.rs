@@ -15,6 +15,7 @@ pub mod history;
 pub mod indent;
 pub mod jump;
 pub mod language;
+pub mod lsp;
 mod pair;
 pub mod position;
 pub mod project;
@@ -58,6 +59,10 @@ pub use indent::IndentStyle;
 pub use jump::TargetPosition;
 pub use language::{
     HighlightQuery, LanguageDefinition, LanguageId, LanguageRegistry, language_key_for_path,
+};
+pub use lsp::{
+    FrameDecoder, JsonRpcError, JsonRpcId, JsonRpcMessage, LspCommand, LspEvent, LspServerId,
+    LspServerKey, LspServerState, ServerGeneration, encode_frame,
 };
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
 pub use project::ProjectScope;
