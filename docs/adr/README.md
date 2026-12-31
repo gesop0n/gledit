@@ -31,3 +31,5 @@ Gleditの設計判断を記録するディレクトリである。
 | [0016](./0016-git-changes-and-readonly-diff-view.md) | git CLIの非同期実行による2ペイン変更一覧・読み取り専用差分ビューと本文ガター差分を採用する | 採用 | 2026-12-31 |
 | [0017](./0017-project-scope-jumps-and-jump-list.md) | 座標系別の共通ジャンプ型・ペイン所属の移動履歴・用途別プロジェクトルートを採用する | 採用 | 2026-12-31 |
 | [0018](./0018-user-config-and-language-settings.md) | XDG準拠のTOMLユーザー設定・フォールバック警告・言語設定の統一解決を採用する | 採用 | 2026-12-31 |
+| [0019](./0019-project-grep-picker.md) | ignore走査と純Rustスマートケース照合による非同期プロジェクトGrepピッカーを採用する | 採用 | 2026-12-31 |
+| [0020](./0020-lsp-process-and-jsonrpc-transport.md) | 純同期LSP状態機械とUI常駐プロセス管理による双方向JSON-RPC基盤を採用する | 採用 | 2026-12-31 |
