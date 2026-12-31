@@ -1,4 +1,6 @@
 mod canvas;
+#[cfg(feature = "e2e")]
+pub mod e2e;
 mod layout;
 mod picker;
 mod theme;

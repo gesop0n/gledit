@@ -7,6 +7,15 @@ edition.workspace = true
 name = "gle"
 path = "src/main.rs"
 
+[[test]]
+name = "e2e"
+path = "tests/e2e.rs"
+harness = false
+required-features = ["e2e"]
+
+[features]
+e2e = ["gpui/test-support", "gpui_platform/test-support"]
+
 [dependencies]
 gledit-core = { path = "../gledit-core" }
 gpui = "0.3.0"
