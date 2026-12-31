@@ -1,16 +1,18 @@
 mod layout;
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use gledit_core::{
-    ByteOffset, DisplayLine, EditorSession, KeyCode, KeyEvent, KeyModifiers, LaunchTarget,
-    SelectionGranularity, VimMode, VimOutcome, parse_launch_args,
+    ByteOffset, DisplayLine, KeyCode, KeyEvent, KeyModifiers, LaunchTarget, RequestId, Selection,
+    SelectionGranularity, TaskSlot, ViewId, VimMode, VimOutcome, Workspace, WorkspaceEvent,
+    parse_launch_args,
 };
 use gpui::{
     App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, Font, GlobalElementId, Hsla, KeyBinding,
     KeyDownEvent, LayoutId, PaintQuad, Pixels, QuitMode, ScrollDelta, ScrollEvent, ShapedLine,
-    SharedString, Style, Subscription, TextRun, UTF16Selection, UnderlineStyle, Window,
+    SharedString, Style, Subscription, Task, TextRun, UTF16Selection, UnderlineStyle, Window,
     WindowBounds, WindowOptions, actions, canvas, div, fill, point, prelude::*, px, rgb, rgba,
     size,
 };
@@ -29,6 +31,7 @@ const GUTTER_FG_COLOR: u32 = 0x6c7086;
 const ACTIVE_LINE_NUMBER_COLOR: u32 = 0xcdd6f4;
 const TEXT_COLOR: u32 = 0xcdd6f4;
 const STATUS_BG_COLOR: u32 = 0x11111b;
+const TAB_BAR_HEIGHT_PX: f32 = 24.0;
 const CURSOR_NORMAL_COLOR: u32 = 0xf5e0dc;
 const CURSOR_INSERT_COLOR: u32 = 0x89b4fa;
 const SELECTION_BG_RGBA: u32 = 0x45475acc;
@@ -38,26 +41,29 @@ const COMMAND_LINE_HEIGHT_PX: f32 = 18.0;
 
 struct GleditAppView {
     focus_handle: FocusHandle,
-    session: EditorSession,
+    workspace: Workspace,
     layout: EditorLayout,
+    /// 置き換え可能な外部処理の、実行中のタスク。破棄するとキャンセルされる。
+    tasks: HashMap<TaskSlot, (RequestId, Task<()>)>,
     _activation_sub: Subscription,
 }
 
 impl GleditAppView {
-    fn new(session: EditorSession, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(workspace: Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
-                this.session.check_external_change();
+                this.workspace.check_external_changes();
+                this.dispatch_effects(window, cx);
                 window.notify_text_input_changed(&this.focus_handle);
             } else {
-                this.session.on_focus_lost();
+                this.workspace.on_focus_lost();
             }
             cx.notify();
         });
 
-        // Closing the window drops the session, so it needs the same guard as `Cmd+Q`.
+        // Closing the window drops the workspace, so it needs the same guard as `Cmd+Q`.
         let view = cx.entity().downgrade();
         window.on_window_should_close(cx, move |_window, cx| {
             view.update(cx, |this, cx| this.confirm_close(cx))
@@ -66,16 +72,123 @@ impl GleditAppView {
 
         let mut view = Self {
             focus_handle,
-            session,
+            workspace,
             layout: EditorLayout::default(),
+            tasks: HashMap::new(),
             _activation_sub: activation_sub,
         };
+        // 起動引数で指定したファイルを読み込む。
+        view.dispatch_effects(window, cx);
         view.sync_scroll();
         view
     }
 
+    /// Workspaceが要求した外部処理をバックグラウンドで実行し、結果をUIスレッドで反映する
+    /// （ADR-0009）。
+    fn dispatch_effects(&mut self, window: &Window, cx: &mut Context<Self>) {
+        for effect in self.workspace.take_effects() {
+            let request = effect.request();
+            let slot = effect.slot();
+            let work = cx.background_executor().spawn(async move { effect.run() });
+            let task = cx.spawn_in(window, async move |this, cx| {
+                let event = work.await;
+                // ウィンドウを閉じた後は反映先がないため、エラーは無視する。
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if let Some(slot) = slot {
+                        this.remove_finished_task(slot, request);
+                    }
+                    this.apply_event(event, window, cx);
+                });
+            });
+            match slot {
+                Some(slot) => {
+                    self.tasks.insert(slot, (request, task));
+                }
+                // 保存は途中で破棄しない。
+                None => task.detach(),
+            }
+        }
+        // 閉じた文書の処理は、結果を反映する先がないためキャンセルする。
+        self.tasks.retain(|slot, _| match slot {
+            TaskSlot::OpenFile => true,
+            TaskSlot::Reload(document) | TaskSlot::ExternalCheck(document) => {
+                self.workspace.is_open(*document)
+            }
+        });
+    }
+
+    /// 完了したタスクを取り除く。同じスロットの新しい要求のタスクは残す。
+    fn remove_finished_task(&mut self, slot: TaskSlot, request: RequestId) {
+        if self
+            .tasks
+            .get(&slot)
+            .is_some_and(|(current, _)| *current == request)
+        {
+            self.tasks.remove(&slot);
+        }
+    }
+
+    fn apply_event(&mut self, event: WorkspaceEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.cursor_position();
+        self.workspace.handle_event(event);
+        self.dispatch_effects(window, cx);
+        if self.workspace.should_quit() {
+            cx.quit();
+            return;
+        }
+        // ホイールで別の位置を読んでいる場合があるため、カーソルが動いたときだけ追従する。
+        if self.cursor_position() != before {
+            self.sync_scroll();
+        }
+        window.notify_text_input_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn cursor_position(&self) -> (ViewId, Selection) {
+        (
+            self.workspace.active_view_id(),
+            self.workspace.view().selection(),
+        )
+    }
+
+    /// タブが2つ以上あるときに表示するタブ一覧。
+    fn tab_bar(&self) -> Option<impl IntoElement + use<>> {
+        let tabs = self.workspace.tab_summaries();
+        (tabs.len() > 1).then(|| {
+            div()
+                .flex()
+                .h(px(TAB_BAR_HEIGHT_PX))
+                .overflow_hidden()
+                .bg(rgb(STATUS_BG_COLOR))
+                .text_xs()
+                .children(tabs.into_iter().map(|tab| {
+                    let dirty_flag = if tab.dirty { " [+]" } else { "" };
+                    let conflict_flag = if tab.external_conflict {
+                        " [CONFLICT]"
+                    } else {
+                        ""
+                    };
+                    let (bg, fg) = if tab.active {
+                        (BG_COLOR, TEXT_COLOR)
+                    } else {
+                        (STATUS_BG_COLOR, GUTTER_FG_COLOR)
+                    };
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .px_3()
+                        .bg(rgb(bg))
+                        .text_color(rgb(fg))
+                        .child(format!("{}{dirty_flag}{conflict_flag}", tab.title))
+                }))
+        })
+    }
+
     fn confirm_close(&mut self, cx: &mut Context<Self>) -> bool {
-        let may_close = self.session.request_quit();
+        let may_close = self.workspace.request_quit();
         if !may_close {
             cx.notify();
         }
@@ -88,17 +201,19 @@ impl GleditAppView {
         }
     }
 
-    fn on_save(&mut self, _: &Save, _window: &mut Window, cx: &mut Context<Self>) {
-        let _ = self.session.save(false);
+    fn on_save(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace.save(false);
+        self.dispatch_effects(window, cx);
         cx.notify();
     }
 
-    fn on_paste(&mut self, _: &Paste, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.vim().accepts_text_input()
+    fn on_paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.vim().accepts_text_input()
             && let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
-            self.session.commit_text_input(&text);
+            self.workspace.commit_text_input(&text);
+            self.dispatch_effects(window, cx);
             self.sync_scroll();
             cx.notify();
         }
@@ -114,8 +229,9 @@ impl GleditAppView {
             return;
         };
 
-        let outcome = self.session.handle_key(core_key);
-        if self.session.should_quit() {
+        let outcome = self.workspace.handle_key(core_key);
+        self.dispatch_effects(window, cx);
+        if self.workspace.should_quit() {
             cx.quit();
             return;
         }
@@ -141,13 +257,13 @@ impl GleditAppView {
         };
         let lines = self.layout.consume_scroll_px(-delta_px);
         if lines != 0 {
-            self.session.scroll_by_lines(lines);
+            self.workspace.scroll_by_lines(lines);
             cx.notify();
         }
     }
 
     fn sync_scroll(&mut self) {
-        self.session
+        self.workspace
             .ensure_cursor_visible(self.layout.viewport_line_capacity());
     }
 }
@@ -160,7 +276,7 @@ impl Focusable for GleditAppView {
 
 impl EntityInputHandler for GleditAppView {
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.session.vim().accepts_text_input()
+        self.workspace.vim().accepts_text_input()
     }
 
     fn text_for_range(
@@ -170,7 +286,7 @@ impl EntityInputHandler for GleditAppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let (text, actual) = self.session.ime_text_for_range(range_utf16)?;
+        let (text, actual) = self.workspace.ime_text_for_range(range_utf16)?;
         actual_range.replace(actual);
         Some(text)
     }
@@ -181,10 +297,10 @@ impl EntityInputHandler for GleditAppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        if !ignore_disabled_input && !self.session.vim().accepts_text_input() {
+        if !ignore_disabled_input && !self.workspace.vim().accepts_text_input() {
             return None;
         }
-        let (range, reversed) = self.session.ime_selected_range();
+        let (range, reversed) = self.workspace.ime_selected_range();
         Some(UTF16Selection { range, reversed })
     }
 
@@ -193,7 +309,7 @@ impl EntityInputHandler for GleditAppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(self.session.ime_text_len_utf16())
+        Some(self.workspace.ime_text_len_utf16())
     }
 
     fn marked_text_range(
@@ -201,20 +317,22 @@ impl EntityInputHandler for GleditAppView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
-        self.session.ime_marked_range()
+        self.workspace.ime_marked_range()
     }
 
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.session.cancel_composition();
+        self.workspace.cancel_composition();
+        self.dispatch_effects(window, cx);
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
     }
 
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.vim().accepts_text_input()
+        if self.workspace.vim().accepts_text_input()
             && let Some(text) = item.text()
         {
-            self.session.commit_text_input(&text);
+            self.workspace.commit_text_input(&text);
+            self.dispatch_effects(window, cx);
             self.sync_scroll();
             window.notify_text_input_changed(&self.focus_handle);
             cx.notify();
@@ -228,10 +346,11 @@ impl EntityInputHandler for GleditAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.session.vim().accepts_text_input() {
+        if !self.workspace.vim().accepts_text_input() {
             return;
         }
-        self.session.ime_replace_text(range, text);
+        self.workspace.ime_replace_text(range, text);
+        self.dispatch_effects(window, cx);
         self.sync_scroll();
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
@@ -245,11 +364,12 @@ impl EntityInputHandler for GleditAppView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.session.vim().accepts_text_input() {
+        if !self.workspace.vim().accepts_text_input() {
             return;
         }
-        self.session
+        self.workspace
             .ime_replace_and_mark_text(range, new_text, new_selected_range_utf16);
+        self.dispatch_effects(window, cx);
         self.sync_scroll();
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
@@ -263,7 +383,7 @@ impl EntityInputHandler for GleditAppView {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         self.layout
-            .bounds_for_utf16_range(&self.session, range_utf16)
+            .bounds_for_utf16_range(&self.workspace, range_utf16)
     }
 
     fn character_index_for_point(
@@ -323,10 +443,10 @@ impl Element for EditorCanvasElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let view = self.view.read(cx);
-        let session = &view.session;
-        let buf = session.document().buffer();
+        let workspace = &view.workspace;
+        let buf = workspace.document().buffer();
         let line_count = buf.line_count();
-        let scroll_top = session
+        let scroll_top = workspace
             .view()
             .scroll_top_line()
             .min(line_count.saturating_sub(1));
@@ -338,12 +458,12 @@ impl Element for EditorCanvasElement {
         let line_height = EditorLayout::line_height();
         let text_x = EditorLayout::text_origin_x(bounds.left());
 
-        let selection = session.view().selection();
-        let granularity = session.view().granularity();
-        let mode = session.vim().mode();
+        let selection = workspace.view().selection();
+        let granularity = workspace.view().granularity();
+        let mode = workspace.vim().mode();
         let cursor_byte = selection.head;
         let cursor_line = buf.byte_to_point(cursor_byte).line;
-        let composition = session.view().composition();
+        let composition = workspace.view().composition();
 
         let mut lines = Vec::with_capacity(end_line - scroll_top);
         let mut line_numbers = Vec::with_capacity(end_line - scroll_top);
@@ -359,7 +479,7 @@ impl Element for EditorCanvasElement {
             // Splice active IME composition inline into the display text without mutating Document.
             let (source_text, composition_splice) =
                 splice_composition(&raw_text, doc_line_start, composition);
-            let display = DisplayLine::expand(&source_text, session.tab_width());
+            let display = DisplayLine::expand(&source_text, workspace.tab_width());
             let display_len = display.text().len();
             let preedit = composition_splice
                 .map(|(start, len)| display.to_display(start)..display.to_display(start + len));
@@ -556,7 +676,7 @@ impl Element for EditorCanvasElement {
 
 impl Render for GleditAppView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mode = self.session.vim().mode();
+        let mode = self.workspace.vim().mode();
         let (mode_label, mode_bg) = match mode {
             VimMode::Normal => ("NORMAL", 0x89b4fa),
             VimMode::Insert => ("INSERT", 0xa6e3a1),
@@ -569,23 +689,23 @@ impl Render for GleditAppView {
             VimMode::Command => ("COMMAND", 0xf9e2af),
         };
 
-        let file_label = match (self.session.file(), self.session.working_directory()) {
+        let file_label = match (self.workspace.file(), self.workspace.working_directory()) {
             (Some(file), _) => file.path.display().to_string(),
             (None, Some(directory)) => format!("[No Name] in {}", directory.display()),
             (None, None) => "[No Name]".to_string(),
         };
-        let dirty_flag = if self.session.document().is_dirty() {
+        let dirty_flag = if self.workspace.document().is_dirty() {
             " [+]"
         } else {
             ""
         };
-        let conflict_flag = if self.session.has_external_conflict() {
+        let conflict_flag = if self.workspace.has_external_conflict() {
             " [CONFLICT]"
         } else {
             ""
         };
         let eol_label = self
-            .session
+            .workspace
             .file()
             .map(|f| match f.format.line_ending {
                 gledit_core::LineEnding::Lf => "LF",
@@ -593,14 +713,14 @@ impl Render for GleditAppView {
             })
             .unwrap_or("LF");
 
-        let buf = self.session.document().buffer();
-        let cursor = self.session.view().selection().head;
+        let buf = self.workspace.document().buffer();
+        let cursor = self.workspace.view().selection().head;
         let pt = buf.byte_to_point(cursor);
-        let disp_col = buf.byte_to_display_column(cursor, self.session.tab_width());
+        let disp_col = buf.byte_to_display_column(cursor, self.workspace.tab_width());
 
         let center = if mode == VimMode::Command {
             command_line_element(cx.entity()).into_any_element()
-        } else if let Some(msg) = self.session.status_message() {
+        } else if let Some(msg) = self.workspace.status_message() {
             msg.to_string().into_any_element()
         } else {
             format!("{file_label}{dirty_flag}{conflict_flag}").into_any_element()
@@ -618,6 +738,7 @@ impl Render for GleditAppView {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(Self::on_scroll))
+            .children(self.tab_bar())
             .child(
                 div()
                     .flex_1()
@@ -723,10 +844,10 @@ fn command_line_element(view: Entity<GleditAppView>) -> impl IntoElement {
     let prepaint_view = view.clone();
     canvas(
         move |_bounds, window, cx| {
-            let session = &prepaint_view.read(cx).session;
+            let workspace = &prepaint_view.read(cx).workspace;
             let prompt = ":";
-            let text = format!("{prompt}{}", session.command_line_text());
-            let composition = session.composition();
+            let text = format!("{prompt}{}", workspace.command_line_text());
+            let composition = workspace.composition();
             let preedit = composition.map(|c| {
                 let start = prompt.len() + c.replace_range.start.0;
                 start..start + c.text.len()
@@ -834,31 +955,23 @@ fn gpui_key_to_core(event: &KeyDownEvent) -> Option<KeyEvent> {
     Some(KeyEvent::new(code, modifiers))
 }
 
-fn initial_session_from_cli() -> EditorSession {
+fn initial_workspace_from_cli() -> Workspace {
     match parse_launch_args(std::env::args().skip(1)) {
-        LaunchTarget::Empty => EditorSession::new_empty(),
+        LaunchTarget::Empty => Workspace::new(),
         // Opening a directory lands on an empty scratch buffer until a file tree exists.
         LaunchTarget::Directory(dir) => {
-            EditorSession::new_in_directory(&std::fs::canonicalize(&dir).unwrap_or(dir))
+            Workspace::new_in_directory(&std::fs::canonicalize(&dir).unwrap_or(dir))
         }
         LaunchTarget::File { path, line, column } => {
-            if path.exists() {
-                match EditorSession::open_file(&path, line, column) {
-                    Ok(session) => session,
-                    Err(err) => {
-                        eprintln!("gle: failed to open {}: {err}", path.display());
-                        EditorSession::new_empty()
-                    }
-                }
-            } else {
-                EditorSession::new_for_path(&path)
-            }
+            let mut workspace = Workspace::new();
+            workspace.open_path(&path, line, column);
+            workspace
         }
     }
 }
 
 fn main() {
-    let session = initial_session_from_cli();
+    let workspace = initial_workspace_from_cli();
 
     // Each process has one window (ADR-0007), so closing it ends the process. macOS keeps an app
     // running without windows unless it is told otherwise.
@@ -876,7 +989,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| GleditAppView::new(session, window, cx)),
+            move |window, cx| cx.new(|cx| GleditAppView::new(workspace, window, cx)),
         );
         cx.spawn(async move |_| {
             if let Err(err) = open_task.await {

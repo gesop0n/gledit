@@ -2,7 +2,8 @@ pub mod buffer;
 pub mod cli;
 pub mod composition;
 pub mod display;
-pub mod editor;
+mod editor;
+pub mod effect;
 pub mod file_io;
 pub mod history;
 pub mod position;
@@ -10,12 +11,13 @@ pub mod selection;
 pub mod vim;
 pub mod virtual_text;
 mod word;
+pub mod workspace;
 
 pub use buffer::{TextBuffer, TextSnapshot};
 pub use cli::{LaunchTarget, parse_launch_args};
 pub use composition::Composition;
 pub use display::DisplayLine;
-pub use editor::EditorSession;
+pub use effect::{LoadResult, RequestId, TaskSlot, WorkspaceEffect, WorkspaceEvent};
 pub use file_io::{
     ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, FinalNewline, LineEnding,
     check_external_change, load_utf8_file, save_file_atomic,
@@ -29,9 +31,14 @@ pub use vim::{
     VisualExtent,
 };
 pub use virtual_text::{Replacement, VirtualText, utf16_offset_to_str_byte};
+pub use workspace::{TabSummary, Workspace};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DocumentId(pub u64);
+
+/// ビューの識別子。単調増加し、再利用しない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ViewId(pub u64);
 
 /// Monotonically increasing counter incremented on every buffer change, including undo/redo.
 ///
@@ -116,7 +123,14 @@ impl Document {
     ///
     /// Useful for async saves where further edits may occur before the write completes.
     pub fn mark_saved_at(&mut self, node: HistoryNodeId) {
+        self.history.split_at(node);
         self.saved_node = node;
+    }
+
+    /// 現在のテキストを指すノードIDを返す。保存を始めるときに呼び、保存が成功したら
+    /// [`Self::mark_saved_at`] に渡す。
+    pub(crate) fn checkpoint(&mut self, selection: Selection) -> HistoryNodeId {
+        self.history.checkpoint(selection)
     }
 
     pub fn matches_revision(&self, id: DocumentId, revision: DocumentRevision) -> bool {

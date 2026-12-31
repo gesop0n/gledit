@@ -1,0 +1,186 @@
+//! [`Workspace`](crate::Workspace) と外部処理の境界（ADR-0009）。
+//!
+//! Workspaceは必要な外部処理を [`WorkspaceEffect`] として返し、呼び出し側が実行した結果を
+//! [`WorkspaceEvent`] として受け取る。このクレートはスレッドも非同期ランタイムも持たないため、
+//! どのExecutorで実行するかは呼び出し側が決める。
+
+use std::path::PathBuf;
+
+use crate::buffer::TextSnapshot;
+use crate::file_io::{
+    ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, check_external_change,
+    load_utf8_file, normalize_path, save_file_atomic,
+};
+use crate::{DocumentId, DocumentRevision};
+
+/// 非同期要求の識別子。単調増加し、再利用しない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequestId(pub u64);
+
+/// 後から出した要求が前の要求を置き換える単位。呼び出し側は、同じスロットの古いタスクを
+/// 破棄してよい。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TaskSlot {
+    OpenFile,
+    Reload(DocumentId),
+    ExternalCheck(DocumentId),
+}
+
+#[derive(Debug)]
+pub enum WorkspaceEffect {
+    LoadFile {
+        request: RequestId,
+        path: PathBuf,
+    },
+    ReloadFile {
+        request: RequestId,
+        document: DocumentId,
+        revision: DocumentRevision,
+        path: PathBuf,
+    },
+    CheckExternalChange {
+        request: RequestId,
+        document: DocumentId,
+        path: PathBuf,
+        fingerprint: FileFingerprint,
+    },
+    SaveFile {
+        request: RequestId,
+        document: DocumentId,
+        revision: DocumentRevision,
+        path: PathBuf,
+        snapshot: TextSnapshot,
+        format: FileFormat,
+        expected: Option<FileFingerprint>,
+        force: bool,
+        /// 別の表記を指定して保存する場合の、文書自身のパスとフィンガープリント。`path` が同じ
+        /// ファイルを指していたら、通常の保存として競合を確認する。
+        own: Option<(PathBuf, Option<FileFingerprint>)>,
+        /// ほかの文書が開いているファイルの解決した表記。`path` がこれらを指す場合は保存しない。
+        others: Vec<PathBuf>,
+    },
+}
+
+/// 読み込んだ本文とファイル情報。
+pub type LoadResult = Result<(String, FileMeta), FileIoError>;
+
+#[derive(Debug)]
+pub enum WorkspaceEvent {
+    FileLoaded {
+        request: RequestId,
+        /// 要求したパスを解決した表記。ファイルがない場合も設定する。
+        canonical_path: PathBuf,
+        result: LoadResult,
+    },
+    FileReloaded {
+        request: RequestId,
+        document: DocumentId,
+        /// 再読み込みを要求した時点のバージョン。
+        revision: DocumentRevision,
+        result: LoadResult,
+    },
+    ExternalChangeChecked {
+        request: RequestId,
+        document: DocumentId,
+        result: Result<ExternalChange, FileIoError>,
+    },
+    FileSaved {
+        request: RequestId,
+        document: DocumentId,
+        /// 保存した本文のバージョン。
+        revision: DocumentRevision,
+        path: PathBuf,
+        /// 別の表記で指定した `path` が、保存の時点で文書自身のファイルを指していたか。
+        to_own_file: bool,
+        result: Result<FileMeta, FileIoError>,
+        /// 保存を終えた時点で `path` にファイルがあるか。
+        target_exists: bool,
+    },
+}
+
+impl WorkspaceEffect {
+    pub fn request(&self) -> RequestId {
+        match self {
+            Self::LoadFile { request, .. }
+            | Self::ReloadFile { request, .. }
+            | Self::CheckExternalChange { request, .. }
+            | Self::SaveFile { request, .. } => *request,
+        }
+    }
+
+    /// 置き換えの単位。保存は最後まで実行する必要があるため `None` を返す。
+    pub fn slot(&self) -> Option<TaskSlot> {
+        match self {
+            Self::LoadFile { .. } => Some(TaskSlot::OpenFile),
+            Self::ReloadFile { document, .. } => Some(TaskSlot::Reload(*document)),
+            Self::CheckExternalChange { document, .. } => Some(TaskSlot::ExternalCheck(*document)),
+            Self::SaveFile { .. } => None,
+        }
+    }
+
+    /// ファイルI/Oを実行して結果を返す。ブロックするため、UIスレッドの外で呼ぶ。
+    pub fn run(self) -> WorkspaceEvent {
+        match self {
+            Self::LoadFile { request, path } => WorkspaceEvent::FileLoaded {
+                request,
+                canonical_path: normalize_path(&path),
+                result: load_utf8_file(&path),
+            },
+            Self::ReloadFile {
+                request,
+                document,
+                revision,
+                path,
+            } => WorkspaceEvent::FileReloaded {
+                request,
+                document,
+                revision,
+                result: load_utf8_file(&path),
+            },
+            Self::CheckExternalChange {
+                request,
+                document,
+                path,
+                fingerprint,
+            } => WorkspaceEvent::ExternalChangeChecked {
+                request,
+                document,
+                result: check_external_change(&path, &fingerprint),
+            },
+            Self::SaveFile {
+                request,
+                document,
+                revision,
+                path,
+                snapshot,
+                format,
+                expected,
+                force,
+                own,
+                others,
+            } => {
+                let canonical_path = normalize_path(&path);
+                // 文書のパスがシンボリックリンクだと、読み込んだ後にリンク先が変わっていることが
+                // あるため、保存の時点で解決し直して比べる。
+                let own = own.filter(|(own_path, _)| normalize_path(own_path) == canonical_path);
+                let to_own_file = own.is_some();
+                let result = if own.is_none() && others.contains(&canonical_path) {
+                    Err(FileIoError::OpenElsewhere)
+                } else {
+                    let expected = own.and_then(|(_, fingerprint)| fingerprint).or(expected);
+                    save_file_atomic(&path, &snapshot, format, expected.as_ref(), force)
+                };
+                let target_exists = path.exists();
+                WorkspaceEvent::FileSaved {
+                    request,
+                    document,
+                    revision,
+                    path,
+                    to_own_file,
+                    result,
+                    target_exists,
+                }
+            }
+        }
+    }
+}

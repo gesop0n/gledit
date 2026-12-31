@@ -5,7 +5,7 @@
 
 use std::ops::Range;
 
-use super::EditorSession;
+use super::Workspace;
 use crate::buffer::TextBuffer;
 use crate::composition::Composition;
 use crate::position::ByteOffset;
@@ -13,13 +13,13 @@ use crate::selection::Selection;
 use crate::vim::VimMode;
 use crate::virtual_text::{Replacement, VirtualText, utf16_offset_to_str_byte};
 
-impl EditorSession {
+impl Workspace {
     /// Active preedit: of the command line in Command mode, of the document otherwise.
     pub fn composition(&self) -> Option<&Composition> {
         if self.vim.mode() == VimMode::Command {
             self.command_composition.as_ref()
         } else {
-            self.view.composition()
+            self.view().composition()
         }
     }
 
@@ -37,8 +37,8 @@ impl EditorSession {
             ))
         } else {
             f(VirtualText::new(
-                self.document.buffer(),
-                self.view.composition(),
+                self.document().buffer(),
+                self.view().composition(),
             ))
         }
     }
@@ -51,7 +51,7 @@ impl EditorSession {
             let end = ByteOffset(self.vim.command_buffer().len());
             end..end
         } else {
-            self.view.selection().byte_range()
+            self.view().selection().byte_range()
         }
     }
 
@@ -71,7 +71,7 @@ impl EditorSession {
         let selection = if self.vim.mode() == VimMode::Command {
             Selection::cursor(ByteOffset(self.vim.command_buffer().len()))
         } else {
-            self.view.selection()
+            self.view().selection()
         };
         self.with_virtual_text(|text| text.selected_utf16_range(selection))
     }
@@ -108,7 +108,9 @@ impl EditorSession {
             let range = replacement.range.start.0..replacement.range.end.0;
             self.vim.replace_command_text(range, &replacement.text);
         } else {
-            self.replace_in_insert(replacement.range, &replacement.text, cursor);
+            self.editor()
+                .replace_in_insert(replacement.range, &replacement.text, cursor);
+            self.sync_views(self.view().document_id());
         }
     }
 
@@ -166,7 +168,7 @@ impl EditorSession {
         if self.vim.mode() == VimMode::Command {
             self.command_composition = Some(composition);
         } else {
-            self.view.set_composition(composition);
+            self.active_view_mut().set_composition(composition);
         }
     }
 
@@ -177,7 +179,7 @@ impl EditorSession {
 
     /// Cancels active IME composition without modifying the document or command line.
     pub fn cancel_composition(&mut self) {
-        self.view.clear_composition();
+        self.active_view_mut().clear_composition();
         self.command_composition = None;
     }
 

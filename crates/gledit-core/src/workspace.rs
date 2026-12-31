@@ -1,0 +1,508 @@
+//! 複数の文書とビュー、タブ順、Vimの共有状態をまとめる（ADR-0008）。
+//!
+//! ファイルI/Oは実行せず、[`WorkspaceEffect`] として呼び出し側へ渡し、結果を
+//! [`Workspace::handle_event`] で受け取る（ADR-0009）。
+
+mod files;
+mod ime;
+mod lifecycle;
+mod open;
+mod tabs;
+
+#[cfg(test)]
+mod editing_tests;
+#[cfg(test)]
+mod lifecycle_tests;
+#[cfg(test)]
+mod race_tests;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use crate::composition::Composition;
+use crate::editor::{Editor, Register, clamp_normal_cursor};
+use crate::effect::{RequestId, WorkspaceEffect};
+use crate::file_io::{FileMeta, LineEnding};
+use crate::selection::Selection;
+use crate::vim::{EditorCommand, ExCommand, KeyEvent, VimMode, VimOutcome, VimState};
+use crate::{Document, DocumentId, DocumentRevision, EditorView, ViewId};
+
+use files::{InFlightSave, PendingReload, SaveKind, SaveRequest, SaveTarget};
+use lifecycle::{CloseIntent, QUIT_CANCELED, Quit};
+use open::PendingOpen;
+
+/// タブ一覧の表示に使う情報。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabSummary {
+    pub view: ViewId,
+    pub title: String,
+    pub dirty: bool,
+    pub external_conflict: bool,
+    pub active: bool,
+}
+
+#[derive(Debug)]
+struct DocumentEntry {
+    document: Document,
+    file: Option<FileMeta>,
+    external_conflict: bool,
+    /// 実行中の保存。1つの文書につき同時に1件だけにする（ADR-0009）。
+    save: Option<InFlightSave>,
+    /// `save` や、同じファイルへの別の保存を待っている保存。最後の1件だけを残す。
+    queued_save: Option<SaveRequest>,
+    close_after_save: Option<CloseIntent>,
+    /// 最新の再読み込み要求。これより古い結果は破棄する。
+    reload: Option<PendingReload>,
+    /// 最新の外部変更確認。これより古い結果は破棄する。
+    check: Option<RequestId>,
+    /// 実行できなかった外部変更確認がある。
+    pending_check: bool,
+}
+
+impl DocumentEntry {
+    fn new(document: Document, file: Option<FileMeta>) -> Self {
+        Self {
+            document,
+            file,
+            external_conflict: false,
+            save: None,
+            queued_save: None,
+            close_after_save: None,
+            reload: None,
+            check: None,
+            pending_check: false,
+        }
+    }
+
+    /// 保存を実行中か、待っているか。
+    fn is_saving(&self) -> bool {
+        self.save.is_some() || self.queued_save.is_some()
+    }
+
+    /// 無名バッファが実行中または待っている保存で名前にするパス。
+    fn name_being_taken(&self) -> Option<&Path> {
+        match &self.save {
+            Some(save) => (save.kind == SaveKind::TakeName).then_some(save.path.as_path()),
+            None => self.queued_save.as_ref().and_then(SaveRequest::path),
+        }
+    }
+}
+
+/// ファイルシステムを参照せずに絶対パスにする。
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// 開いている文書とビューの所有者。どの文書にも、それを表示するタブが1つ以上ある。
+#[derive(Debug)]
+pub struct Workspace {
+    documents: HashMap<DocumentId, DocumentEntry>,
+    views: HashMap<ViewId, EditorView>,
+    tabs: Vec<ViewId>,
+    active_view: ViewId,
+    previous_view: Option<ViewId>,
+    vim: VimState,
+    register: Option<Register>,
+    /// IME preedit of the command line. The document's preedit lives on [`EditorView`].
+    command_composition: Option<Composition>,
+    /// Directory given on the command line, kept until there is a file tree to open it in.
+    working_directory: Option<PathBuf>,
+    status_message: Option<String>,
+    /// 表示中の保存の失敗を、後から届く結果のメッセージで上書きしないために使う。
+    showing_save_error: bool,
+    tab_width: usize,
+    quit: Quit,
+    pending_open: Option<PendingOpen>,
+    /// 実行中の保存。タブを閉じた文書の保存も、終わるまで残る。
+    saves_in_flight: HashMap<RequestId, SaveTarget>,
+    /// `:wqa` の実行中だけ値を持つ。要求した時点の各文書のバージョンを記録する。
+    quit_after_save: Option<HashMap<DocumentId, DocumentRevision>>,
+    effects: Vec<WorkspaceEffect>,
+    next_document_id: u64,
+    next_view_id: u64,
+    next_request_id: u64,
+}
+
+impl Default for Workspace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Workspace {
+    /// 空の無名バッファを1つ持つ状態で作る。
+    pub fn new() -> Self {
+        Self::from_text("")
+    }
+
+    pub fn from_text(text: &str) -> Self {
+        let document = DocumentId(1);
+        let view = ViewId(1);
+        let entry = DocumentEntry::new(Document::from_text(document, text), None);
+        Self {
+            documents: HashMap::from([(document, entry)]),
+            views: HashMap::from([(view, EditorView::new(document))]),
+            tabs: vec![view],
+            active_view: view,
+            previous_view: None,
+            vim: VimState::new(),
+            register: None,
+            command_composition: None,
+            working_directory: None,
+            status_message: None,
+            showing_save_error: false,
+            tab_width: 4,
+            quit: Quit::default(),
+            pending_open: None,
+            saves_in_flight: HashMap::new(),
+            quit_after_save: None,
+            effects: Vec::new(),
+            next_document_id: 2,
+            next_view_id: 2,
+            next_request_id: 1,
+        }
+    }
+
+    /// Creates an empty buffer for `gle <directory>`.
+    pub fn new_in_directory(directory: &Path) -> Self {
+        let mut workspace = Self::new();
+        workspace.working_directory = Some(directory.to_path_buf());
+        workspace.status_message = Some(format!("[Directory] {}", directory.display()));
+        workspace
+    }
+
+    /// アクティブなタブの文書。
+    pub fn document(&self) -> &Document {
+        &self.active_entry().document
+    }
+
+    /// アクティブなタブのビュー。
+    pub fn view(&self) -> &EditorView {
+        &self.views[&self.active_view]
+    }
+
+    /// アクティブな文書のファイル情報。無名バッファでは `None`。
+    pub fn file(&self) -> Option<&FileMeta> {
+        self.active_entry().file.as_ref()
+    }
+
+    pub fn has_external_conflict(&self) -> bool {
+        self.active_entry().external_conflict
+    }
+
+    /// タブの並び順のビューID。
+    pub fn tabs(&self) -> &[ViewId] {
+        &self.tabs
+    }
+
+    pub fn active_view_id(&self) -> ViewId {
+        self.active_view
+    }
+
+    pub fn view_by_id(&self, view: ViewId) -> Option<&EditorView> {
+        self.views.get(&view)
+    }
+
+    pub fn tab_summaries(&self) -> Vec<TabSummary> {
+        self.tabs
+            .iter()
+            .map(|&view| {
+                let entry = &self.documents[&self.views[&view].document_id()];
+                let title = entry
+                    .file
+                    .as_ref()
+                    .and_then(|file| file.path.file_name())
+                    .map_or_else(
+                        || "[No Name]".to_string(),
+                        |name| name.to_string_lossy().into_owned(),
+                    );
+                TabSummary {
+                    view,
+                    title,
+                    dirty: entry.document.is_dirty(),
+                    external_conflict: entry.external_conflict,
+                    active: view == self.active_view,
+                }
+            })
+            .collect()
+    }
+
+    pub fn vim(&self) -> &VimState {
+        &self.vim
+    }
+
+    pub fn working_directory(&self) -> Option<&Path> {
+        self.working_directory.as_deref()
+    }
+
+    pub fn status_message(&self) -> Option<&str> {
+        self.status_message.as_deref()
+    }
+
+    pub fn tab_width(&self) -> usize {
+        self.tab_width
+    }
+
+    /// 呼び出し側がプロセスを終了してよいか。強制終了でも、実行中の保存が終わるまでは
+    /// `false` を返す。
+    pub fn should_quit(&self) -> bool {
+        match self.quit {
+            Quit::No => false,
+            Quit::AfterSaves => self.saves_in_flight.is_empty(),
+            Quit::Now => true,
+        }
+    }
+
+    /// まだ呼び出し側へ渡していない外部処理を取り出す。入力や結果を反映するたびに呼ぶ。
+    pub fn take_effects(&mut self) -> Vec<WorkspaceEffect> {
+        // IMEの変換の終了など、どの操作で条件がそろっても、ここで保留中の確認を始める。
+        self.start_pending_checks();
+        std::mem::take(&mut self.effects)
+    }
+
+    /// 文書が開いているか。呼び出し側が、閉じた文書の外部処理を取り消すために使う。
+    pub fn is_open(&self, document: DocumentId) -> bool {
+        self.documents.contains_key(&document)
+    }
+
+    pub fn on_focus_lost(&mut self) {
+        self.vim.on_focus_lost();
+    }
+
+    /// Scrolls the viewport without moving the cursor (ADR-0006).
+    pub fn scroll_by_lines(&mut self, delta: isize) {
+        let line_count = self.document().buffer().line_count();
+        self.active_view_mut().scroll_by_lines(delta, line_count);
+    }
+
+    /// Scrolls so that the cursor is inside a viewport of `capacity` lines.
+    pub fn ensure_cursor_visible(&mut self, capacity: usize) {
+        let buf = self.document().buffer();
+        let line = buf.byte_to_point(self.view().selection().head).line;
+        let line_count = buf.line_count();
+        self.active_view_mut()
+            .ensure_line_visible(line, capacity, line_count);
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> VimOutcome {
+        let has_comp = self.composition().is_some();
+        let in_command_line = self.vim.mode() == VimMode::Command;
+        let outcome = self.vim.handle_key(key, has_comp);
+        let interrupts_quit = match &outcome {
+            VimOutcome::Command(cmd) => !self.keeps_waiting_to_quit(cmd),
+            VimOutcome::Pending => !in_command_line,
+            _ => false,
+        };
+        let canceled = interrupts_quit && self.cancel_waiting_quit();
+        if let VimOutcome::Command(cmd) = &outcome {
+            self.execute_command(cmd.clone());
+        }
+        if canceled {
+            self.report_canceled_quit();
+        }
+        outcome
+    }
+
+    /// 保存待ちの強制終了を取り消さないコマンドか。コマンド欄の開閉と、強制終了の繰り返しが
+    /// 当たる。
+    fn keeps_waiting_to_quit(&self, cmd: &EditorCommand) -> bool {
+        match cmd {
+            EditorCommand::EnterCommand | EditorCommand::ExitCommand => true,
+            EditorCommand::ExecuteExCommand(ExCommand::QuitAll { force }) => *force,
+            EditorCommand::ExecuteExCommand(ExCommand::Quit { force }) => {
+                *force && self.tabs.len() == 1
+            }
+            _ => false,
+        }
+    }
+
+    /// 終了の取り消しを知らせる。取り消した操作がメッセージを出した場合は、そちらを残す。
+    fn report_canceled_quit(&mut self) {
+        self.status_message
+            .get_or_insert_with(|| QUIT_CANCELED.to_string());
+    }
+
+    fn execute_command(&mut self, cmd: EditorCommand) {
+        self.clear_status();
+        match cmd {
+            EditorCommand::EnterCommand | EditorCommand::ExitCommand => self.cancel_composition(),
+            EditorCommand::ExecuteExCommand(ex) => {
+                self.command_composition = None;
+                self.execute_ex_command(ex);
+            }
+            EditorCommand::InsertNewline => self.commit_text_input("\n"),
+            EditorCommand::InsertTab => self.commit_text_input("\t"),
+            EditorCommand::NextTab { index: None } => self.cycle_tabs(1),
+            EditorCommand::NextTab { index: Some(index) } => self.go_to_tab(index),
+            EditorCommand::PreviousTab { count } => self.cycle_tabs(-(count as isize)),
+            cmd => {
+                self.editor().execute(cmd);
+                self.sync_views(self.view().document_id());
+            }
+        }
+    }
+
+    fn execute_ex_command(&mut self, ex: ExCommand) {
+        match ex {
+            ExCommand::Write { force, path } => {
+                self.write_active(path.as_deref(), force);
+            }
+            ExCommand::WriteAll { force } => {
+                self.write_all(force);
+            }
+            ExCommand::Quit { force } => self.quit_tab(force),
+            ExCommand::QuitAll { force } => self.quit_all(force),
+            ExCommand::CloseTab { force } => self.close_tab(force),
+            ExCommand::WriteAndQuit { force, path } => self.write_and_close(path.as_deref(), force),
+            ExCommand::WriteAllAndQuit { force } => self.write_all_and_quit(force),
+            ExCommand::Reload { force } => self.reload(force),
+            ExCommand::Edit { force, path } => self.edit_path(Path::new(&path), force),
+            ExCommand::NextTab => self.cycle_tabs(1),
+            ExCommand::PreviousTab => self.cycle_tabs(-1),
+            ExCommand::Unknown(cmd) => {
+                self.status_message = Some(format!("Unknown command: :{cmd}"));
+            }
+        }
+    }
+
+    fn active_entry(&self) -> &DocumentEntry {
+        &self.documents[&self.view().document_id()]
+    }
+
+    /// `document` を表示するタブのうち、並び順で最初のビュー。
+    fn view_of(&self, document: DocumentId) -> Option<ViewId> {
+        self.tabs
+            .iter()
+            .copied()
+            .find(|view| self.views[view].document_id() == document)
+    }
+
+    /// `document` を表示するビューに、IMEの変換中の文字列があるか。
+    fn is_composing(&self, document: DocumentId) -> bool {
+        self.views
+            .values()
+            .any(|view| view.document_id() == document && view.composition().is_some())
+    }
+
+    fn active_view_mut(&mut self) -> &mut EditorView {
+        self.views
+            .get_mut(&self.active_view)
+            .expect("the active view exists")
+    }
+
+    fn entry_mut(&mut self, document: DocumentId) -> &mut DocumentEntry {
+        self.documents
+            .get_mut(&document)
+            .expect("the document is open")
+    }
+
+    fn editor(&mut self) -> Editor<'_> {
+        let view = self
+            .views
+            .get_mut(&self.active_view)
+            .expect("the active view exists");
+        let entry = self
+            .documents
+            .get_mut(&view.document_id())
+            .expect("a view refers to an open document");
+        Editor {
+            line_ending: entry
+                .file
+                .as_ref()
+                .map_or_else(LineEnding::default, |file| file.format.line_ending),
+            document: &mut entry.document,
+            view,
+            vim: &mut self.vim,
+            register: &mut self.register,
+            status_message: &mut self.status_message,
+            tab_width: self.tab_width,
+        }
+    }
+
+    /// 編集の後に、同じ文書を表示するすべてのビューの位置を文書内に収める。
+    fn sync_views(&mut self, document: DocumentId) {
+        let Some(entry) = self.documents.get(&document) else {
+            return;
+        };
+        let buffer = entry.document.buffer();
+        for (&id, view) in &mut self.views {
+            if view.document_id() != document {
+                continue;
+            }
+            view.clamp_scroll(buffer.line_count());
+            // アクティブなビューのカーソルは、編集処理が決めた位置を使う。
+            if id == self.active_view {
+                continue;
+            }
+            view.clear_composition();
+            let selection = view.selection();
+            view.set_selection(Selection::new(
+                clamp_normal_cursor(buffer, selection.anchor),
+                clamp_normal_cursor(buffer, selection.head),
+            ));
+        }
+    }
+
+    /// 開いている文書を、タブの順に重複なく並べる。
+    fn document_ids(&self) -> Vec<DocumentId> {
+        let mut ids = Vec::with_capacity(self.documents.len());
+        for view in &self.tabs {
+            let id = self.views[view].document_id();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    fn label(&self, document: DocumentId) -> String {
+        self.documents
+            .get(&document)
+            .and_then(|entry| entry.file.as_ref())
+            .map_or_else(
+                || "[No Name]".to_string(),
+                |file| file.path.display().to_string(),
+            )
+    }
+
+    /// `document` についてのメッセージを表示する。表示中ではない文書は名前を添える。
+    fn report(&mut self, document: DocumentId, message: &str) {
+        self.status_message = Some(if document == self.view().document_id() {
+            message.to_string()
+        } else {
+            format!("{}: {message}", self.label(document))
+        });
+    }
+
+    fn clear_status(&mut self) {
+        self.status_message = None;
+        self.showing_save_error = false;
+    }
+
+    fn alloc_document_id(&mut self) -> DocumentId {
+        let id = DocumentId(self.next_document_id);
+        self.next_document_id += 1;
+        id
+    }
+
+    fn alloc_view(&mut self, document: DocumentId) -> ViewId {
+        let id = ViewId(self.next_view_id);
+        self.next_view_id += 1;
+        self.views.insert(id, EditorView::new(document));
+        id
+    }
+
+    fn alloc_request_id(&mut self) -> RequestId {
+        let id = RequestId(self.next_request_id);
+        self.next_request_id += 1;
+        id
+    }
+
+    fn insert_document(&mut self, text: &str, file: Option<FileMeta>) -> DocumentId {
+        let id = self.alloc_document_id();
+        let document = Document::from_text(id, text);
+        self.documents
+            .insert(id, DocumentEntry::new(document, file));
+        id
+    }
+}

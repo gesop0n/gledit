@@ -61,6 +61,16 @@ impl AppliedEdit {
     }
 }
 
+/// 保存中のテキストを指すための、トランザクション途中の位置。
+///
+/// 保存が失敗したときにUndo単位が分かれないように、保存が成功するまでは区切らない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Checkpoint {
+    edit_count: usize,
+    node: HistoryNodeId,
+    selection: Selection,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HistoryEntry {
     pub before_node: HistoryNodeId,
@@ -68,12 +78,37 @@ pub(crate) struct HistoryEntry {
     pub edits: Vec<AppliedEdit>,
     pub selection_before: Selection,
     pub selection_after: Selection,
+    checkpoints: Vec<Checkpoint>,
+}
+
+impl HistoryEntry {
+    /// `checkpoints[index]` の位置で2つに分ける。
+    fn split(mut self, index: usize) -> (Self, Self) {
+        let checkpoint = self.checkpoints[index];
+        let mut later = self.checkpoints.split_off(index);
+        later.remove(0);
+        for other in &mut later {
+            other.edit_count -= checkpoint.edit_count;
+        }
+        let second = Self {
+            before_node: checkpoint.node,
+            after_node: self.after_node,
+            edits: self.edits.split_off(checkpoint.edit_count),
+            selection_before: checkpoint.selection,
+            selection_after: self.selection_after,
+            checkpoints: later,
+        };
+        self.after_node = checkpoint.node;
+        self.selection_after = checkpoint.selection;
+        (self, second)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OpenTransaction {
     pub selection_before: Selection,
     pub edits: Vec<AppliedEdit>,
+    checkpoints: Vec<Checkpoint>,
 }
 
 /// Linear delta-based edit history encapsulated behind [`HistoryNodeId`].
@@ -139,6 +174,7 @@ impl EditHistory {
             self.open_transaction = Some(OpenTransaction {
                 selection_before,
                 edits: Vec::new(),
+                checkpoints: Vec::new(),
             });
         }
     }
@@ -160,6 +196,7 @@ impl EditHistory {
                 edits: vec![applied],
                 selection_before,
                 selection_after,
+                checkpoints: Vec::new(),
             };
             self.undo_stack.push(entry);
             self.current_node = after_node;
@@ -173,18 +210,101 @@ impl EditHistory {
         if tx.edits.is_empty() {
             return false;
         }
+        self.push_transaction(tx, selection_after);
+        true
+    }
+
+    fn push_transaction(&mut self, mut tx: OpenTransaction, selection_after: Selection) {
         self.redo_stack.clear();
-        let after_node = self.alloc_node_id();
-        let entry = HistoryEntry {
+        // 末尾の区切りは確定後の状態と同じテキストを指すため、そのIDをそのまま使う。
+        let after_node = match tx.checkpoints.last() {
+            Some(&last) if last.edit_count == tx.edits.len() => {
+                tx.checkpoints.pop();
+                last.node
+            }
+            _ => self.alloc_node_id(),
+        };
+        self.undo_stack.push(HistoryEntry {
             before_node: self.current_node,
             after_node,
             edits: tx.edits,
             selection_before: tx.selection_before,
             selection_after,
-        };
-        self.undo_stack.push(entry);
+            checkpoints: tx.checkpoints,
+        });
         self.current_node = after_node;
-        true
+    }
+
+    /// 現在のテキストを指すノードIDを返す。未コミットの編集がある場合は、[`Self::split_at`] で
+    /// その位置を区切れるように記録する。
+    pub(crate) fn checkpoint(&mut self, selection: Selection) -> HistoryNodeId {
+        let edit_count = match &self.open_transaction {
+            Some(tx) if !tx.edits.is_empty() => tx.edits.len(),
+            _ => return self.current_node,
+        };
+        if let Some(last) = self
+            .open_transaction
+            .as_ref()
+            .and_then(|tx| tx.checkpoints.last())
+            && last.edit_count == edit_count
+        {
+            return last.node;
+        }
+        let node = self.alloc_node_id();
+        if let Some(tx) = &mut self.open_transaction {
+            tx.checkpoints.push(Checkpoint {
+                edit_count,
+                node,
+                selection,
+            });
+        }
+        node
+    }
+
+    /// `node` の位置で履歴を区切り、UndoとRedoがそこで止まるようにする。`node` が区切りとして
+    /// 記録されていなければ何もしない。
+    pub(crate) fn split_at(&mut self, node: HistoryNodeId) {
+        let find = |checkpoints: &[Checkpoint]| checkpoints.iter().position(|c| c.node == node);
+
+        if let Some(tx) = &mut self.open_transaction
+            && let Some(index) = find(&tx.checkpoints)
+        {
+            let open = HistoryEntry {
+                before_node: self.current_node,
+                // 2つ目は開いたままのトランザクションになるため、終了側の値は使わない。
+                after_node: node,
+                edits: std::mem::take(&mut tx.edits),
+                selection_before: tx.selection_before,
+                selection_after: tx.selection_before,
+                checkpoints: std::mem::take(&mut tx.checkpoints),
+            };
+            let (done, rest) = open.split(index);
+            tx.selection_before = rest.selection_before;
+            tx.edits = rest.edits;
+            tx.checkpoints = rest.checkpoints;
+            self.undo_stack.push(done);
+            self.current_node = node;
+            return;
+        }
+
+        if let Some((at, index)) = self
+            .undo_stack
+            .iter()
+            .enumerate()
+            .find_map(|(at, entry)| Some((at, find(&entry.checkpoints)?)))
+        {
+            let (first, second) = self.undo_stack.remove(at).split(index);
+            self.undo_stack.splice(at..at, [first, second]);
+        } else if let Some((at, index)) = self
+            .redo_stack
+            .iter()
+            .enumerate()
+            .find_map(|(at, entry)| Some((at, find(&entry.checkpoints)?)))
+        {
+            // Redoは末尾から取り出すため、後半を先に並べる。
+            let (first, second) = self.redo_stack.remove(at).split(index);
+            self.redo_stack.splice(at..at, [second, first]);
+        }
     }
 
     pub(crate) fn pop_undo(&mut self) -> Option<HistoryEntry> {
@@ -192,17 +312,8 @@ impl EditHistory {
         if let Some(tx) = self.open_transaction.take()
             && !tx.edits.is_empty()
         {
-            self.redo_stack.clear();
-            let after_node = self.alloc_node_id();
             let fallback_sel = tx.selection_before;
-            self.undo_stack.push(HistoryEntry {
-                before_node: self.current_node,
-                after_node,
-                edits: tx.edits,
-                selection_before: tx.selection_before,
-                selection_after: fallback_sel,
-            });
-            self.current_node = after_node;
+            self.push_transaction(tx, fallback_sel);
         }
 
         let entry = self.undo_stack.pop()?;

@@ -1,30 +1,23 @@
-use std::ops::Range;
-use std::path::{Path, PathBuf};
+//! Vim command execution on one document seen through one view.
 
-use crate::composition::Composition;
-use crate::file_io::{
-    ExternalChange, FileFormat, FileIoError, FileMeta, check_external_change, load_utf8_file,
-    save_file_atomic,
-};
+use std::ops::Range;
+
+use crate::file_io::LineEnding;
 use crate::history::TextEdit;
 use crate::position::{ByteOffset, Point};
 use crate::selection::{Selection, SelectionGranularity};
 use crate::vim::{
-    EditorCommand, ExCommand, InsertPosition, KeyEvent, LastEdit, Motion, Operator, OperatorTarget,
-    RepeatableAction, TextObject, VimMode, VimOutcome, VimState, VisualExtent,
+    EditorCommand, InsertPosition, LastEdit, Motion, Operator, OperatorTarget, RepeatableAction,
+    TextObject, VimMode, VimState, VisualExtent,
 };
-use crate::{Document, DocumentId, EditorView, word};
-
-mod ime;
-#[cfg(test)]
-mod tests;
+use crate::{Document, EditorView, TextBuffer, word};
 
 /// Contents of the unnamed register.
 #[derive(Debug, Clone)]
-struct Register {
+pub(crate) struct Register {
     /// For a linewise register: the lines joined by `\n`, without a trailing line break.
-    text: String,
-    linewise: bool,
+    pub(crate) text: String,
+    pub(crate) linewise: bool,
 }
 
 /// Text an operator acts on.
@@ -38,355 +31,37 @@ enum OperatorRange {
     },
 }
 
-/// Whether two paths name the same file, including a file that does not exist yet.
-fn same_file(a: &Path, b: &Path) -> bool {
-    let same = |resolve: fn(&Path) -> std::io::Result<PathBuf>| match (resolve(a), resolve(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    };
-    same(|path| std::path::absolute(path)) || same(|path| path.canonicalize())
+/// Clamps a cursor to a valid Normal-mode position (never past the last grapheme on a line).
+pub(crate) fn clamp_normal_cursor(buf: &TextBuffer, offset: ByteOffset) -> ByteOffset {
+    let clamped = buf.clamp_to_grapheme_boundary(offset);
+    let Point { line, .. } = buf.byte_to_point(clamped);
+    let line_start = buf.line_start_byte(line).unwrap_or(ByteOffset::ZERO);
+    let line_end = buf.line_end_byte(line).unwrap_or(line_start);
+    if line_start == line_end {
+        return line_start;
+    }
+    if clamped >= line_end {
+        buf.prev_grapheme_boundary(line_end)
+    } else {
+        clamped
+    }
 }
 
-/// Pure-Rust editor session coordinating [`Document`], [`EditorView`], [`VimState`], and file I/O.
-#[derive(Debug)]
-pub struct EditorSession {
-    document: Document,
-    view: EditorView,
-    vim: VimState,
-    file: Option<FileMeta>,
-    /// Directory given on the command line, kept until there is a file tree to open it in.
-    working_directory: Option<PathBuf>,
-    register: Option<Register>,
-    /// IME preedit of the command line. The document's preedit lives on [`EditorView`].
-    command_composition: Option<Composition>,
-    status_message: Option<String>,
-    external_conflict: bool,
-    tab_width: usize,
-    should_quit: bool,
+/// アクティブな文書とビュー、およびVimの共有状態を一時的に借用して編集する。
+pub(crate) struct Editor<'a> {
+    pub(crate) document: &'a mut Document,
+    pub(crate) view: &'a mut EditorView,
+    pub(crate) vim: &'a mut VimState,
+    pub(crate) register: &'a mut Option<Register>,
+    pub(crate) status_message: &'a mut Option<String>,
+    /// ファイルの改行コード。改行を含まない文書へ行を貼り付けるときに使う。
+    pub(crate) line_ending: LineEnding,
+    pub(crate) tab_width: usize,
 }
 
-impl EditorSession {
-    pub fn new_empty() -> Self {
-        Self::from_text("")
-    }
-
-    pub fn from_text(text: &str) -> Self {
-        let document = Document::from_text(DocumentId(1), text);
-        let view = EditorView::new(document.id());
-        Self {
-            document,
-            view,
-            vim: VimState::new(),
-            file: None,
-            working_directory: None,
-            register: None,
-            command_composition: None,
-            status_message: None,
-            external_conflict: false,
-            tab_width: 4,
-            should_quit: false,
-        }
-    }
-
-    pub fn open_file(
-        path: &Path,
-        line_1based: Option<usize>,
-        col_1based: Option<usize>,
-    ) -> Result<Self, FileIoError> {
-        let (text, meta) = load_utf8_file(path)?;
-        let mut session = Self::from_text(&text);
-        session.file = Some(meta);
-
-        if let Some(line) = line_1based {
-            let line_idx = line.saturating_sub(1);
-            let col_idx = col_1based.unwrap_or(1).saturating_sub(1);
-            let target = session.document.buffer().display_column_to_byte(
-                line_idx,
-                crate::DisplayColumn(col_idx),
-                session.tab_width,
-            );
-            let clamped = session.clamp_normal_cursor(target);
-            session.view.set_selection(Selection::cursor(clamped));
-        }
-
-        Ok(session)
-    }
-
-    /// Creates a new unsaved session bound to a non-existent file path (e.g., `gle new_file.rs`).
-    pub fn new_for_path(path: &Path) -> Self {
-        let mut session = Self::new_empty();
-        session.file = Some(FileMeta {
-            path: path.to_path_buf(),
-            format: FileFormat::default(),
-            fingerprint: crate::FileFingerprint::from_bytes(&[], None),
-            existed_on_disk: false,
-        });
-        session.status_message = Some(format!("[New File] {}", path.display()));
-        session
-    }
-
-    /// Creates an empty buffer for `gle <directory>`.
-    pub fn new_in_directory(directory: &Path) -> Self {
-        let mut session = Self::new_empty();
-        session.working_directory = Some(directory.to_path_buf());
-        session.status_message = Some(format!("[Directory] {}", directory.display()));
-        session
-    }
-
-    pub fn document(&self) -> &Document {
-        &self.document
-    }
-
-    pub fn view(&self) -> &EditorView {
-        &self.view
-    }
-
-    pub fn vim(&self) -> &VimState {
-        &self.vim
-    }
-
-    pub fn file(&self) -> Option<&FileMeta> {
-        self.file.as_ref()
-    }
-
-    pub fn working_directory(&self) -> Option<&Path> {
-        self.working_directory.as_deref()
-    }
-
-    pub fn status_message(&self) -> Option<&str> {
-        self.status_message.as_deref()
-    }
-
-    pub fn has_external_conflict(&self) -> bool {
-        self.external_conflict
-    }
-
-    pub fn should_quit(&self) -> bool {
-        self.should_quit
-    }
-
-    pub fn tab_width(&self) -> usize {
-        self.tab_width
-    }
-
-    pub fn on_focus_lost(&mut self) {
-        self.vim.on_focus_lost();
-    }
-
-    /// Scrolls the viewport without moving the cursor (ADR-0006).
-    pub fn scroll_by_lines(&mut self, delta: isize) {
-        let line_count = self.document.buffer().line_count();
-        self.view.scroll_by_lines(delta, line_count);
-    }
-
-    /// Scrolls so that the cursor is inside a viewport of `capacity` lines.
-    pub fn ensure_cursor_visible(&mut self, capacity: usize) {
-        let buf = self.document.buffer();
-        let line = buf.byte_to_point(self.view.selection().head).line;
-        self.view
-            .ensure_line_visible(line, capacity, buf.line_count());
-    }
-
-    /// Returns whether the session may be closed. With unsaved changes it refuses and explains
-    /// why in the status message.
-    pub fn request_quit(&mut self) -> bool {
-        if !self.document.is_dirty() {
-            return true;
-        }
-        // The command line would hide the warning.
-        self.vim.cancel_command_line();
-        self.command_composition = None;
-        self.status_message =
-            Some("Unsaved changes (:w to save, :q! to quit without saving)".to_string());
-        false
-    }
-
-    /// Checks for external disk changes (called on window focus gain, ADR-0007).
-    pub fn check_external_change(&mut self) {
-        let Some(meta) = self.file.clone() else {
-            return;
-        };
-        match check_external_change(&meta.path, &meta.fingerprint) {
-            Ok(ExternalChange::Unchanged) => self.external_conflict = false,
-            Ok(ExternalChange::MetadataOnly(new_fp)) => {
-                if let Some(file) = &mut self.file {
-                    file.fingerprint = new_fp;
-                    file.existed_on_disk = true;
-                }
-                self.external_conflict = false;
-            }
-            Ok(ExternalChange::ContentChanged(_)) => {
-                if self.document.is_dirty() {
-                    self.external_conflict = true;
-                    self.status_message =
-                        Some("File changed on disk (:e! to reload, :w! to overwrite)".to_string());
-                } else if self.reload_from_disk(true).is_ok() {
-                    self.status_message = Some("Reloaded from disk".to_string());
-                } else {
-                    self.external_conflict = true;
-                }
-            }
-            Ok(ExternalChange::Missing) => {
-                if meta.existed_on_disk {
-                    self.external_conflict = true;
-                    self.status_message =
-                        Some("File deleted on disk (:w! to recreate)".to_string());
-                }
-            }
-            Err(err) => {
-                self.status_message = Some(format!("External check failed: {err}"));
-            }
-        }
-    }
-
-    pub fn reload_from_disk(&mut self, force: bool) -> Result<(), FileIoError> {
-        let Some(meta) = self.file.clone() else {
-            self.status_message = Some("No file associated with buffer".to_string());
-            return Ok(());
-        };
-        if !force && self.document.is_dirty() {
-            self.status_message =
-                Some("Unsaved changes exist (use :e! to discard and reload)".to_string());
-            return Ok(());
-        }
-
-        let prev_point = self
-            .document
-            .buffer()
-            .byte_to_point(self.view.selection().head);
-        let (text, new_meta) = match load_utf8_file(&meta.path) {
-            Ok(loaded) => loaded,
-            Err(err) => {
-                self.status_message = Some(format!("Reload failed: {err}"));
-                return Err(err);
-            }
-        };
-        self.document.reload_from_text(&text);
-        self.file = Some(new_meta);
-        self.external_conflict = false;
-        self.view.clear_composition();
-
-        let restored = self.document.buffer().point_to_byte(prev_point);
-        let clamped = self.clamp_cursor_for_mode(restored);
-        self.view.set_selection(Selection::cursor(clamped));
-        self.view.clamp_scroll(self.document.buffer().line_count());
-        // Insert mode continues, so keep grouping what is typed into one undo unit.
-        if self.vim.mode() == VimMode::Insert {
-            self.document.begin_transaction(self.view.selection());
-        }
-        self.status_message = Some(format!("Reloaded {}", meta.path.display()));
-        Ok(())
-    }
-
-    pub fn save(&mut self, force: bool) -> Result<(), FileIoError> {
-        let Some(meta) = self.file.clone() else {
-            self.status_message = Some("No file name".to_string());
-            return Ok(());
-        };
-        let expected = meta.existed_on_disk.then_some(&meta.fingerprint);
-
-        match save_file_atomic(
-            &meta.path,
-            self.document.buffer(),
-            meta.format,
-            expected,
-            force,
-        ) {
-            Ok(updated_meta) => {
-                self.finish_save(updated_meta);
-                Ok(())
-            }
-            Err(FileIoError::ExternalConflict) => {
-                self.external_conflict = true;
-                let message = if meta.existed_on_disk && !meta.path.exists() {
-                    "File deleted on disk; save aborted (:w! to recreate)"
-                } else {
-                    "File changed on disk; save aborted (:w! to overwrite, :e! to reload)"
-                };
-                self.status_message = Some(message.to_string());
-                Err(FileIoError::ExternalConflict)
-            }
-            Err(err) => {
-                self.status_message = Some(format!("Save failed: {err}"));
-                Err(err)
-            }
-        }
-    }
-
-    /// `:w <path>`. An unnamed buffer takes the path as its name. A named buffer writes a copy
-    /// there and goes on editing its own file.
-    pub fn save_as(&mut self, path: &Path, force: bool) -> Result<(), FileIoError> {
-        // `join` keeps an absolute `path` as it is.
-        let path = match &self.working_directory {
-            Some(directory) => directory.join(path),
-            None => path.to_path_buf(),
-        };
-        let own = self
-            .file
-            .as_ref()
-            .map(|meta| (meta.path.clone(), meta.format));
-        if let Some((own_path, _)) = &own
-            && same_file(own_path, &path)
-        {
-            return self.save(force);
-        }
-        let format = own
-            .as_ref()
-            .map_or_else(FileFormat::default, |&(_, format)| format);
-
-        match save_file_atomic(&path, self.document.buffer(), format, None, force) {
-            Ok(meta) => {
-                match own {
-                    Some((own_path, _)) => {
-                        self.status_message = Some(format!(
-                            "Written {} (still editing {})",
-                            path.display(),
-                            own_path.display()
-                        ));
-                    }
-                    None => self.finish_save(meta),
-                }
-                Ok(())
-            }
-            Err(FileIoError::ExternalConflict) => {
-                self.status_message =
-                    Some(format!("{} exists (add ! to overwrite)", path.display()));
-                Err(FileIoError::ExternalConflict)
-            }
-            Err(err) => {
-                self.status_message = Some(format!("Save failed: {err}"));
-                Err(err)
-            }
-        }
-    }
-
-    /// Records that the buffer now matches the file `meta` describes.
-    fn finish_save(&mut self, meta: FileMeta) {
-        // Edits of the open Insert transaction were written too. Commit it so the saved state is a
-        // history node, and open the next one because Insert mode continues.
-        if self.document.history().has_uncommitted_edits() {
-            self.document.commit_transaction(self.view.selection());
-            if self.vim.mode() == VimMode::Insert {
-                self.document.begin_transaction(self.view.selection());
-            }
-        }
-        self.document.mark_saved();
-        self.external_conflict = false;
-        self.status_message = Some(format!("Written {}", meta.path.display()));
-        self.file = Some(meta);
-    }
-
-    pub fn handle_key(&mut self, key: KeyEvent) -> VimOutcome {
-        let has_comp = self.composition().is_some();
-        let outcome = self.vim.handle_key(key, has_comp);
-        if let VimOutcome::Command(cmd) = &outcome {
-            self.execute_command(cmd.clone());
-        }
-        outcome
-    }
-
-    fn execute_command(&mut self, cmd: EditorCommand) {
-        self.status_message = None;
+impl Editor<'_> {
+    /// Executes a command that only concerns this document. The workspace handles the others.
+    pub(crate) fn execute(&mut self, cmd: EditorCommand) {
         match cmd {
             EditorCommand::Move { motion, count } => self.execute_move(motion, count),
             EditorCommand::ApplyOperator {
@@ -418,7 +93,7 @@ impl EditorSession {
                         self.view.set_selection(Selection::cursor(clamped));
                         self.view.set_goal_column(None);
                     } else {
-                        self.status_message = Some("Already at oldest change".to_string());
+                        *self.status_message = Some("Already at oldest change".to_string());
                         break;
                     }
                 }
@@ -430,21 +105,14 @@ impl EditorSession {
                         self.view.set_selection(Selection::cursor(clamped));
                         self.view.set_goal_column(None);
                     } else {
-                        self.status_message = Some("Already at newest change".to_string());
+                        *self.status_message = Some("Already at newest change".to_string());
                         break;
                     }
                 }
             }
             EditorCommand::RepeatLastEdit(last_edit) => self.execute_repeat_last_edit(last_edit),
             EditorCommand::EnterInsert(pos) => self.execute_enter_insert(pos),
-            EditorCommand::ExitInsert => {
-                self.view.clear_composition();
-                let cursor = self.cursor_after_leaving_insert(self.view.selection().head);
-                let final_sel = Selection::cursor(cursor);
-                self.document.commit_transaction(final_sel);
-                self.view.set_selection(final_sel);
-                self.view.set_goal_column(None);
-            }
+            EditorCommand::ExitInsert => self.exit_insert(),
             EditorCommand::EnterVisual(granularity) => {
                 self.view.set_granularity(granularity);
                 let head = self.view.selection().head;
@@ -454,55 +122,33 @@ impl EditorSession {
                     self.view.set_selection(Selection::new(head, head));
                 }
             }
-            EditorCommand::ExitVisual => {
-                let head = self.clamp_normal_cursor(self.view.selection().head);
-                self.view.set_granularity(SelectionGranularity::Char);
-                self.view.set_selection(Selection::cursor(head));
-            }
-            EditorCommand::EnterCommand | EditorCommand::ExitCommand => {
-                self.cancel_composition();
-            }
-            EditorCommand::ExecuteExCommand(ex) => {
-                self.command_composition = None;
-                self.execute_ex_command(ex);
-            }
+            EditorCommand::ExitVisual => self.exit_visual(),
             EditorCommand::InsertBackspace => self.execute_insert_backspace(),
-            EditorCommand::InsertNewline => self.commit_text_input("\n"),
-            EditorCommand::InsertTab => self.commit_text_input("\t"),
-        }
-    }
-
-    fn execute_ex_command(&mut self, ex: ExCommand) {
-        match ex {
-            ExCommand::Write { force, path } => {
-                // The failure is reported in the status message.
-                let _ = self.write(path.as_deref(), force);
-            }
-            ExCommand::Quit { force } => {
-                if force || self.request_quit() {
-                    self.should_quit = true;
-                }
-            }
-            ExCommand::WriteAndQuit { force, path } => {
-                if self.write(path.as_deref(), force).is_ok() && !self.document.is_dirty() {
-                    self.should_quit = true;
-                }
-            }
-            ExCommand::Reload { force } => {
-                // The failure is reported in the status message.
-                let _ = self.reload_from_disk(force);
-            }
-            ExCommand::Unknown(cmd) => {
-                self.status_message = Some(format!("Unknown command: :{cmd}"));
+            EditorCommand::EnterCommand
+            | EditorCommand::ExitCommand
+            | EditorCommand::ExecuteExCommand(_)
+            | EditorCommand::InsertNewline
+            | EditorCommand::InsertTab
+            | EditorCommand::NextTab { .. }
+            | EditorCommand::PreviousTab { .. } => {
+                unreachable!("handled by the workspace")
             }
         }
     }
 
-    fn write(&mut self, path: Option<&str>, force: bool) -> Result<(), FileIoError> {
-        match path {
-            Some(path) => self.save_as(Path::new(path), force),
-            None => self.save(force),
-        }
+    pub(crate) fn exit_insert(&mut self) {
+        self.view.clear_composition();
+        let cursor = self.cursor_after_leaving_insert(self.view.selection().head);
+        let final_sel = Selection::cursor(cursor);
+        self.document.commit_transaction(final_sel);
+        self.view.set_selection(final_sel);
+        self.view.set_goal_column(None);
+    }
+
+    pub(crate) fn exit_visual(&mut self) {
+        let head = self.clamp_normal_cursor(self.view.selection().head);
+        self.view.set_granularity(SelectionGranularity::Char);
+        self.view.set_selection(Selection::cursor(head));
     }
 
     fn execute_enter_insert(&mut self, pos: InsertPosition) {
@@ -569,7 +215,12 @@ impl EditorSession {
 
     /// Replaces `range` with `text` as Insert-mode input, leaving the cursor `cursor` bytes into
     /// `text`.
-    fn replace_in_insert(&mut self, range: Range<ByteOffset>, text: &str, cursor: usize) {
+    pub(crate) fn replace_in_insert(
+        &mut self,
+        range: Range<ByteOffset>,
+        text: &str,
+        cursor: usize,
+    ) {
         let buf = self.document.buffer();
         let start = buf.floor_char_boundary(range.start);
         let end = buf.floor_char_boundary(range.end).max(start);
@@ -679,8 +330,8 @@ impl EditorSession {
                 OperatorRange::Chars(ref bytes) if !bytes.is_empty() => {
                     self.store_register(&range);
                     let start = bytes.start;
-                    self.edit_and_place_cursor(TextEdit::delete(bytes.clone()), |session| {
-                        session.clamp_normal_cursor(start)
+                    self.edit_and_place_cursor(TextEdit::delete(bytes.clone()), |editor| {
+                        editor.clamp_normal_cursor(start)
                     });
                 }
                 OperatorRange::Chars(_) => {}
@@ -690,8 +341,8 @@ impl EditorSession {
                         return;
                     }
                     self.store_register(&range);
-                    self.edit_and_place_cursor(TextEdit::delete(bytes), |session| {
-                        session.cursor_on_line(first)
+                    self.edit_and_place_cursor(TextEdit::delete(bytes), |editor| {
+                        editor.cursor_on_line(first)
                     });
                 }
             },
@@ -714,7 +365,7 @@ impl EditorSession {
     }
 
     fn store_register(&mut self, range: &OperatorRange) {
-        self.register = match range {
+        *self.register = match range {
             OperatorRange::Chars(bytes) if bytes.is_empty() => return,
             OperatorRange::Chars(bytes) => Some(Register {
                 text: self.document.buffer().slice_to_string(bytes.clone()),
@@ -762,8 +413,8 @@ impl EditorSession {
         }
         let end = self.advance_graphemes(start, count, line_end);
         self.store_register(&OperatorRange::Chars(start..end));
-        self.edit_and_place_cursor(TextEdit::delete(start..end), |session| {
-            session.clamp_normal_cursor(start)
+        self.edit_and_place_cursor(TextEdit::delete(start..end), |editor| {
+            editor.clamp_normal_cursor(start)
         });
         true
     }
@@ -787,8 +438,8 @@ impl EditorSession {
             } else {
                 (self.line_end(line), format!("{eol}{body}"), line + 1)
             };
-            self.edit_and_place_cursor(TextEdit::insert(at, payload), |session| {
-                session.cursor_on_line(first_pasted_line)
+            self.edit_and_place_cursor(TextEdit::insert(at, payload), |editor| {
+                editor.cursor_on_line(first_pasted_line)
             });
         } else {
             let text = register.text.repeat(count.max(1));
@@ -798,9 +449,9 @@ impl EditorSession {
                 self.document.buffer().next_grapheme_boundary(head)
             };
             let end = ByteOffset(at.0 + text.len());
-            self.edit_and_place_cursor(TextEdit::insert(at, text), |session| {
-                let last = session.document.buffer().prev_grapheme_boundary(end);
-                session.clamp_normal_cursor(last)
+            self.edit_and_place_cursor(TextEdit::insert(at, text), |editor| {
+                let last = editor.document.buffer().prev_grapheme_boundary(end);
+                editor.clamp_normal_cursor(last)
             });
         }
         true
@@ -1121,10 +772,7 @@ impl EditorSession {
         match terminated {
             Some(l) if self.line_start(l + 1).0 - self.line_end(l).0 == 2 => "\r\n",
             Some(_) => "\n",
-            None => self
-                .file
-                .as_ref()
-                .map_or("\n", |file| file.format.line_ending.as_str()),
+            None => self.line_ending.as_str(),
         }
     }
 
@@ -1172,30 +820,8 @@ impl EditorSession {
         line_start
     }
 
-    fn clamp_cursor_for_mode(&self, offset: ByteOffset) -> ByteOffset {
-        match self.vim.mode() {
-            VimMode::Insert | VimMode::Command => {
-                self.document.buffer().clamp_to_grapheme_boundary(offset)
-            }
-            VimMode::Normal | VimMode::Visual { .. } => self.clamp_normal_cursor(offset),
-        }
-    }
-
-    /// Clamps a cursor to a valid Normal-mode position (never past the last grapheme on a line).
-    pub fn clamp_normal_cursor(&self, offset: ByteOffset) -> ByteOffset {
-        let buf = self.document.buffer();
-        let clamped = buf.clamp_to_grapheme_boundary(offset);
-        let Point { line, .. } = buf.byte_to_point(clamped);
-        let line_start = buf.line_start_byte(line).unwrap_or(ByteOffset::ZERO);
-        let line_end = buf.line_end_byte(line).unwrap_or(line_start);
-        if line_start == line_end {
-            return line_start;
-        }
-        if clamped >= line_end {
-            buf.prev_grapheme_boundary(line_end)
-        } else {
-            clamped
-        }
+    fn clamp_normal_cursor(&self, offset: ByteOffset) -> ByteOffset {
+        clamp_normal_cursor(self.document.buffer(), offset)
     }
 
     /// Position of the `count`-th `target` on the cursor line (or next to it for `till`).

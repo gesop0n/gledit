@@ -1,0 +1,661 @@
+//! 保存、再読み込み、外部変更確認（ADR-0007、ADR-0009）。
+
+use std::path::{Path, PathBuf};
+
+use super::{Workspace, absolute};
+use crate::effect::{LoadResult, RequestId, WorkspaceEffect, WorkspaceEvent};
+use crate::file_io::{ExternalChange, FileFormat, FileIoError, FileMeta};
+use crate::history::HistoryNodeId;
+use crate::selection::Selection;
+use crate::vim::VimMode;
+use crate::{DocumentId, DocumentRevision, Point, ViewId, editor};
+
+const CHANGED_ON_DISK: &str = "File changed on disk (:e! to reload, :w! to overwrite)";
+
+#[derive(Debug)]
+pub(super) struct SaveRequest {
+    /// `None` は文書自身のパス。
+    path: Option<PathBuf>,
+    force: bool,
+}
+
+impl SaveRequest {
+    pub(super) fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SaveKind {
+    /// 文書自身のファイルへ保存する。
+    Own,
+    /// 無名バッファが保存先を自分の名前にする。
+    TakeName,
+    /// 名前のある文書の内容を別のファイルへ書き出す。
+    Copy,
+}
+
+#[derive(Debug)]
+pub(super) struct InFlightSave {
+    request: RequestId,
+    node: HistoryNodeId,
+    pub(super) path: PathBuf,
+    pub(super) kind: SaveKind,
+}
+
+/// 実行中の保存が書き込むファイル。タブを閉じた文書の保存も、終わるまで残る。
+#[derive(Debug)]
+pub(super) struct SaveTarget {
+    path: PathBuf,
+    /// 解決した表記。文書自身のファイルへの保存以外は、完了するまで分からない。
+    canonical: Option<PathBuf>,
+}
+
+impl SaveTarget {
+    /// `path` への書き込みだと分かるか。
+    pub(super) fn is(&self, path: &Path) -> bool {
+        self.path == path || self.canonical.as_deref() == Some(path)
+    }
+
+    /// 読み込んだファイルを書き換える可能性があるか。解決した表記が分からない保存は、
+    /// 別の表記で同じファイルを指しているかもしれない。
+    pub(super) fn may_write(&self, path: &Path, canonical_path: &Path) -> bool {
+        self.canonical.is_none() || self.is(path) || self.is(canonical_path)
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.is(&other.path) || other.canonical.as_deref().is_some_and(|path| self.is(path))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PendingReload {
+    request: RequestId,
+    /// `:e!` による、未保存の変更を破棄する再読み込み。
+    force: bool,
+    /// 外部変更確認の結果から始めた自動の再読み込み。
+    after_check: bool,
+}
+
+impl Workspace {
+    /// アクティブな文書を保存する（`Cmd+S`）。
+    pub fn save(&mut self, force: bool) {
+        let canceled = self.cancel_waiting_quit();
+        self.clear_status();
+        self.write_active(None, force);
+        if canceled {
+            self.report_canceled_quit();
+        }
+    }
+
+    /// `:w [path]`。保存を始めるか予約できた場合は `true` を返す。
+    pub(super) fn write_active(&mut self, path: Option<&str>, force: bool) -> bool {
+        let path = path.map(|path| self.resolve_path(Path::new(path)));
+        let document = self.view().document_id();
+        self.request_save(document, SaveRequest { path, force })
+    }
+
+    /// `:wa`。名前のない未保存バッファがある場合は、どの文書も保存しない。
+    pub(super) fn write_all(&mut self, force: bool) -> bool {
+        let unnamed = self.tabs.iter().position(|view| {
+            let entry = &self.documents[&self.views[view].document_id()];
+            entry.document.is_dirty() && entry.file.is_none() && !entry.is_saving()
+        });
+        if let Some(index) = unnamed {
+            self.status_message = Some(format!(
+                "No file name for tab {} (:w <path> there first)",
+                index + 1
+            ));
+            // 後から届く結果のメッセージで、この警告を置き換えない。
+            self.showing_save_error = true;
+            return false;
+        }
+
+        let mut accepted = true;
+        for document in self.document_ids() {
+            if self.documents[&document].document.is_dirty() {
+                accepted &= self.request_save(document, SaveRequest { path: None, force });
+            }
+        }
+        accepted
+    }
+
+    fn request_save(&mut self, document: DocumentId, mut save: SaveRequest) -> bool {
+        let entry = self.entry_mut(document);
+        if entry.save.is_some() {
+            entry.queued_save = Some(save);
+            return true;
+        }
+        // 別の保存を待っている要求は置き換える。無名バッファに付ける予定の名前は引き継ぐ。
+        let waiting = entry.queued_save.take();
+        if entry.file.is_none() && save.path.is_none() {
+            save.path = waiting.and_then(|waiting| waiting.path);
+        }
+        self.start_save(document, save)
+    }
+
+    fn start_save(&mut self, document: DocumentId, save: SaveRequest) -> bool {
+        let own = self.documents[&document].file.clone();
+        let (path, kind) = match (&save.path, &own) {
+            (None, Some(file)) => (file.path.clone(), SaveKind::Own),
+            (None, None) => {
+                // 名前を付ける保存が失敗した場合は、そのエラーの表示を残す。
+                if !self.showing_save_error {
+                    self.report_save_error(document, "No file name");
+                }
+                return false;
+            }
+            // 違う表記は指定どおりに書き込む。同じファイルを指すかは、保存の時点で解決して
+            // 判断する。
+            (Some(path), Some(file)) if absolute(path) == absolute(&file.path) => {
+                (file.path.clone(), SaveKind::Own)
+            }
+            (Some(path), Some(_)) => (path.clone(), SaveKind::Copy),
+            (Some(path), None) => (path.clone(), SaveKind::TakeName),
+        };
+        // 同じファイルを2つの文書が持つと、自分の編集どうしで競合する。
+        if kind != SaveKind::Own
+            && self
+                .find_document(&path)
+                .is_some_and(|other| other != document)
+        {
+            let message = format!("{} is open in another tab", path.display());
+            self.report_save_error(document, &message);
+            return false;
+        }
+
+        let target = SaveTarget {
+            path: absolute(&path),
+            canonical: own
+                .as_ref()
+                .filter(|_| kind == SaveKind::Own)
+                .map(|file| file.canonical_path.clone()),
+        };
+        // 同じファイルへ同時に書き込むと古い内容が後に残るため、実行中の保存を待つ。
+        if self
+            .saves_in_flight
+            .values()
+            .any(|running| running.overlaps(&target))
+        {
+            self.entry_mut(document).queued_save = Some(save);
+            return true;
+        }
+
+        let format = own
+            .as_ref()
+            .map_or_else(FileFormat::default, |file| file.format);
+        let fingerprint_of =
+            |file: &FileMeta| file.existed_on_disk.then(|| file.fingerprint.clone());
+        let expected = own
+            .as_ref()
+            .filter(|_| kind == SaveKind::Own)
+            .and_then(fingerprint_of);
+        let own_for_copy = own
+            .as_ref()
+            .filter(|_| kind == SaveKind::Copy)
+            .map(|file| (file.path.clone(), fingerprint_of(file)));
+        let others = if kind == SaveKind::Own {
+            Vec::new()
+        } else {
+            self.documents
+                .iter()
+                .filter(|&(&id, _)| id != document)
+                .filter_map(|(_, entry)| Some(entry.file.as_ref()?.canonical_path.clone()))
+                .collect()
+        };
+        let selection = self.selection_of(document);
+        let request = self.alloc_request_id();
+
+        let entry = self.entry_mut(document);
+        let node = entry.document.checkpoint(selection);
+        let revision = entry.document.revision();
+        let snapshot = entry.document.snapshot();
+        entry.save = Some(InFlightSave {
+            request,
+            node,
+            path: path.clone(),
+            kind,
+        });
+        // 保存前のディスクを読んだ結果は反映せず、保存後に確認し直す。
+        let reload = entry.reload.take();
+        let check = entry.check.take();
+        entry.pending_check |= reload.is_some() || check.is_some();
+
+        self.saves_in_flight.insert(request, target);
+        self.effects.push(WorkspaceEffect::SaveFile {
+            request,
+            document,
+            revision,
+            path,
+            snapshot,
+            format,
+            expected,
+            force: save.force,
+            own: own_for_copy,
+            others,
+        });
+        true
+    }
+
+    fn selection_of(&self, document: DocumentId) -> Selection {
+        let view = if self.view().document_id() == document {
+            self.active_view
+        } else {
+            self.view_of(document).expect("a document has a view")
+        };
+        self.views[&view].selection()
+    }
+
+    /// 別の保存の完了を待っていた保存を始める。
+    fn start_waiting_saves(&mut self) {
+        for document in self.document_ids() {
+            let entry = self.entry_mut(document);
+            if entry.save.is_some() {
+                continue;
+            }
+            let Some(save) = entry.queued_save.take() else {
+                continue;
+            };
+            if !self.start_save(document, save) {
+                self.abandon_pending_close(document);
+            }
+        }
+    }
+
+    /// `:e` / `:e!`。
+    pub(super) fn reload(&mut self, force: bool) {
+        let document = self.view().document_id();
+        let entry = &self.documents[&document];
+        let refusal = if entry.file.is_none() {
+            "No file associated with buffer"
+        } else if !force && entry.document.is_dirty() {
+            "Unsaved changes exist (use :e! to discard and reload)"
+        } else if entry.is_saving() {
+            "Save in progress; reload after it finishes"
+        } else {
+            self.request_reload(document, force, false);
+            return;
+        };
+        self.status_message = Some(refusal.to_string());
+    }
+
+    fn request_reload(&mut self, document: DocumentId, force: bool, after_check: bool) {
+        let request = self.alloc_request_id();
+        let entry = self.entry_mut(document);
+        let Some(path) = entry.file.as_ref().map(|file| file.path.clone()) else {
+            return;
+        };
+        let revision = entry.document.revision();
+        entry.reload = Some(PendingReload {
+            request,
+            force,
+            after_check,
+        });
+        entry.check = None;
+        self.effects.push(WorkspaceEffect::ReloadFile {
+            request,
+            document,
+            revision,
+            path,
+        });
+    }
+
+    /// Checks for external disk changes (called on window focus gain, ADR-0007).
+    pub fn check_external_changes(&mut self) {
+        for document in self.document_ids() {
+            self.check_document(document);
+        }
+    }
+
+    pub(super) fn check_document(&mut self, document: DocumentId) {
+        let entry = &self.documents[&document];
+        // 保存中と再読み込み中の確認結果は、どの時点のディスクを指すか決まらないため、
+        // 完了後に確認する。
+        if entry.is_saving() || entry.reload.is_some() {
+            self.entry_mut(document).pending_check = true;
+            return;
+        }
+        let Some(file) = &entry.file else {
+            return;
+        };
+        let path = file.path.clone();
+        let fingerprint = file.fingerprint.clone();
+        let request = self.alloc_request_id();
+        self.entry_mut(document).check = Some(request);
+        self.effects.push(WorkspaceEffect::CheckExternalChange {
+            request,
+            document,
+            path,
+            fingerprint,
+        });
+    }
+
+    /// 保存、再読み込み、IMEの変換中に保留した外部変更確認を、実行できる文書から始める。
+    pub(super) fn start_pending_checks(&mut self) {
+        for document in self.document_ids() {
+            let entry = &self.documents[&document];
+            if !entry.pending_check
+                || entry.is_saving()
+                || entry.reload.is_some()
+                || self.is_composing(document)
+            {
+                continue;
+            }
+            self.entry_mut(document).pending_check = false;
+            self.check_document(document);
+        }
+    }
+
+    /// [`WorkspaceEffect`] の実行結果を反映する。古い要求の結果と、閉じた文書の結果は
+    /// 反映しない。
+    pub fn handle_event(&mut self, event: WorkspaceEvent) {
+        match event {
+            WorkspaceEvent::FileLoaded {
+                request,
+                canonical_path,
+                result,
+            } => self.on_file_loaded(request, canonical_path, result),
+            WorkspaceEvent::FileReloaded {
+                request,
+                document,
+                revision,
+                result,
+            } => self.on_file_reloaded(request, document, revision, result),
+            WorkspaceEvent::ExternalChangeChecked {
+                request,
+                document,
+                result,
+            } => self.on_external_change_checked(request, document, result),
+            WorkspaceEvent::FileSaved {
+                request,
+                document,
+                revision,
+                path,
+                to_own_file,
+                result,
+                target_exists,
+            } => {
+                self.saves_in_flight.remove(&request);
+                let save = self
+                    .documents
+                    .get_mut(&document)
+                    .and_then(|entry| entry.save.take_if(|save| save.request == request));
+                let written_by_open_document = save
+                    .as_ref()
+                    .is_some_and(|save| save.kind != SaveKind::Copy);
+                match save {
+                    Some(mut save) => {
+                        // 別の表記で指定した保存先が、文書自身のファイルだった。
+                        if to_own_file {
+                            save.kind = SaveKind::Own;
+                        }
+                        self.on_file_saved(document, save, revision, result, target_exists);
+                    }
+                    None => self.on_closed_document_saved(&path, result),
+                }
+                self.start_waiting_saves();
+                self.retry_pending_open(written_by_open_document);
+                self.quit_if_all_saved();
+            }
+        }
+    }
+
+    fn on_file_reloaded(
+        &mut self,
+        request: RequestId,
+        document: DocumentId,
+        revision: DocumentRevision,
+        result: LoadResult,
+    ) {
+        let composing = self.is_composing(document);
+        let Some(entry) = self.documents.get_mut(&document) else {
+            return;
+        };
+        let Some(reload) = entry.reload.take_if(|reload| reload.request == request) else {
+            return;
+        };
+        let (text, file) = match result {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                entry.external_conflict |= reload.after_check;
+                self.report(document, &format!("Reload failed: {err}"));
+                return;
+            }
+        };
+        // `:e!` は要求した後の入力を、それ以外は未保存の入力すべてを残す。IMEの変換中の
+        // 文字列も入力として扱う。
+        let safe = !composing
+            && if reload.force {
+                entry.document.revision() == revision
+            } else {
+                !entry.document.is_dirty()
+            };
+        if safe {
+            self.apply_reload(document, &text, file, reload.after_check);
+            return;
+        }
+        if composing && !reload.force && !entry.document.is_dirty() {
+            // 変換中の文字列は文書の外にあるため、変換が終わってから確認し直す。
+            entry.pending_check = true;
+            return;
+        }
+        let disk_changed = entry
+            .file
+            .as_ref()
+            .is_none_or(|own| own.fingerprint.content_hash != file.fingerprint.content_hash);
+        if disk_changed {
+            entry.external_conflict = true;
+            self.report(document, CHANGED_ON_DISK);
+        } else {
+            self.report(document, "Reload canceled because the buffer was edited");
+        }
+    }
+
+    fn apply_reload(
+        &mut self,
+        document: DocumentId,
+        text: &str,
+        file: FileMeta,
+        after_check: bool,
+    ) {
+        let buffer = self.documents[&document].document.buffer();
+        let positions: Vec<(ViewId, Point)> = self
+            .views
+            .iter()
+            .filter(|(_, view)| view.document_id() == document)
+            .map(|(&id, view)| (id, buffer.byte_to_point(view.selection().head)))
+            .collect();
+        let mode = self.vim.mode();
+        let active_view = self.active_view;
+        let path = file.path.clone();
+
+        let entry = self
+            .documents
+            .get_mut(&document)
+            .expect("the document is open");
+        entry.document.reload_from_text(text);
+        entry.file = Some(file);
+        entry.external_conflict = false;
+
+        let buffer = entry.document.buffer();
+        for (id, point) in positions {
+            let view = self.views.get_mut(&id).expect("the view exists");
+            let restored = buffer.point_to_byte(point);
+            let typing = id == active_view && matches!(mode, VimMode::Insert | VimMode::Command);
+            let head = if typing {
+                buffer.clamp_to_grapheme_boundary(restored)
+            } else {
+                editor::clamp_normal_cursor(buffer, restored)
+            };
+            view.set_selection(Selection::cursor(head));
+            view.clamp_scroll(buffer.line_count());
+        }
+        // Insert mode continues, so keep grouping what is typed into one undo unit.
+        if mode == VimMode::Insert && self.view().document_id() == document {
+            let selection = self.view().selection();
+            self.entry_mut(document)
+                .document
+                .begin_transaction(selection);
+        }
+
+        if after_check {
+            self.report_unless_save_failed(document, "Reloaded from disk");
+        } else {
+            self.report_unless_save_failed(document, &format!("Reloaded {}", path.display()));
+        }
+    }
+
+    fn on_external_change_checked(
+        &mut self,
+        request: RequestId,
+        document: DocumentId,
+        result: Result<ExternalChange, FileIoError>,
+    ) {
+        let Some(entry) = self.documents.get_mut(&document) else {
+            return;
+        };
+        if entry.check.take_if(|check| *check == request).is_none() {
+            return;
+        }
+        match result {
+            Ok(ExternalChange::Unchanged) => entry.external_conflict = false,
+            Ok(ExternalChange::MetadataOnly(fingerprint)) => {
+                if let Some(file) = &mut entry.file {
+                    file.fingerprint = fingerprint;
+                    file.existed_on_disk = true;
+                }
+                entry.external_conflict = false;
+            }
+            Ok(ExternalChange::ContentChanged(_)) => {
+                if entry.document.is_dirty() {
+                    entry.external_conflict = true;
+                    self.report_unless_save_failed(document, CHANGED_ON_DISK);
+                } else {
+                    self.request_reload(document, false, true);
+                }
+            }
+            Ok(ExternalChange::Missing) => {
+                if entry.file.as_ref().is_some_and(|file| file.existed_on_disk) {
+                    entry.external_conflict = true;
+                    self.report_unless_save_failed(
+                        document,
+                        "File deleted on disk (:w! to recreate)",
+                    );
+                }
+            }
+            Err(err) => {
+                self.report_unless_save_failed(document, &format!("External check failed: {err}"))
+            }
+        }
+    }
+
+    /// 後から届いた確認や再読み込みの結果を表示する。保存の失敗を表示している場合は、
+    /// その表示を残す。
+    fn report_unless_save_failed(&mut self, document: DocumentId, message: &str) {
+        if !self.showing_save_error {
+            self.report(document, message);
+        }
+    }
+
+    fn on_file_saved(
+        &mut self,
+        document: DocumentId,
+        save: InFlightSave,
+        revision: DocumentRevision,
+        result: Result<FileMeta, FileIoError>,
+        target_exists: bool,
+    ) {
+        match result {
+            Ok(file) => self.finish_save(document, &save, revision, file),
+            Err(err) => {
+                self.report_save_failure(document, &save, err, target_exists);
+                // この保存を待っていた操作は、後続の保存が成功しても実行しない。
+                self.abandon_pending_close(document);
+            }
+        }
+        if let Some(queued) = self.entry_mut(document).queued_save.take() {
+            if self.start_save(document, queued) {
+                return;
+            }
+            self.abandon_pending_close(document);
+        }
+        self.close_saved_document(document);
+    }
+
+    /// タブを閉じた後に終わった保存。失敗した場合だけ知らせる。
+    fn on_closed_document_saved(&mut self, path: &Path, result: Result<FileMeta, FileIoError>) {
+        if let Err(err) = result {
+            self.status_message = Some(format!("Save failed: {}: {err}", path.display()));
+            self.showing_save_error = true;
+            self.cancel_pending_quit();
+        }
+    }
+
+    fn finish_save(
+        &mut self,
+        document: DocumentId,
+        save: &InFlightSave,
+        revision: DocumentRevision,
+        file: FileMeta,
+    ) {
+        let written = format!("Written {}", save.path.display());
+        let message = if save.kind == SaveKind::Copy {
+            format!("{written} (still editing {})", self.label(document))
+        } else {
+            let entry = self.entry_mut(document);
+            entry.document.mark_saved_at(save.node);
+            // 別の表記で保存しても、文書のパスは変えない。
+            entry.file = Some(match entry.file.take() {
+                Some(own) => FileMeta {
+                    path: own.path,
+                    ..file
+                },
+                None => file,
+            });
+            entry.external_conflict = false;
+            if entry.document.revision() != revision && entry.document.is_dirty() {
+                format!("{written} (newer changes are not saved)")
+            } else {
+                written
+            }
+        };
+        if !self.showing_save_error {
+            self.status_message = Some(message);
+        }
+    }
+
+    fn report_save_failure(
+        &mut self,
+        document: DocumentId,
+        save: &InFlightSave,
+        err: FileIoError,
+        target_exists: bool,
+    ) {
+        let message = match err {
+            FileIoError::ExternalConflict if save.kind == SaveKind::Own => {
+                let entry = self.entry_mut(document);
+                entry.external_conflict = true;
+                let existed = entry.file.as_ref().is_some_and(|file| file.existed_on_disk);
+                if existed && !target_exists {
+                    "File deleted on disk; save aborted (:w! to recreate)".to_string()
+                } else {
+                    "File changed on disk; save aborted (:w! to overwrite, :e! to reload)"
+                        .to_string()
+                }
+            }
+            FileIoError::ExternalConflict => {
+                format!("{} exists (add ! to overwrite)", save.path.display())
+            }
+            FileIoError::OpenElsewhere => {
+                format!("{} is open in another tab", save.path.display())
+            }
+            err => format!("Save failed: {err}"),
+        };
+        self.report_save_error(document, &message);
+    }
+
+    fn report_save_error(&mut self, document: DocumentId, message: &str) {
+        self.report(document, message);
+        self.showing_save_error = true;
+    }
+}

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use crate::buffer::TextBuffer;
+use crate::buffer::TextSnapshot;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -109,6 +109,9 @@ impl FileFingerprint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileMeta {
     pub path: PathBuf,
+    /// `path` のシンボリックリンクなどを解決した表記。読み込みと保存のときに計算し、
+    /// 同じファイルかどうかの判定に使う。
+    pub canonical_path: PathBuf,
     pub format: FileFormat,
     pub fingerprint: FileFingerprint,
     /// Whether `fingerprint` describes a file that was actually read or written. `false` for a
@@ -133,6 +136,8 @@ pub enum FileIoError {
     InvalidUtf8,
     BinaryFile,
     ExternalConflict,
+    /// 保存先を別の文書が開いている。
+    OpenElsewhere,
 }
 
 impl fmt::Display for FileIoError {
@@ -144,6 +149,7 @@ impl fmt::Display for FileIoError {
             Self::ExternalConflict => {
                 write!(f, "file was modified externally on disk")
             }
+            Self::OpenElsewhere => write!(f, "file is open in another document"),
         }
     }
 }
@@ -172,6 +178,7 @@ pub fn load_utf8_file(path: &Path) -> Result<(String, FileMeta), FileIoError> {
 
     let meta = FileMeta {
         path: path.to_path_buf(),
+        canonical_path: normalize_path(path),
         format,
         fingerprint,
         existed_on_disk: true,
@@ -210,7 +217,7 @@ pub fn check_external_change(
     }
 }
 
-/// Atomically writes `buffer` to `path` using a sibling temporary file and `rename`.
+/// Atomically writes `snapshot` to `path` using a sibling temporary file and `rename`.
 ///
 /// `expected` describes what the caller believes is on disk: `Some` for an existing file with
 /// that fingerprint, `None` for a file that does not exist yet. Unless `force` is set, the save
@@ -218,19 +225,19 @@ pub fn check_external_change(
 /// created by someone else), both before writing and again right before the `rename`.
 pub fn save_file_atomic(
     path: &Path,
-    buffer: &TextBuffer,
+    snapshot: &TextSnapshot,
     format: FileFormat,
     expected: Option<&FileFingerprint>,
     force: bool,
 ) -> Result<FileMeta, FileIoError> {
-    write_atomically(path, buffer, format, expected, force, || {})
+    write_atomically(path, snapshot, format, expected, force, || {})
 }
 
 /// [`save_file_atomic`] with a hook that runs between writing the temporary file and the final
 /// conflict check, so tests can modify the target in that window.
 fn write_atomically(
     path: &Path,
-    buffer: &TextBuffer,
+    snapshot: &TextSnapshot,
     format: FileFormat,
     expected: Option<&FileFingerprint>,
     force: bool,
@@ -253,7 +260,7 @@ fn write_atomically(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    let serialized = serialize(buffer, format);
+    let serialized = serialize(snapshot, format);
     let (mut file, tmp_path) = create_temp_file(|| unique_temp_path(parent))?;
     let write_result = (|| -> Result<Option<SystemTime>, FileIoError> {
         file.write_all(serialized.as_bytes())?;
@@ -280,6 +287,7 @@ fn write_atomically(
 
     Ok(FileMeta {
         path: path.to_path_buf(),
+        canonical_path: normalize_path(path),
         format,
         fingerprint: FileFingerprint::from_bytes(serialized.as_bytes(), modified),
         existed_on_disk: true,
@@ -300,6 +308,24 @@ fn verify_disk_state(path: &Path, expected: Option<&FileFingerprint>) -> Result<
     } else {
         Ok(())
     }
+}
+
+/// 同じファイルを指すパスを同じ表記にそろえる。存在しないファイルは、存在する祖先ディレクトリを
+/// `canonicalize` して残りの名前を結合する。
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    // リンク先がまだ存在しないシンボリックリンクも、保存で書き込む先と同じ表記にする。
+    let target = resolve_target_path(&absolute).unwrap_or(absolute);
+    for ancestor in target.ancestors() {
+        let Ok(base) = ancestor.canonicalize() else {
+            continue;
+        };
+        return match target.strip_prefix(ancestor) {
+            Ok(rest) if !rest.as_os_str().is_empty() => base.join(rest),
+            _ => base,
+        };
+    }
+    target
 }
 
 /// Follows symlinks to the path that should be read or replaced. Unlike `canonicalize`, this also
@@ -345,12 +371,12 @@ fn create_temp_file(mut next_path: impl FnMut() -> PathBuf) -> std::io::Result<(
     ))
 }
 
-fn serialize(buffer: &TextBuffer, format: FileFormat) -> String {
-    let mut out = String::with_capacity(buffer.byte_len().0);
-    let line_count = buffer.line_count();
+fn serialize(snapshot: &TextSnapshot, format: FileFormat) -> String {
+    let mut out = String::with_capacity(snapshot.byte_len().0);
+    let line_count = snapshot.line_count();
     let eol = format.line_ending.as_str();
     for line_idx in 0..line_count {
-        if let Some(text) = buffer.line_text(line_idx) {
+        if let Some(text) = snapshot.line_text(line_idx) {
             out.push_str(&text);
         }
         if line_idx + 1 < line_count {
@@ -358,7 +384,7 @@ fn serialize(buffer: &TextBuffer, format: FileFormat) -> String {
         }
     }
     let terminate = match format.final_newline {
-        FinalNewline::IfNotEmpty => buffer.byte_len().0 > 0,
+        FinalNewline::IfNotEmpty => snapshot.byte_len().0 > 0,
         FinalNewline::Always => true,
         FinalNewline::Never => false,
     };
@@ -384,6 +410,7 @@ fn hash_bytes_128(bytes: &[u8]) -> [u64; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffer::TextBuffer;
 
     fn temp_test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -437,14 +464,26 @@ mod tests {
 
         // Normal save aborts with ExternalConflict.
         assert!(matches!(
-            save_file_atomic(&path, &buf, meta.format, Some(&meta.fingerprint), false),
+            save_file_atomic(
+                &path,
+                &buf.snapshot(),
+                meta.format,
+                Some(&meta.fingerprint),
+                false
+            ),
             Err(FileIoError::ExternalConflict)
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), "external change\r\n");
 
         // Force save overwrites atomically while preserving CRLF.
-        let updated_meta =
-            save_file_atomic(&path, &buf, meta.format, Some(&meta.fingerprint), true).unwrap();
+        let updated_meta = save_file_atomic(
+            &path,
+            &buf.snapshot(),
+            meta.format,
+            Some(&meta.fingerprint),
+            true,
+        )
+        .unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "日本語 first\r\nsecond\r\n"
@@ -468,16 +507,29 @@ mod tests {
         let format = FileFormat::default();
 
         assert!(matches!(
-            save_file_atomic(&path, &buf, format, Some(&meta.fingerprint), false),
+            save_file_atomic(
+                &path,
+                &buf.snapshot(),
+                format,
+                Some(&meta.fingerprint),
+                false
+            ),
             Err(FileIoError::ExternalConflict)
         ));
         assert!(!path.exists());
-        save_file_atomic(&path, &buf, format, Some(&meta.fingerprint), true).unwrap();
+        save_file_atomic(
+            &path,
+            &buf.snapshot(),
+            format,
+            Some(&meta.fingerprint),
+            true,
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "edited\n");
 
         // A path that was expected to be new now holds someone else's content.
         assert!(matches!(
-            save_file_atomic(&path, &buf, format, None, false),
+            save_file_atomic(&path, &buf.snapshot(), format, None, false),
             Err(FileIoError::ExternalConflict)
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -493,7 +545,7 @@ mod tests {
 
         let result = write_atomically(
             &path,
-            &buf,
+            &buf.snapshot(),
             meta.format,
             Some(&meta.fingerprint),
             false,
@@ -542,7 +594,7 @@ mod tests {
 
         let buf = TextBuffer::from_text("hello");
         let format = FileFormat::default();
-        save_file_atomic(&link, &buf, format, None, false).unwrap();
+        save_file_atomic(&link, &buf.snapshot(), format, None, false).unwrap();
 
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert!(fs::symlink_metadata(&middle).unwrap().is_symlink());
@@ -554,7 +606,7 @@ mod tests {
         // A loop is an error rather than something to overwrite.
         let looped = dir.join("loop");
         symlink("loop", &looped).unwrap();
-        assert!(save_file_atomic(&looped, &buf, format, None, true).is_err());
+        assert!(save_file_atomic(&looped, &buf.snapshot(), format, None, true).is_err());
         assert!(fs::symlink_metadata(&looped).unwrap().is_symlink());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -584,8 +636,14 @@ mod tests {
                 "{file:?}"
             );
 
-            let saved =
-                save_file_atomic(&path, &buf, meta.format, Some(&meta.fingerprint), false).unwrap();
+            let saved = save_file_atomic(
+                &path,
+                &buf.snapshot(),
+                meta.format,
+                Some(&meta.fingerprint),
+                false,
+            )
+            .unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), file, "{file:?}");
             assert_eq!(
                 saved.fingerprint.content_hash,
@@ -596,7 +654,14 @@ mod tests {
         // Emptying a file leaves it empty rather than with one blank line.
         fs::write(&path, "a\n").unwrap();
         let (_, meta) = load_utf8_file(&path).unwrap();
-        save_file_atomic(&path, &TextBuffer::new(), meta.format, None, true).unwrap();
+        save_file_atomic(
+            &path,
+            &TextBuffer::new().snapshot(),
+            meta.format,
+            None,
+            true,
+        )
+        .unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "");
         let _ = fs::remove_dir_all(&dir);
     }

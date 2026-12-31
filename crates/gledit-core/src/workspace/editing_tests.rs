@@ -1,47 +1,92 @@
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::*;
-use crate::vim::KeyCode;
+use super::Workspace;
+use crate::vim::{KeyCode, KeyEvent, VimMode, VimOutcome};
+use crate::{ByteOffset, Point};
 
 /// Feeds keys the way the GPUI adapter does: printable characters that Vim defers to the input
 /// method arrive as committed text. `\x1b` is Esc, `\n` Enter, `\t` Tab, `\x08` Backspace and
 /// `\x12` Ctrl+R.
-fn press(session: &mut EditorSession, keys: &str) {
+pub(super) fn press(session: &mut Workspace, keys: &str) {
     for ch in keys.chars() {
-        let key = match ch {
-            '\x1b' => KeyEvent::escape(),
-            '\n' => KeyEvent::enter(),
-            '\t' => KeyEvent::tab(),
-            '\x08' => KeyEvent::backspace(),
-            '\x12' => KeyEvent::ctrl_char('r'),
-            _ => KeyEvent::new(KeyCode::Char(ch), Default::default()),
-        };
-        if session.handle_key(key) == VimOutcome::ExpectTextInput {
-            session.commit_text_input(&ch.to_string());
+        type_key(session, ch);
+        run_effects(session);
+    }
+}
+
+/// [`press`] と同じキー入力を送るが、外部処理は実行せず保留する。
+pub(super) fn type_keys(session: &mut Workspace, keys: &str) {
+    for ch in keys.chars() {
+        type_key(session, ch);
+    }
+}
+
+fn type_key(session: &mut Workspace, ch: char) {
+    let key = match ch {
+        '\x1b' => KeyEvent::escape(),
+        '\n' => KeyEvent::enter(),
+        '\t' => KeyEvent::tab(),
+        '\x08' => KeyEvent::backspace(),
+        '\x12' => KeyEvent::ctrl_char('r'),
+        _ => KeyEvent::new(KeyCode::Char(ch), Default::default()),
+    };
+    if session.handle_key(key) == VimOutcome::ExpectTextInput {
+        session.commit_text_input(&ch.to_string());
+    }
+}
+
+/// UIの代わりに、要求された外部処理を順にすべて実行する。
+pub(super) fn run_effects(session: &mut Workspace) {
+    loop {
+        let effects = session.take_effects();
+        if effects.is_empty() {
+            break;
+        }
+        for effect in effects {
+            session.handle_event(effect.run());
         }
     }
 }
 
-fn session(text: &str, keys: &str) -> EditorSession {
-    let mut session = EditorSession::from_text(text);
+pub(super) fn open(path: &Path, line: Option<usize>, column: Option<usize>) -> Workspace {
+    let mut session = Workspace::new();
+    session.open_path(path, line, column);
+    run_effects(&mut session);
+    assert!(session.file().is_some(), "{:?}", session.status_message());
+    session
+}
+
+fn check_external_change(session: &mut Workspace) {
+    session.check_external_changes();
+    run_effects(session);
+}
+
+fn save(session: &mut Workspace, force: bool) {
+    session.save(force);
+    run_effects(session);
+}
+
+fn session(text: &str, keys: &str) -> Workspace {
+    let mut session = Workspace::from_text(text);
     press(&mut session, keys);
     session
 }
 
-fn text(session: &EditorSession) -> String {
+fn text(session: &Workspace) -> String {
     let buf = session.document().buffer();
     buf.slice_to_string(ByteOffset::ZERO..buf.byte_len())
 }
 
-fn cursor(session: &EditorSession) -> usize {
+fn cursor(session: &Workspace) -> usize {
     session.view().selection().head.0
 }
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
             "gledit-session-{}-{}",
@@ -52,7 +97,7 @@ impl TempDir {
         Self(path)
     }
 
-    fn file(&self, name: &str, content: &str) -> PathBuf {
+    pub(super) fn file(&self, name: &str, content: &str) -> PathBuf {
         let path = self.0.join(name);
         fs::write(&path, content).unwrap();
         path
@@ -67,7 +112,7 @@ impl Drop for TempDir {
 
 #[test]
 fn ciw_with_japanese_ime_undo_and_dot_repeat_work_end_to_end() {
-    let mut session = EditorSession::from_text("hello world");
+    let mut session = Workspace::from_text("hello world");
 
     // `ciw` deletes "hello" and enters Insert mode.
     press(&mut session, "ciw");
@@ -104,7 +149,7 @@ fn external_change_reloads_when_clean_and_flags_conflict_when_dirty() {
     let dir = TempDir::new();
     let path = dir.file("note.txt", "line1\nline2\n");
 
-    let mut session = EditorSession::open_file(&path, Some(2), Some(1)).unwrap();
+    let mut session = open(&path, Some(2), Some(1));
     assert_eq!(
         session
             .document()
@@ -116,7 +161,7 @@ fn external_change_reloads_when_clean_and_flags_conflict_when_dirty() {
     // Clean buffer auto-reloads on focus check, without rewinding the revision.
     let revision = session.document().revision();
     fs::write(&path, "updated1\nupdated2\n").unwrap();
-    session.check_external_change();
+    check_external_change(&mut session);
     assert_eq!(text(&session), "updated1\nupdated2");
     assert!(session.document().revision() > revision);
     assert!(!session.has_external_conflict());
@@ -125,13 +170,16 @@ fn external_change_reloads_when_clean_and_flags_conflict_when_dirty() {
     press(&mut session, "x");
     assert!(session.document().is_dirty());
     fs::write(&path, "from-agent\n").unwrap();
-    session.check_external_change();
+    check_external_change(&mut session);
     assert!(session.has_external_conflict());
     assert!(text(&session).starts_with("updated1"));
 
     // Normal `:w` refuses to overwrite; `:w!` forces save.
-    assert!(session.save(false).is_err());
-    assert!(session.save(true).is_ok());
+    save(&mut session, false);
+    assert!(session.status_message().unwrap().contains("save aborted"));
+    assert!(session.document().is_dirty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "from-agent\n");
+    save(&mut session, true);
     assert!(!session.has_external_conflict());
     assert!(!session.document().is_dirty());
 }
@@ -140,10 +188,10 @@ fn external_change_reloads_when_clean_and_flags_conflict_when_dirty() {
 fn deleted_file_is_reported_and_only_recreated_with_force() {
     let dir = TempDir::new();
     let path = dir.file("note.txt", "content");
-    let mut session = EditorSession::open_file(&path, None, None).unwrap();
+    let mut session = open(&path, None, None);
 
     fs::remove_file(&path).unwrap();
-    session.check_external_change();
+    check_external_change(&mut session);
     assert!(session.has_external_conflict());
     assert!(session.status_message().unwrap().contains("deleted"));
 
@@ -160,9 +208,9 @@ fn deleted_file_is_reported_and_only_recreated_with_force() {
 fn new_file_saves_without_force_and_is_not_reported_as_deleted() {
     let dir = TempDir::new();
     let path = dir.0.join("new.txt");
-    let mut session = EditorSession::new_for_path(&path);
+    let mut session = open(&path, None, None);
 
-    session.check_external_change();
+    check_external_change(&mut session);
     assert!(!session.has_external_conflict());
     press(&mut session, "ihi\x1b:w\n");
     assert_eq!(fs::read_to_string(&path).unwrap(), "hi\n");
@@ -173,10 +221,10 @@ fn new_file_saves_without_force_and_is_not_reported_as_deleted() {
 fn saving_during_insert_mode_splits_undo_at_the_save_point() {
     let dir = TempDir::new();
     let path = dir.file("note.txt", "base");
-    let mut session = EditorSession::open_file(&path, None, None).unwrap();
+    let mut session = open(&path, None, None);
 
     press(&mut session, "A1");
-    session.save(false).unwrap();
+    save(&mut session, false);
     assert!(!session.document().is_dirty());
     press(&mut session, "23\x1b");
     assert!(session.document().is_dirty());
@@ -193,11 +241,12 @@ fn saving_during_insert_mode_splits_undo_at_the_save_point() {
 fn failed_save_during_insert_mode_does_not_split_the_undo_unit() {
     let dir = TempDir::new();
     let path = dir.file("note.txt", "base");
-    let mut session = EditorSession::open_file(&path, None, None).unwrap();
+    let mut session = open(&path, None, None);
 
     press(&mut session, "A1");
     fs::write(&path, "changed elsewhere").unwrap();
-    assert!(session.save(false).is_err());
+    save(&mut session, false);
+    assert!(session.status_message().unwrap().contains("save aborted"));
     press(&mut session, "2\x1bu");
     assert_eq!(text(&session), "base");
 }
@@ -206,18 +255,18 @@ fn failed_save_during_insert_mode_does_not_split_the_undo_unit() {
 fn reload_during_insert_mode_still_groups_typing_into_one_undo_unit() {
     let dir = TempDir::new();
     let path = dir.file("note.txt", "old");
-    let mut session = EditorSession::open_file(&path, None, None).unwrap();
+    let mut session = open(&path, None, None);
 
     press(&mut session, "i");
     fs::write(&path, "new content").unwrap();
-    session.check_external_change();
+    check_external_change(&mut session);
     press(&mut session, "ab\x1bu");
     assert_eq!(text(&session), "new content");
 }
 
 #[test]
 fn quitting_is_refused_while_there_are_unsaved_changes() {
-    let mut session = EditorSession::from_text("abc");
+    let mut session = Workspace::from_text("abc");
     assert!(session.request_quit());
 
     // Uncommitted Insert-mode typing already counts.
@@ -236,7 +285,7 @@ fn quitting_is_refused_while_there_are_unsaved_changes() {
 
 #[test]
 fn directory_argument_is_kept() {
-    let session = EditorSession::new_in_directory(Path::new("/some/project"));
+    let session = Workspace::new_in_directory(Path::new("/some/project"));
     assert_eq!(
         session.working_directory(),
         Some(Path::new("/some/project"))
@@ -588,7 +637,7 @@ fn counted_capital_g_goes_to_that_line() {
         .map(|line| format!("  {line}"))
         .collect::<Vec<_>>()
         .join("\n");
-    let line_of = |s: &EditorSession| {
+    let line_of = |s: &Workspace| {
         s.document()
             .buffer()
             .byte_to_point(s.view().selection().head)
@@ -665,7 +714,7 @@ fn final_line_break_of_a_file_is_not_an_extra_line() {
     ];
     for (content, keys, saved) in cases {
         let path = dir.file("case.txt", content);
-        let mut s = EditorSession::open_file(&path, None, None).unwrap();
+        let mut s = open(&path, None, None);
         press(&mut s, keys);
         press(&mut s, ":w\n");
         assert_eq!(
@@ -684,7 +733,7 @@ fn final_line_break_of_a_file_is_not_an_extra_line() {
     }
 
     let path = dir.file("note.txt", "a\nb\n");
-    let mut s = EditorSession::open_file(&path, None, None).unwrap();
+    let mut s = open(&path, None, None);
     assert_eq!(s.document().buffer().line_count(), 2);
     press(&mut s, "G");
     assert_eq!(cursor(&s), 2);
@@ -695,7 +744,7 @@ fn unnamed_buffer_takes_the_path_it_is_written_to() {
     let dir = TempDir::new();
 
     // `gle <directory>`: relative paths are resolved against that directory.
-    let mut s = EditorSession::new_in_directory(&dir.0);
+    let mut s = Workspace::new_in_directory(&dir.0);
     press(&mut s, "ihi\x1b:w my note.txt\n");
     let path = dir.0.join("my note.txt");
     assert_eq!(fs::read_to_string(&path).unwrap(), "hi\n");
@@ -707,7 +756,7 @@ fn unnamed_buffer_takes_the_path_it_is_written_to() {
 
     // An existing file is only replaced with `!`.
     let taken = dir.file("taken.txt", "keep me");
-    let mut s = EditorSession::from_text("new");
+    let mut s = Workspace::from_text("new");
     press(&mut s, &format!(":w {}\n", taken.display()));
     assert_eq!(fs::read_to_string(&taken).unwrap(), "keep me");
     assert!(s.status_message().unwrap().contains("add !"));
@@ -718,13 +767,13 @@ fn unnamed_buffer_takes_the_path_it_is_written_to() {
     assert_eq!(fs::read_to_string(&taken).unwrap(), "new\n");
     assert_eq!(s.file().unwrap().path, taken);
 
-    let mut s = EditorSession::new_in_directory(&dir.0);
+    let mut s = Workspace::new_in_directory(&dir.0);
     press(&mut s, "ibye\x1b:wq bye.txt\n");
     assert_eq!(fs::read_to_string(dir.0.join("bye.txt")).unwrap(), "bye\n");
     assert!(s.should_quit());
 
     // A failed write leaves the buffer unnamed and unsaved.
-    let mut s = EditorSession::new_in_directory(&dir.0);
+    let mut s = Workspace::new_in_directory(&dir.0);
     press(&mut s, "ix\x1b:wq missing/x.txt\n");
     assert!(s.file().is_none());
     assert!(s.document().is_dirty());
@@ -736,7 +785,7 @@ fn writing_a_named_buffer_elsewhere_keeps_its_own_file() {
     let dir = TempDir::new();
     let own = dir.file("own.txt", "a\r\nb\r\n");
     let copy = dir.0.join("copy.txt");
-    let mut s = EditorSession::open_file(&own, None, None).unwrap();
+    let mut s = open(&own, None, None);
     press(&mut s, "x");
 
     press(&mut s, &format!(":wq {}\n", copy.display()));
@@ -753,7 +802,7 @@ fn writing_a_named_buffer_elsewhere_keeps_its_own_file() {
 
     // The same holds for a new file that does not exist yet.
     let new = dir.0.join("new.txt");
-    let mut s = EditorSession::new_for_path(&new);
+    let mut s = open(&new, None, None);
     let spelled_differently = dir.0.join(".").join("new.txt");
     press(
         &mut s,

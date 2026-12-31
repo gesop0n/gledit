@@ -1,4 +1,4 @@
-use gledit_core::{DisplayLine, EditorSession, VimMode};
+use gledit_core::{DisplayLine, VimMode, Workspace};
 use gpui::{Bounds, Pixels, Point, ShapedLine, point, px};
 
 pub const LINE_HEIGHT_PX: f32 = 22.0;
@@ -74,13 +74,13 @@ impl EditorLayout {
     /// Computes screen pixel bounds for a UTF-16 range (used to position the OS IME candidate popup).
     pub fn bounds_for_utf16_range(
         &self,
-        session: &EditorSession,
+        workspace: &Workspace,
         range_utf16: std::ops::Range<usize>,
     ) -> Option<Bounds<Pixels>> {
-        let (line, start_column) = session.ime_line_column(range_utf16.start);
-        let (end_line, end_column) = session.ime_line_column(range_utf16.end);
+        let (line, start_column) = workspace.ime_line_column(range_utf16.start);
+        let (end_line, end_column) = workspace.ime_line_column(range_utf16.end);
 
-        if session.vim().mode() == VimMode::Command {
+        if workspace.vim().mode() == VimMode::Command {
             let command = self.command_line.as_ref()?;
             let x = |column: usize| {
                 command.text_origin.x + command.shaped.x_for_index(command.prompt_len + column)

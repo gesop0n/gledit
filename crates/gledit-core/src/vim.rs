@@ -182,6 +182,31 @@ pub enum ExCommand {
     Reload {
         force: bool,
     },
+    /// `:e <path>` / `:e! <path>`。
+    Edit {
+        force: bool,
+        path: String,
+    },
+    /// `:wa` / `:wa!`。
+    WriteAll {
+        force: bool,
+    },
+    /// `:qa` / `:qa!`。
+    QuitAll {
+        force: bool,
+    },
+    /// `:wqa` / `:xa`。
+    WriteAllAndQuit {
+        force: bool,
+    },
+    /// `:bd` / `:bd!`。
+    CloseTab {
+        force: bool,
+    },
+    /// `:bn`。
+    NextTab,
+    /// `:bp`。
+    PreviousTab,
     Unknown(String),
 }
 
@@ -277,6 +302,14 @@ pub enum EditorCommand {
     InsertBackspace,
     InsertNewline,
     InsertTab,
+    /// `gt`。`index` を指定した場合（`{count}gt`）は、1始まりでその番号のタブへ移る。
+    NextTab {
+        index: Option<usize>,
+    },
+    /// `gT`。
+    PreviousTab {
+        count: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -473,6 +506,28 @@ impl VimState {
         }
     }
 
+    /// Insertモードを終了し、入力した内容をドットリピートの対象として確定する。
+    /// Insertモードでなければ `false` を返す。
+    pub(crate) fn leave_insert(&mut self) -> bool {
+        if self.mode != VimMode::Insert {
+            return false;
+        }
+        self.mode = VimMode::Normal;
+        if let Some(recording) = self.active_recording.take() {
+            self.last_edit = Some(recording);
+        }
+        true
+    }
+
+    /// Visualモードを終了する。Visualモードでなければ `false` を返す。
+    pub(crate) fn leave_visual(&mut self) -> bool {
+        if !matches!(self.mode, VimMode::Visual { .. }) {
+            return false;
+        }
+        self.mode = VimMode::Normal;
+        true
+    }
+
     /// Replaces a byte range of the command line (from an input method or paste). The command
     /// line is a single line, so line breaks become spaces.
     pub(crate) fn replace_command_text(&mut self, range: std::ops::Range<usize>, text: &str) {
@@ -525,10 +580,7 @@ impl VimState {
 
         match key.code {
             KeyCode::Escape => {
-                self.mode = VimMode::Normal;
-                if let Some(recording) = self.active_recording.take() {
-                    self.last_edit = Some(recording);
-                }
+                self.leave_insert();
                 VimOutcome::Command(EditorCommand::ExitInsert)
             }
             KeyCode::Backspace => VimOutcome::Command(EditorCommand::InsertBackspace),
@@ -810,6 +862,19 @@ impl VimState {
         if let Some(prefix) = self.pending.prefix.take() {
             let outcome = match prefix {
                 PendingPrefix::G if ch == 'g' => self.finish_motion(Motion::DocumentStart, visual),
+                PendingPrefix::G
+                    if matches!(ch, 't' | 'T') && !visual && self.pending.operator.is_none() =>
+                {
+                    let count = self.pending.count;
+                    self.pending.clear();
+                    VimOutcome::Command(if ch == 't' {
+                        EditorCommand::NextTab { index: count }
+                    } else {
+                        EditorCommand::PreviousTab {
+                            count: count.unwrap_or(1),
+                        }
+                    })
+                }
                 PendingPrefix::FindForward => {
                     self.finish_motion(Motion::FindCharForward(ch), visual)
                 }
@@ -948,6 +1013,13 @@ fn parse_ex_command(raw: &str) -> ExCommand {
         ("wq" | "wq!" | "x" | "x!", path) => ExCommand::WriteAndQuit { force, path },
         ("q" | "q!", None) => ExCommand::Quit { force },
         ("e" | "e!", None) => ExCommand::Reload { force },
+        ("e" | "e!", Some(path)) => ExCommand::Edit { force, path },
+        ("wa" | "wa!", None) => ExCommand::WriteAll { force },
+        ("qa" | "qa!", None) => ExCommand::QuitAll { force },
+        ("wqa" | "wqa!" | "xa" | "xa!", None) => ExCommand::WriteAllAndQuit { force },
+        ("bd" | "bd!", None) => ExCommand::CloseTab { force },
+        ("bn", None) => ExCommand::NextTab,
+        ("bp", None) => ExCommand::PreviousTab,
         _ => ExCommand::Unknown(command.to_string()),
     }
 }
