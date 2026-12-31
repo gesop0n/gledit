@@ -7,6 +7,7 @@ use super::{DiskState, Workspace, absolute};
 use crate::effect::{LoadResult, RequestId, WorkspaceEffect, WorkspaceEvent};
 use crate::file_io::{ExternalChange, FileFormat, FileIoError, FileMeta};
 use crate::history::HistoryNodeId;
+use crate::indent::IndentStyle;
 use crate::selection::Selection;
 use crate::vim::VimMode;
 use crate::{DocumentId, DocumentRevision, Point, ViewId, editor};
@@ -207,9 +208,14 @@ impl Workspace {
             return true;
         }
 
-        let format = own
-            .as_ref()
-            .map_or_else(FileFormat::default, |file| file.format);
+        // 無名バッファを初めて保存する場合は、本文の改行コードを引き継ぐ。
+        let format = own.as_ref().map_or_else(
+            || FileFormat {
+                line_ending: self.documents[&document].line_ending(),
+                ..FileFormat::default()
+            },
+            |file| file.format,
+        );
         let fingerprint_of =
             |file: &FileMeta| file.existed_on_disk.then(|| file.fingerprint.clone());
         let expected = own
@@ -386,6 +392,12 @@ impl Workspace {
                 // タブやディスクの状態は変わらない。
                 return;
             }
+            WorkspaceEvent::DocumentFormatted {
+                request,
+                document,
+                revision,
+                result,
+            } => self.on_document_formatted(request, document, revision, result),
             WorkspaceEvent::FilesListed { request, result } => {
                 self.on_files_listed(request, result);
             }
@@ -741,7 +753,7 @@ impl Workspace {
 
     /// 後から届いた確認や再読み込みの結果を表示する。保存の失敗を表示している場合は、
     /// その表示を残す。
-    fn report_unless_save_failed(&mut self, document: DocumentId, message: &str) {
+    pub(super) fn report_unless_save_failed(&mut self, document: DocumentId, message: &str) {
         if !self.showing_save_error {
             self.report(document, message);
         }
@@ -802,6 +814,10 @@ impl Workspace {
                 },
                 None => file,
             });
+            // 無名バッファは、名前が付いた時点でインデント方式が決まる。
+            if let Some(file) = &entry.file {
+                entry.indent = IndentStyle::for_path(&file.path);
+            }
             entry.disk = DiskState::InSync;
             if entry.document.revision() != revision && entry.document.is_dirty() {
                 format!("{written} (newer changes are not saved)")

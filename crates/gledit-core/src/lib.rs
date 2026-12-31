@@ -6,8 +6,11 @@ mod editor;
 pub mod effect;
 pub mod file_io;
 mod file_walk;
+pub mod formatter;
 mod fuzzy;
 pub mod history;
+mod indent;
+mod pair;
 pub mod position;
 mod register;
 pub mod render;
@@ -28,6 +31,7 @@ pub use file_io::{
     check_external_change, load_utf8_file, save_file_atomic,
 };
 pub use file_walk::FileListing;
+pub use formatter::{FormatterSpec, formatter_input};
 pub use fuzzy::Candidates;
 pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
@@ -38,9 +42,9 @@ pub use render::{
 pub use search::{SEARCH_MATCH_LIMIT, SearchDirection, SearchMatches, SearchQuery};
 pub use selection::{Selection, SelectionGranularity};
 pub use vim::{
-    CommandLineKind, EditorCommand, ExCommand, InsertPosition, KeyCode, KeyEvent, KeyModifiers,
-    LastEdit, Motion, Operator, OperatorTarget, RegisterName, RepeatableAction, TextObject,
-    VimMode, VimOutcome, VimState, VisualExtent,
+    Bracket, CommandLineKind, EditorCommand, ExCommand, InsertPosition, InsertStep, KeyCode,
+    KeyEvent, KeyModifiers, LastEdit, Motion, Operator, OperatorTarget, Quote, RegisterName,
+    RepeatableAction, TextObject, VimMode, VimOutcome, VimState, VisualExtent,
 };
 pub use virtual_text::{Replacement, VirtualText, utf16_offset_to_str_byte};
 pub use workspace::{

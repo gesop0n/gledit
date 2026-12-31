@@ -2,7 +2,8 @@
 //!
 //! Workspaceは必要な外部処理を [`WorkspaceEffect`] として返し、呼び出し側が実行した結果を
 //! [`WorkspaceEvent`] として受け取る。このクレートはスレッドも非同期ランタイムも持たないため、
-//! どのExecutorで実行するかは呼び出し側が決める。
+//! どのExecutorで実行するかは呼び出し側が決める。子プロセスも起動しないため、クリップボードと
+//! 外部フォーマッタは呼び出し側が実行する。
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use crate::file_io::{
     load_utf8_file, normalize_path, save_file_atomic,
 };
 use crate::file_walk::{FileListing, list_files};
+use crate::formatter::FormatterSpec;
 use crate::fuzzy::{Candidates, FuzzyMatcher};
 use crate::position::ByteOffset;
 use crate::search::{SearchMatches, SearchQuery, find_matches};
@@ -36,6 +38,8 @@ pub enum TaskSlot {
     FileFilter,
     /// 文書内検索。
     DocumentSearch,
+    /// 外部フォーマッタでの整形。
+    Format(DocumentId),
 }
 
 #[derive(Debug)]
@@ -67,6 +71,16 @@ pub enum WorkspaceEffect {
         debounce: bool,
         /// Workspaceが結果を使わなくなると `true` にする。
         cancel: Arc<AtomicBool>,
+    },
+    /// 外部フォーマッタで本文を整形する。呼び出し側は `formatter` をすぐに起動し、
+    /// [`formatter_input`](crate::formatter_input) の本文を標準入力へ渡して、結果を
+    /// [`WorkspaceEvent::DocumentFormatted`] で返す。
+    FormatDocument {
+        request: RequestId,
+        document: DocumentId,
+        revision: DocumentRevision,
+        snapshot: TextSnapshot,
+        formatter: FormatterSpec,
     },
     /// システムクリップボードへの書き込み。呼び出し側はすぐに実行する。結果のイベントはない。
     WriteClipboard(String),
@@ -124,6 +138,14 @@ pub enum WorkspaceEvent {
         revision: DocumentRevision,
         matches: SearchMatches,
     },
+    DocumentFormatted {
+        request: RequestId,
+        document: DocumentId,
+        /// 整形した本文のバージョン。
+        revision: DocumentRevision,
+        /// フォーマッタの出力。失敗した場合は、表示する説明。
+        result: Result<String, String>,
+    },
     FileLoaded {
         request: RequestId,
         /// 要求したパスを解決した表記。ファイルがない場合も設定する。
@@ -166,7 +188,8 @@ impl WorkspaceEffect {
             | Self::LoadFile { request, .. }
             | Self::ReloadFile { request, .. }
             | Self::CheckExternalChange { request, .. }
-            | Self::SaveFile { request, .. } => Some(*request),
+            | Self::SaveFile { request, .. }
+            | Self::FormatDocument { request, .. } => Some(*request),
             Self::WriteClipboard(_) => None,
         }
     }
@@ -180,15 +203,17 @@ impl WorkspaceEffect {
             Self::LoadFile { .. } => Some(TaskSlot::OpenFile),
             Self::ReloadFile { document, .. } => Some(TaskSlot::Reload(*document)),
             Self::CheckExternalChange { document, .. } => Some(TaskSlot::ExternalCheck(*document)),
+            Self::FormatDocument { document, .. } => Some(TaskSlot::Format(*document)),
             Self::SaveFile { .. } | Self::WriteClipboard(_) => None,
         }
     }
 
     /// ファイルI/O、絞り込み、検索を実行して結果を返す。時間がかかるため、UIスレッドの外で
-    /// 呼ぶ。[`Self::WriteClipboard`] はこのクレートで実行できないため、`None` を返す。
+    /// 呼ぶ。[`Self::WriteClipboard`] と [`Self::FormatDocument`] は呼び出し側が実行するため、
+    /// `None` を返す。
     pub fn run(self) -> Option<WorkspaceEvent> {
         let event = match self {
-            Self::WriteClipboard(_) => return None,
+            Self::WriteClipboard(_) | Self::FormatDocument { .. } => return None,
             Self::SearchDocument {
                 request,
                 document,

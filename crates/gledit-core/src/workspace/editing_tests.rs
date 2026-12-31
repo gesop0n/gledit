@@ -386,9 +386,9 @@ fn failed_change_stays_in_normal_mode_and_keeps_the_previous_dot_repeat() {
 #[test]
 fn dot_repeat_replays_enter_and_tab_once() {
     let mut s = session("", "ia\nb\tc\x1b");
-    assert_eq!(text(&s), "a\nb\tc");
+    assert_eq!(text(&s), "a\nb   c");
     press(&mut s, ".");
-    assert_eq!(text(&s), "a\nb\ta\nb\tcc");
+    assert_eq!(text(&s), "a\nb   a\nb   cc");
 }
 
 #[test]

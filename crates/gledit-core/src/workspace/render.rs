@@ -6,6 +6,7 @@ use super::{Focus, Workspace};
 use crate::buffer::TextBuffer;
 use crate::composition::Composition;
 use crate::display::DisplayLine;
+use crate::pair;
 use crate::position::ByteOffset;
 use crate::render::{
     BackgroundHighlight, BackgroundKind, CursorDraw, CursorStyle, Decorations, VisibleLine,
@@ -120,10 +121,51 @@ fn snap(buffer: &TextBuffer, range: &Range<ByteOffset>) -> Range<ByteOffset> {
 }
 
 impl Workspace {
-    /// `lines` のうち、アクティブな文書にある行の描画データ。検索の強調を含む。
+    /// `lines` のうち、アクティブな文書にある行の描画データ。検索と対応括弧の強調を含む。
     pub fn visible_lines(&self, lines: Range<usize>) -> Vec<VisibleLine> {
-        let decorations = self.search_decorations(&lines);
+        let mut decorations = self.search_decorations(&lines);
+        decorations.matching_brackets = self.matching_brackets(&lines);
         self.visible_lines_with_decorations(lines, &decorations)
+    }
+
+    /// 本文にフォーカスがある場合に、カーソル位置の括弧と相手の範囲を返す。毎フレーム文書全体を
+    /// 走査しないように、`lines` の中に組がそろうときだけ返す。
+    fn matching_brackets(&self, lines: &Range<usize>) -> Vec<Range<ByteOffset>> {
+        if !matches!(self.active_focus(), Focus::Pane(_)) {
+            return Vec::new();
+        }
+        let buffer = self.document().buffer();
+        let end_line = lines.end.min(buffer.line_count());
+        let (Some(start), Some(end)) = (
+            buffer.line_start_byte(lines.start),
+            end_line
+                .checked_sub(1)
+                .and_then(|line| buffer.line_end_byte(line)),
+        ) else {
+            return Vec::new();
+        };
+        let window = start..end;
+
+        let head = self.view().selection().head;
+        // Insertモードのカーソルは文字の間にあるため、打ったばかりの手前の括弧を優先する。
+        let before = (self.vim.mode() == VimMode::Insert
+            && buffer.byte_to_point(head).byte_col > 0)
+            .then(|| buffer.prev_grapheme_boundary(head));
+        let Some(at) = before
+            .into_iter()
+            .chain([head])
+            .find(|&at| window.contains(&at) && pair::is_bracket(buffer, at))
+        else {
+            return Vec::new();
+        };
+        let syntax = self.active_entry().syntax();
+        match pair::matching_bracket(buffer, syntax, at, window) {
+            Some(other) => [at, other]
+                .into_iter()
+                .map(|at| at..ByteOffset(at.0 + 1))
+                .collect(),
+            None => Vec::new(),
+        }
     }
 
     /// `decorations` だけを重ねた描画データ。
@@ -163,9 +205,15 @@ impl Workspace {
                 kind,
             });
         let ranged = decorations
-            .search_matches
+            .matching_brackets
             .iter()
-            .map(|range| (snap(buffer, range), BackgroundKind::SearchMatch))
+            .map(|range| (snap(buffer, range), BackgroundKind::MatchingBracket))
+            .chain(
+                decorations
+                    .search_matches
+                    .iter()
+                    .map(|range| (snap(buffer, range), BackgroundKind::SearchMatch)),
+            )
             .chain(
                 decorations
                     .active_search_match
@@ -217,7 +265,7 @@ impl Workspace {
             self.document().buffer(),
             line,
             self.view().composition(),
-            self.tab_width,
+            self.tab_width(),
         )
     }
 

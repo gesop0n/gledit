@@ -174,11 +174,12 @@ impl Workspace {
             return;
         };
         let view = self.views.get_mut(&view).expect("the view exists");
-        let buffer = self.documents[&view.document_id()].document.buffer();
+        let entry = &self.documents[&view.document_id()];
+        let buffer = entry.document.buffer();
         let target = buffer.display_column_to_byte(
             line.saturating_sub(1),
             DisplayColumn(column.unwrap_or(1).saturating_sub(1)),
-            self.tab_width,
+            entry.indent.width(),
         );
         let head = clamp_normal_cursor(buffer, target);
         view.set_selection(Selection::cursor(head));

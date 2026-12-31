@@ -116,6 +116,11 @@ impl Workspace {
     /// Commits `text` (`insertText:replacementRange:`), ending any composition. Without a range it
     /// replaces the preedit, or the selection when there is none.
     pub fn ime_replace_text(&mut self, range: Option<Range<usize>>, text: &str) {
+        self.input_text(range, text, true);
+    }
+
+    /// `typed` は、貼り付けではなく利用者が打った入力。
+    fn input_text(&mut self, range: Option<Range<usize>>, text: &str, typed: bool) {
         if !self.accepts_text_input() {
             return;
         }
@@ -141,8 +146,19 @@ impl Workspace {
             InputTarget::Document => {
                 self.take_search_jump();
                 self.active_view_mut().seen_cursor = None;
-                self.editor()
-                    .replace_in_insert(replacement.range, &replacement.text, cursor);
+                let bracket = ['}', ')', ']'].into_iter().find(|&bracket| {
+                    typed && replacement.text == text && text.chars().eq(std::iter::once(bracket))
+                });
+                match bracket {
+                    Some(bracket) => self
+                        .editor()
+                        .type_closing_bracket(replacement.range, bracket),
+                    None => self.editor().replace_in_insert(
+                        replacement.range,
+                        &replacement.text,
+                        cursor,
+                    ),
+                }
                 self.sync_views(self.view().document_id());
             }
         }
@@ -234,8 +250,14 @@ impl Workspace {
         }
     }
 
-    /// Commits text at the preedit or selection (typed characters and paste).
+    /// 打った文字で、変換中の文字列か選択範囲を置き換えて確定する。
     pub fn commit_text_input(&mut self, text: &str) {
         self.ime_replace_text(None, text);
+    }
+
+    /// 変換中の文字列か選択範囲を `text` で置き換える（`Cmd+V`）。打鍵と違い、閉じ括弧の
+    /// インデントは調整しない。
+    pub fn paste_text(&mut self, text: &str) {
+        self.input_text(None, text, false);
     }
 }

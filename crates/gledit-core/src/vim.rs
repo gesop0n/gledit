@@ -129,6 +129,21 @@ pub enum Operator {
     Delete,
     Change,
     Yank,
+    /// `>>` と Visualモードの `>`。行全体を `levels` 段深くする。
+    Indent {
+        levels: usize,
+    },
+    /// `<<` と Visualモードの `<`。行全体を `levels` 段浅くする。
+    Dedent {
+        levels: usize,
+    },
+}
+
+impl Operator {
+    /// 対象を行単位でインデントする演算子か。
+    pub const fn is_shift(self) -> bool {
+        matches!(self, Self::Indent { .. } | Self::Dedent { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -151,6 +166,8 @@ pub enum Motion {
     FindCharBackward(char),
     TillCharForward(char),
     TillCharBackward(char),
+    /// `%`。対応する括弧。
+    MatchingBracket,
 }
 
 impl Motion {
@@ -166,7 +183,11 @@ impl Motion {
     pub const fn is_inclusive(self) -> bool {
         matches!(
             self,
-            Self::FindCharForward(_) | Self::TillCharForward(_) | Self::WordEnd | Self::LineEnd
+            Self::FindCharForward(_)
+                | Self::TillCharForward(_)
+                | Self::WordEnd
+                | Self::LineEnd
+                | Self::MatchingBracket
         )
     }
 }
@@ -175,6 +196,52 @@ impl Motion {
 pub enum TextObject {
     InnerWord,
     AroundWord,
+    /// `i(` / `a(` などの括弧の組。`around` は括弧を含む。
+    Bracket {
+        bracket: Bracket,
+        around: bool,
+    },
+    /// `i"` / `a"` などのクォートの組。`around` はクォートと隣の空白を含む。
+    Quote {
+        quote: Quote,
+        around: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Bracket {
+    /// `(` `)` `b`
+    Paren,
+    /// `{` `}` `B`
+    Brace,
+    /// `[` `]`
+    Square,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Quote {
+    Double,
+    Single,
+    Backtick,
+}
+
+impl TextObject {
+    /// `i` / `a` の後に続くキーが表すテキストオブジェクト。
+    fn from_key(ch: char, around: bool) -> Option<Self> {
+        let bracket = |bracket| Some(Self::Bracket { bracket, around });
+        let quote = |quote| Some(Self::Quote { quote, around });
+        match ch {
+            'w' if around => Some(Self::AroundWord),
+            'w' => Some(Self::InnerWord),
+            '(' | ')' | 'b' => bracket(Bracket::Paren),
+            '{' | '}' | 'B' => bracket(Bracket::Brace),
+            '[' | ']' => bracket(Bracket::Square),
+            '"' => quote(Quote::Double),
+            '\'' => quote(Quote::Single),
+            '`' => quote(Quote::Backtick),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -231,6 +298,8 @@ pub enum ExCommand {
     AlternateTab,
     /// `:noh` / `:nohlsearch`。
     NoHighlight,
+    /// `:fmt` / `:format`。
+    Format,
     Unknown(String),
 }
 
@@ -241,9 +310,21 @@ pub enum ExCommand {
 pub struct LastEdit {
     pub action: RepeatableAction,
     pub register: RegisterName,
-    pub inserted_text: String,
-    /// Graphemes erased with Backspace beyond the text typed in the same insert session.
-    pub deleted_before: usize,
+    /// Insertモードで行った操作を順に並べたもの。
+    pub insert_steps: Vec<InsertStep>,
+}
+
+/// Insertモードの操作1つ。自動インデントは挿入先の行で決まるため、入力された文字列ではなく
+/// 操作を記録し、ドットリピートでやり直す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InsertStep {
+    Text(String),
+    /// このセッションで入力した文字列より手前まで、Backspaceで消した書記素の数。
+    Backspace(usize),
+    Newline,
+    Tab,
+    /// `}` `)` `]` の入力。
+    ClosingBracket(char),
 }
 
 impl LastEdit {
@@ -251,8 +332,7 @@ impl LastEdit {
         Self {
             action,
             register,
-            inserted_text: String::new(),
-            deleted_before: 0,
+            insert_steps: Vec::new(),
         }
     }
 }
@@ -311,6 +391,11 @@ pub enum EditorCommand {
     ApplyVisualOperator {
         operator: Operator,
         register: RegisterName,
+    },
+    /// Visualモードの `i{` などで、テキストオブジェクトを選択する。
+    SelectTextObject {
+        object: TextObject,
+        count: usize,
     },
     /// Visualモードの `p` / `P`。`keep_register`（`P`）は、置き換えた内容をレジスタに入れない。
     VisualPaste {
@@ -469,8 +554,13 @@ impl PendingInput {
 
     /// The motion of a single key. A typed count turns `G` from "last line" into "that line".
     fn motion_for_key(&self, ch: char) -> Option<Motion> {
-        if ch == 'G' && (self.count.is_some() || self.operator_count.is_some()) {
+        let counted = self.count.is_some() || self.operator_count.is_some();
+        if ch == 'G' && counted {
             return Some(Motion::GotoLine(self.effective_count()));
+        }
+        // `{count}%` は文書内の割合を指定する別の移動で、未対応。
+        if ch == '%' {
+            return (!counted).then_some(Motion::MatchingBracket);
         }
         single_key_motion(ch)
     }
@@ -526,32 +616,65 @@ impl VimState {
 
     /// Records committed text entered during Insert mode so dot-repeat (`.`) can replay it.
     pub fn record_inserted_text(&mut self, text: &str) {
-        if self.mode == VimMode::Insert
-            && let Some(recording) = &mut self.active_recording
-        {
-            recording.inserted_text.push_str(text);
+        if text.is_empty() {
+            return;
+        }
+        let Some(steps) = self.recording_steps() else {
+            return;
+        };
+        match steps.last_mut() {
+            Some(InsertStep::Text(typed)) => typed.push_str(text),
+            _ => steps.push(InsertStep::Text(text.to_string())),
+        }
+    }
+
+    /// Enter、Tab、閉じ括弧の入力を記録する。
+    pub(crate) fn record_insert_step(&mut self, step: InsertStep) {
+        if let Some(steps) = self.recording_steps() {
+            steps.push(step);
         }
     }
 
     /// Records text erased during Insert mode so dot-repeat erases the same amount.
     pub(crate) fn record_insert_deletion(&mut self, deleted: &str) {
-        if self.mode != VimMode::Insert {
-            return;
-        }
-        let Some(recording) = &mut self.active_recording else {
+        let Some(steps) = self.recording_steps() else {
             return;
         };
-        if let Some(kept) = recording.inserted_text.strip_suffix(deleted) {
-            let kept_len = kept.len();
-            recording.inserted_text.truncate(kept_len);
-            return;
+        let mut beyond = deleted;
+        if let Some(InsertStep::Text(typed)) = steps.last_mut() {
+            if let Some(kept) = typed.strip_suffix(deleted) {
+                let kept_len = kept.len();
+                typed.truncate(kept_len);
+                if typed.is_empty() {
+                    steps.pop();
+                }
+                return;
+            }
+            // 今回の入力より前からあった文字まで消している。
+            beyond = deleted.strip_suffix(typed.as_str()).unwrap_or(deleted);
+            steps.pop();
         }
-        // The deletion reaches text that existed before this insert session.
-        let beyond = deleted
-            .strip_suffix(recording.inserted_text.as_str())
-            .unwrap_or(deleted);
-        recording.deleted_before += crop::Rope::from(beyond).graphemes().count();
-        recording.inserted_text.clear();
+        let graphemes = crop::Rope::from(beyond).graphemes().count();
+        match steps.last_mut() {
+            Some(InsertStep::Backspace(count)) => *count += graphemes,
+            _ => steps.push(InsertStep::Backspace(graphemes)),
+        }
+    }
+
+    fn recording_steps(&mut self) -> Option<&mut Vec<InsertStep>> {
+        if self.mode != VimMode::Insert {
+            return None;
+        }
+        self.active_recording
+            .as_mut()
+            .map(|recording| &mut recording.insert_steps)
+    }
+
+    /// テキストオブジェクトを選択した後のVisualモードの単位を変更する。
+    pub(crate) fn set_visual_granularity(&mut self, granularity: SelectionGranularity) {
+        if matches!(self.mode, VimMode::Visual { .. }) {
+            self.mode = VimMode::Visual { granularity };
+        }
     }
 
     /// Records a Visual-mode delete or change for dot-repeat. A change keeps recording the text
@@ -762,6 +885,22 @@ impl VimState {
             'd' | 'x' => self.finish_visual_operator(Operator::Delete),
             'c' => self.finish_visual_operator(Operator::Change),
             'y' => self.finish_visual_operator(Operator::Yank),
+            '>' | '<' => {
+                let levels = self.pending.effective_count();
+                self.finish_visual_operator(if ch == '>' {
+                    Operator::Indent { levels }
+                } else {
+                    Operator::Dedent { levels }
+                })
+            }
+            'i' => {
+                self.pending.prefix = Some(PendingPrefix::InnerObject);
+                VimOutcome::Pending
+            }
+            'a' => {
+                self.pending.prefix = Some(PendingPrefix::AroundObject);
+                VimOutcome::Pending
+            }
             'p' | 'P' => {
                 let count = self.pending.effective_count();
                 let register = self.pending.register;
@@ -883,6 +1022,12 @@ impl VimState {
                 'y' if op == Operator::Yank => {
                     return self.finish_operator(op, OperatorTarget::CurrentLine);
                 }
+                '>' if matches!(op, Operator::Indent { .. }) => {
+                    return self.finish_operator(op, OperatorTarget::CurrentLine);
+                }
+                '<' if matches!(op, Operator::Dedent { .. }) => {
+                    return self.finish_operator(op, OperatorTarget::CurrentLine);
+                }
                 _ => {
                     if let Some(motion) = self.pending.motion_for_key(ch) {
                         return self.finish_operator(op, OperatorTarget::Motion(motion));
@@ -905,6 +1050,14 @@ impl VimState {
             }
             'y' => {
                 self.pending.operator = Some(Operator::Yank);
+                VimOutcome::Pending
+            }
+            '>' => {
+                self.pending.operator = Some(Operator::Indent { levels: 1 });
+                VimOutcome::Pending
+            }
+            '<' => {
+                self.pending.operator = Some(Operator::Dedent { levels: 1 });
                 VimOutcome::Pending
             }
             'i' => self.enter_insert(InsertPosition::BeforeCursor),
@@ -987,6 +1140,7 @@ impl VimState {
             }
             '.' => {
                 let register = self.pending.register;
+                let typed_count = self.pending.count;
                 self.pending.clear();
                 let Some(edit) = self.last_edit.as_mut() else {
                     return VimOutcome::Ignored;
@@ -994,6 +1148,15 @@ impl VimState {
                 // Vimと同じく、指定したレジスタは後の `.` にも引き継ぐ。
                 if register != RegisterName::Unnamed {
                     edit.register = register;
+                }
+                // `>>` / `<<` の行数は、`.` の前のcountで置き換え、後の `.` にも引き継ぐ。
+                if let Some(typed) = typed_count
+                    && let RepeatableAction::Operator {
+                        operator, count, ..
+                    } = &mut edit.action
+                    && operator.is_shift()
+                {
+                    *count = typed;
                 }
                 VimOutcome::Command(EditorCommand::RepeatLastEdit(edit.clone()))
             }
@@ -1050,20 +1213,13 @@ impl VimState {
                 PendingPrefix::TillBackward => {
                     self.finish_motion(Motion::TillCharBackward(ch), visual)
                 }
-                PendingPrefix::InnerObject if ch == 'w' => {
-                    if let Some(op) = self.pending.operator {
-                        self.finish_operator(op, OperatorTarget::TextObject(TextObject::InnerWord))
-                    } else {
-                        self.pending.clear();
-                        VimOutcome::Ignored
-                    }
-                }
-                PendingPrefix::AroundObject if ch == 'w' => {
-                    if let Some(op) = self.pending.operator {
-                        self.finish_operator(op, OperatorTarget::TextObject(TextObject::AroundWord))
-                    } else {
-                        self.pending.clear();
-                        VimOutcome::Ignored
+                PendingPrefix::InnerObject | PendingPrefix::AroundObject => {
+                    match TextObject::from_key(ch, prefix == PendingPrefix::AroundObject) {
+                        Some(object) => self.finish_text_object(object, visual),
+                        None => {
+                            self.pending.clear();
+                            VimOutcome::Ignored
+                        }
                     }
                 }
                 _ => {
@@ -1117,7 +1273,27 @@ impl VimState {
         VimOutcome::Command(EditorCommand::Move { motion, count })
     }
 
+    fn finish_text_object(&mut self, object: TextObject, visual: bool) -> VimOutcome {
+        if visual {
+            let count = self.pending.effective_count();
+            self.pending.clear();
+            return VimOutcome::Command(EditorCommand::SelectTextObject { object, count });
+        }
+        match self.pending.operator {
+            Some(operator) => self.finish_operator(operator, OperatorTarget::TextObject(object)),
+            None => {
+                self.pending.clear();
+                VimOutcome::Ignored
+            }
+        }
+    }
+
     fn finish_operator(&mut self, operator: Operator, target: OperatorTarget) -> VimOutcome {
+        // `>` と `<` は、行を重ねた `>>` / `<<` だけを受け付ける。
+        if operator.is_shift() && target != OperatorTarget::CurrentLine {
+            self.pending.clear();
+            return VimOutcome::Ignored;
+        }
         let count = self.pending.effective_count();
         let register = self.pending.register;
         self.pending.clear();
@@ -1135,7 +1311,9 @@ impl VimState {
                 self.mode = VimMode::Insert;
                 self.active_recording = Some(edit);
             }
-            Operator::Delete => self.set_last_edit(edit),
+            Operator::Delete | Operator::Indent { .. } | Operator::Dedent { .. } => {
+                self.set_last_edit(edit)
+            }
             Operator::Yank => {}
         }
 
@@ -1195,6 +1373,7 @@ fn parse_ex_command(raw: &str) -> ExCommand {
         ("bp", None) => ExCommand::PreviousTab,
         ("b#", None) => ExCommand::AlternateTab,
         ("b", Some(path)) if path == "#" => ExCommand::AlternateTab,
+        ("fmt" | "format", None) => ExCommand::Format,
         (name, None) if name.len() >= 3 && "nohlsearch".starts_with(name) => ExCommand::NoHighlight,
         _ => ExCommand::Unknown(command.to_string()),
     }
@@ -1363,8 +1542,7 @@ mod tests {
                     count: 1,
                 },
                 register: RegisterName::Unnamed,
-                inserted_text: "日本語".to_string(),
-                deleted_before: 0,
+                insert_steps: vec![InsertStep::Text("日本語".to_string())],
             }))
         );
     }

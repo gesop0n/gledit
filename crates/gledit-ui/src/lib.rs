@@ -1,6 +1,7 @@
 mod canvas;
 #[cfg(feature = "e2e")]
 pub mod e2e;
+mod formatter;
 mod layout;
 mod picker;
 mod theme;
@@ -12,7 +13,7 @@ use std::time::Duration;
 use gledit_core::{
     CommandLineKind, CursorStyle, KeyCode, KeyEvent, KeyModifiers, LaunchTarget, RequestId,
     SearchDirection, TaskSlot, TextStyleKind, VimMode, VimOutcome, Workspace, WorkspaceEffect,
-    WorkspaceEvent, parse_launch_args,
+    WorkspaceEvent, formatter_input, parse_launch_args,
 };
 use gpui::{
     App, Bounds, Canvas, ClipboardItem, Context, Entity, EntityInputHandler, FocusHandle,
@@ -117,7 +118,7 @@ impl GleditAppView {
                 if let Some(delay) = delay {
                     executor.timer(delay).await;
                 }
-                effect.run()
+                run_effect(effect)
             });
             let task = cx.spawn_in(window, async move |this, cx| {
                 let Some(event) = work.await else {
@@ -146,9 +147,9 @@ impl GleditAppView {
             // 文書内検索も、Workspaceが打ち切りフラグで停止する。
             TaskSlot::DocumentSearch => true,
             TaskSlot::FileFilter => self.workspace.overlay().is_some(),
-            TaskSlot::Reload(document) | TaskSlot::ExternalCheck(document) => {
-                self.workspace.is_open(*document)
-            }
+            TaskSlot::Reload(document)
+            | TaskSlot::ExternalCheck(document)
+            | TaskSlot::Format(document) => self.workspace.is_open(*document),
         });
     }
 
@@ -251,7 +252,7 @@ impl GleditAppView {
         {
             // ここで読んだ内容を、後の削除より新しいコピーとして扱わないように記録する。
             self.workspace.sync_system_clipboard(Some(&text));
-            self.workspace.commit_text_input(&text);
+            self.workspace.paste_text(&text);
             self.after_text_input(window, cx);
         }
     }
@@ -420,7 +421,7 @@ impl EntityInputHandler for GleditAppView {
         if self.workspace.accepts_text_input()
             && let Some(text) = item.text()
         {
-            self.workspace.commit_text_input(&text);
+            self.workspace.paste_text(&text);
             self.after_text_input(window, cx);
         }
     }
@@ -701,6 +702,25 @@ fn input_line_element(
 }
 
 /// タブ名とステータスバーに付ける、ディスクとの食い違いの表示。
+/// 外部処理を実行する。子プロセスを起動する整形はここで、それ以外はコアが実行する。
+fn run_effect(effect: WorkspaceEffect) -> Option<WorkspaceEvent> {
+    match effect {
+        WorkspaceEffect::FormatDocument {
+            request,
+            document,
+            revision,
+            snapshot,
+            formatter: spec,
+        } => Some(WorkspaceEvent::DocumentFormatted {
+            request,
+            document,
+            revision,
+            result: formatter::run(spec, &formatter_input(&snapshot)),
+        }),
+        effect => effect.run(),
+    }
+}
+
 fn disk_flag(external_conflict: bool, deleted: bool) -> &'static str {
     if deleted {
         " [DELETED]"

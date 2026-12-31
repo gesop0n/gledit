@@ -31,6 +31,7 @@ pub fn background(kind: BackgroundKind) -> Rgba {
         BackgroundKind::DiffLine(DiffLineKind::Modified) => rgba(0x89b4fa1f),
         BackgroundKind::DiffLine(DiffLineKind::DeletedBelow) => rgba(0xf38ba81f),
         BackgroundKind::CurrentLine => rgba(0x31324480),
+        BackgroundKind::MatchingBracket => rgba(0x9399b24d),
         BackgroundKind::SearchMatch => rgba(0xf9e2af40),
         BackgroundKind::ActiveSearchMatch => rgba(0xfab38780),
         BackgroundKind::Selection => rgba(0x45475acc),

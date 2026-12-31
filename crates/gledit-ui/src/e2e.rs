@@ -138,6 +138,15 @@ impl E2eHarness {
         })
     }
 
+    fn status(&self) -> String {
+        self.cx.read_entity(&self.view, |view, _| {
+            view.workspace
+                .status_message()
+                .unwrap_or_default()
+                .to_string()
+        })
+    }
+
     /// 描画する行にある、`kind` の背景の行と範囲。
     fn highlights(&self, kind: BackgroundKind) -> Vec<(usize, Range<usize>)> {
         self.cx.read_entity(&self.view, |view, _| {
@@ -221,7 +230,7 @@ impl E2eHarness {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 8] = [
+    let cases: [(&str, fn()); 9] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -247,6 +256,10 @@ pub fn run_all() {
         (
             "e2e_delete_after_cmd_v_wins_over_the_clipboard",
             e2e_delete_after_cmd_v_wins_over_the_clipboard,
+        ),
+        (
+            "e2e_go_indent_and_matching_bracket",
+            e2e_go_indent_and_matching_bracket,
         ),
     ];
 
@@ -527,4 +540,59 @@ fn e2e_delete_after_cmd_v_wins_over_the_clipboard() {
     harness.press_key("d", Some("d"), Modifiers::none());
     harness.press_key("p", Some("p"), Modifiers::none());
     assert_eq!(harness.text(), "def\noutsideabc");
+}
+
+fn e2e_go_indent_and_matching_bracket() {
+    let temp = std::env::temp_dir().join(format!("gledit_e2e_go_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).expect("create temp project");
+    let path = temp.join("main.go");
+    std::fs::write(&path, "package main\n\n").expect("write main.go");
+
+    let mut workspace = Workspace::new();
+    workspace.open_path(&path, None, None);
+    let mut harness = E2eHarness::open(workspace, 640.0, 300.0);
+
+    harness.press_key("g", Some("G"), Modifiers::shift());
+    harness.press_key("i", Some("i"), Modifiers::none());
+    harness.type_text("func main() {");
+    harness.press_key("enter", None, Modifiers::none());
+    harness.type_text("println(1)");
+    harness.press_key("enter", None, Modifiers::none());
+    harness.type_text("}");
+    harness.press_key("escape", None, Modifiers::none());
+    assert_eq!(
+        harness.text(),
+        "package main\nfunc main() {\n\tprintln(1)\n}"
+    );
+    assert_eq!(harness.cursor(), (3, 0));
+    assert_eq!(
+        harness.highlights(BackgroundKind::MatchingBracket),
+        [(1, 12..13), (3, 0..1)]
+    );
+
+    // 行2の `println` はタブの4列の後ろから始まる。
+    harness.press_key("%", Some("%"), Modifiers::shift());
+    assert_eq!(harness.cursor(), (1, 12));
+    harness.press_key("%", Some("%"), Modifiers::shift());
+    assert_eq!(harness.cursor(), (3, 0));
+
+    let image = harness.capture("09_matching_bracket_and_indent");
+    // カーソルがない側の `{` は、同じ行の空白より明るい背景になる。
+    assert_ne!(
+        harness.cell_color(&image, 1, 12),
+        harness.cell_color(&image, 1, 11)
+    );
+
+    // 整形はUIが実行する。`gofmt` の有無でどちらかの結果が返る。
+    harness.press_key(":", Some(":"), Modifiers::shift());
+    harness.type_text("fmt");
+    harness.press_key("enter", None, Modifiers::none());
+    let status = harness.status();
+    assert!(
+        status == "Formatted" || status == "gofmt not found in PATH",
+        "{status}"
+    );
+
+    let _ = std::fs::remove_dir_all(&temp);
 }

@@ -156,6 +156,14 @@ impl TextBuffer {
         self.rope.chunks()
     }
 
+    /// `range` のバイトを順に返す。両端は文書内の文字の境界でなければならない。
+    pub(crate) fn bytes(
+        &self,
+        range: Range<ByteOffset>,
+    ) -> impl DoubleEndedIterator<Item = u8> + '_ {
+        self.rope.byte_slice(range.start.0..range.end.0).bytes()
+    }
+
     /// 改行を含む行を先頭から順に返す。末尾の改行の後ろの空の行は含まない。
     pub(crate) fn raw_lines(&self) -> impl Iterator<Item = Cow<'_, str>> {
         self.rope.raw_lines().map(slice_to_cow)

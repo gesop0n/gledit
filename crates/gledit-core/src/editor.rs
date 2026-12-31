@@ -4,12 +4,14 @@ use std::ops::Range;
 
 use crate::file_io::LineEnding;
 use crate::history::TextEdit;
+use crate::indent::{IndentStyle, leading_whitespace};
+use crate::pair::{self, Syntax};
 use crate::position::{ByteOffset, Point};
 use crate::register::{Register, Registers};
 use crate::selection::{Selection, SelectionGranularity};
 use crate::vim::{
-    EditorCommand, InsertPosition, LastEdit, Motion, Operator, OperatorTarget, RegisterName,
-    RepeatableAction, TextObject, VimMode, VimState, VisualExtent,
+    Bracket, EditorCommand, InsertPosition, InsertStep, LastEdit, Motion, Operator, OperatorTarget,
+    Quote, RegisterName, RepeatableAction, TextObject, VimMode, VimState, VisualExtent,
 };
 use crate::{Document, EditorView, TextBuffer, word};
 
@@ -47,9 +49,11 @@ pub(crate) struct Editor<'a> {
     pub(crate) vim: &'a mut VimState,
     pub(crate) registers: &'a mut Registers,
     pub(crate) status_message: &'a mut Option<String>,
-    /// ファイルの改行コード。改行を含まない文書へ行を貼り付けるときに使う。
+    /// 文書の改行コード。改行を入力する場合と、改行を含まない文書へ行を貼り付ける場合に使う。
     pub(crate) line_ending: LineEnding,
-    pub(crate) tab_width: usize,
+    pub(crate) indent: IndentStyle,
+    /// 括弧やクォートの対応で使う、文字列とコメントの書き方。
+    pub(crate) syntax: Syntax,
 }
 
 impl Editor<'_> {
@@ -129,11 +133,14 @@ impl Editor<'_> {
             }
             EditorCommand::ExitVisual => self.exit_visual(),
             EditorCommand::InsertBackspace => self.execute_insert_backspace(),
+            EditorCommand::InsertNewline => self.insert_newline(),
+            EditorCommand::InsertTab => self.insert_tab(),
+            EditorCommand::SelectTextObject { object, count } => {
+                self.select_text_object(object, count)
+            }
             EditorCommand::EnterCommand
             | EditorCommand::ExitCommand
             | EditorCommand::ExecuteExCommand(_)
-            | EditorCommand::InsertNewline
-            | EditorCommand::InsertTab
             | EditorCommand::NextTab { .. }
             | EditorCommand::PreviousTab { .. }
             | EditorCommand::AlternateTab
@@ -199,26 +206,30 @@ impl Editor<'_> {
                 self.view.set_selection(Selection::cursor(line_end));
             }
             InsertPosition::NewLineBelow => {
-                let line_end = self
-                    .document
-                    .buffer()
-                    .line_end_byte(line)
-                    .unwrap_or(ByteOffset::ZERO);
-                let next = ByteOffset(line_end.0 + 1);
-                let sel_after = Selection::cursor(next);
-                self.document
-                    .apply_edit(TextEdit::insert(line_end, "\n"), sel_before, sel_after);
+                let line_end = self.line_end(line);
+                let text = self.line_text(line);
+                let indent = self.indent_after(&text, &text);
+                let eol = self.line_ending.as_str();
+                let sel_after =
+                    Selection::cursor(ByteOffset(line_end.0 + eol.len() + indent.len()));
+                self.document.apply_edit(
+                    TextEdit::insert(line_end, format!("{eol}{indent}")),
+                    sel_before,
+                    sel_after,
+                );
                 self.view.set_selection(sel_after);
             }
             InsertPosition::NewLineAbove => {
-                let line_start = self
-                    .document
-                    .buffer()
-                    .line_start_byte(line)
-                    .unwrap_or(ByteOffset::ZERO);
-                let sel_after = Selection::cursor(line_start);
-                self.document
-                    .apply_edit(TextEdit::insert(line_start, "\n"), sel_before, sel_after);
+                let line_start = self.line_start(line);
+                let text = self.line_text(line);
+                let indent = leading_whitespace(&text);
+                let sel_after = Selection::cursor(ByteOffset(line_start.0 + indent.len()));
+                let eol = self.line_ending.as_str();
+                self.document.apply_edit(
+                    TextEdit::insert(line_start, format!("{indent}{eol}")),
+                    sel_before,
+                    sel_after,
+                );
                 self.view.set_selection(sel_after);
             }
         }
@@ -233,19 +244,91 @@ impl Editor<'_> {
         text: &str,
         cursor: usize,
     ) {
+        let range = self.boundary_range(range);
+        self.record_replaced(&range);
+        self.vim.record_inserted_text(text);
+        self.edit_in_insert(range, text, cursor);
+    }
+
+    /// `}` `)` `]` を入力して `range` を置き換える。行にインデントしかなければ、1段浅くする。
+    pub(crate) fn type_closing_bracket(&mut self, range: Range<ByteOffset>, bracket: char) {
+        let range = self.boundary_range(range);
+        self.record_replaced(&range);
+        self.vim
+            .record_insert_step(InsertStep::ClosingBracket(bracket));
+        let buf = self.document.buffer();
+        let line_start = self.line_start(buf.byte_to_point(range.start).line);
+        let before = buf.slice_to_string(line_start..range.start);
+        let end_line = buf.byte_to_point(range.end).line;
+        let after = buf.slice_to_string(range.end..self.line_end(end_line));
+        let blank = |text: &str| leading_whitespace(text) == text;
+        let (start, indent) = if blank(&before) && blank(&after) {
+            (line_start, self.indent.shift(&before, -1))
+        } else {
+            (range.start, String::new())
+        };
+        let text = format!("{indent}{bracket}");
+        self.edit_in_insert(start..range.end, &text, text.len());
+    }
+
+    /// Enter。現在の行のインデントを引き継ぐ。
+    fn insert_newline(&mut self) {
+        let range = self.view.selection().byte_range();
+        let buf = self.document.buffer();
+        let line = buf.byte_to_point(range.start).line;
+        let before = buf.slice_to_string(self.line_start(line)..range.start);
+        let indent = self.indent_after(&self.line_text(line), &before);
+        // Vimの `autoindent` と同じく、次の行へ送る部分の行頭の空白は新しいインデントに
+        // 置き換える。
+        let end_line = buf.byte_to_point(range.end).line;
+        let after = buf.slice_to_string(range.end..self.line_end(end_line));
+        let end = ByteOffset(range.end.0 + leading_whitespace(&after).len());
+        self.vim.record_insert_step(InsertStep::Newline);
+        let text = format!("{}{indent}", self.line_ending.as_str());
+        self.edit_in_insert(range.start..end, &text, text.len());
+    }
+
+    /// Tab。
+    fn insert_tab(&mut self) {
+        let range = self.view.selection().byte_range();
+        let column = self
+            .document
+            .buffer()
+            .byte_to_display_column(range.start, self.indent.width());
+        let text = self.indent.tab_at(column.0);
+        self.vim.record_insert_step(InsertStep::Tab);
+        self.edit_in_insert(range, &text, text.len());
+    }
+
+    /// `line` のインデントを引き継ぐ。`before`（改行する位置より前の部分）が開き括弧で終わる
+    /// 場合は1段深くする。
+    fn indent_after(&self, line: &str, before: &str) -> String {
+        let mut indent = leading_whitespace(line).to_string();
+        if before.trim_end().ends_with(['{', '(', '[']) {
+            indent.push_str(&self.indent.unit());
+        }
+        indent
+    }
+
+    fn boundary_range(&self, range: Range<ByteOffset>) -> Range<ByteOffset> {
         let buf = self.document.buffer();
         let start = buf.floor_char_boundary(range.start);
-        let end = buf.floor_char_boundary(range.end).max(start);
-        let sel_before = self.view.selection();
-        if start < end && end == sel_before.head {
-            let erased = buf.slice_to_string(start..end);
+        start..buf.floor_char_boundary(range.end).max(start)
+    }
+
+    /// カーソルの手前を置き換える入力は、置き換えた分を消した操作として記録する。
+    fn record_replaced(&mut self, range: &Range<ByteOffset>) {
+        if range.start < range.end && range.end == self.view.selection().head {
+            let erased = self.document.buffer().slice_to_string(range.clone());
             self.vim.record_insert_deletion(&erased);
         }
-        self.vim.record_inserted_text(text);
+    }
 
-        let sel_after = Selection::cursor(ByteOffset(start.0 + cursor));
+    fn edit_in_insert(&mut self, range: Range<ByteOffset>, text: &str, cursor: usize) {
+        let sel_before = self.view.selection();
+        let sel_after = Selection::cursor(ByteOffset(range.start.0 + cursor));
         self.document
-            .apply_edit(TextEdit::new(start..end, text), sel_before, sel_after);
+            .apply_edit(TextEdit::new(range, text), sel_before, sel_after);
         self.view.set_selection(sel_after);
         self.view.set_goal_column(None);
     }
@@ -280,7 +363,7 @@ impl Editor<'_> {
             let col = self
                 .document
                 .buffer()
-                .byte_to_display_column(head, self.tab_width);
+                .byte_to_display_column(head, self.indent.width());
             self.view.set_goal_column(Some(col));
         }
 
@@ -305,12 +388,23 @@ impl Editor<'_> {
     /// Applies `edit` as part of the open transaction (or as its own undo unit) and places the
     /// cursor computed from the edited buffer, so that redo restores exactly the same cursor.
     fn edit_and_place_cursor(&mut self, edit: TextEdit, cursor: impl FnOnce(&Self) -> ByteOffset) {
+        self.edits_and_place_cursor([edit], cursor);
+    }
+
+    /// [`Self::edit_and_place_cursor`] の、複数の編集を順に適用する版。
+    fn edits_and_place_cursor(
+        &mut self,
+        edits: impl IntoIterator<Item = TextEdit>,
+        cursor: impl FnOnce(&Self) -> ByteOffset,
+    ) {
         let sel_before = self.view.selection();
         let standalone = !self.document.history().has_open_transaction();
         if standalone {
             self.document.begin_transaction(sel_before);
         }
-        self.document.apply_edit(edit, sel_before, sel_before);
+        for edit in edits {
+            self.document.apply_edit(edit, sel_before, sel_before);
+        }
         let sel_after = Selection::cursor(cursor(self));
         self.view.set_selection(sel_after);
         if standalone {
@@ -374,7 +468,31 @@ impl Editor<'_> {
                 self.view.set_selection(sel_after);
                 self.view.set_goal_column(None);
             }
+            Operator::Indent { levels } => self.shift_lines(range, levels as isize),
+            Operator::Dedent { levels } => self.shift_lines(range, -(levels as isize)),
         }
+    }
+
+    /// `range` の各行のインデントを `levels` 段変更する。インデントの演算子の対象は常に行。
+    fn shift_lines(&mut self, range: OperatorRange, levels: isize) {
+        let OperatorRange::Lines { first, last } = range else {
+            return;
+        };
+        // 手前の行の位置が変わらないように、後ろの行から編集する。
+        let edits: Vec<_> = (first..=last)
+            .rev()
+            .filter_map(|line| {
+                let text = self.line_text(line);
+                if text.is_empty() {
+                    return None;
+                }
+                let old = leading_whitespace(&text);
+                let new = self.indent.shift(old, levels);
+                let start = self.line_start(line);
+                (new != old).then(|| TextEdit::new(start..ByteOffset(start.0 + old.len()), new))
+            })
+            .collect();
+        self.edits_and_place_cursor(edits, |editor| editor.cursor_on_line(first));
     }
 
     fn store_register(&mut self, range: &OperatorRange, name: RegisterName, yank: bool) {
@@ -412,8 +530,14 @@ impl Editor<'_> {
 
     fn execute_visual_operator(&mut self, operator: Operator, register: RegisterName) {
         let selection = self.view.selection();
-        let range = self.visual_range(selection, self.view.granularity());
-        let extent = self.extent_of(selection, self.view.granularity());
+        // インデントは、文字単位の選択でも行全体が対象になる。
+        let granularity = if operator.is_shift() {
+            SelectionGranularity::Line
+        } else {
+            self.view.granularity()
+        };
+        let range = self.visual_range(selection, granularity);
+        let extent = self.extent_of(selection, granularity);
         self.vim
             .record_visual_edit(RepeatableAction::Visual { operator, extent }, register);
         self.view.set_granularity(SelectionGranularity::Char);
@@ -610,12 +734,22 @@ impl Editor<'_> {
 
     /// Replays what was typed during the recorded Insert session, including leaving it.
     fn replay_insert(&mut self, last_edit: &LastEdit) {
-        for _ in 0..last_edit.deleted_before {
-            self.execute_insert_backspace();
+        for step in &last_edit.insert_steps {
+            let head = self.view.selection().head;
+            match step {
+                InsertStep::Text(text) => self.replace_in_insert(head..head, text, text.len()),
+                &InsertStep::Backspace(count) => {
+                    for _ in 0..count {
+                        self.execute_insert_backspace();
+                    }
+                }
+                InsertStep::Newline => self.insert_newline(),
+                InsertStep::Tab => self.insert_tab(),
+                &InsertStep::ClosingBracket(bracket) => {
+                    self.type_closing_bracket(head..head, bracket)
+                }
+            }
         }
-        let head = self.view.selection().head;
-        let text = &last_edit.inserted_text;
-        self.replace_in_insert(head..head, text, text.len());
         let cursor = self.cursor_after_leaving_insert(self.view.selection().head);
         self.view.set_selection(Selection::cursor(cursor));
     }
@@ -635,7 +769,7 @@ impl Editor<'_> {
         let goal_column = || {
             self.view
                 .goal_column()
-                .unwrap_or_else(|| buf.byte_to_display_column(from, self.tab_width))
+                .unwrap_or_else(|| buf.byte_to_display_column(from, self.indent.width()))
         };
 
         Some(match motion {
@@ -662,14 +796,14 @@ impl Editor<'_> {
                     return None;
                 }
                 let target_line = point.line.saturating_add(count).min(line_count - 1);
-                buf.display_column_to_byte(target_line, goal_column(), self.tab_width)
+                buf.display_column_to_byte(target_line, goal_column(), self.indent.width())
             }
             Motion::Up => {
                 if point.line == 0 {
                     return None;
                 }
                 let target_line = point.line.saturating_sub(count);
-                buf.display_column_to_byte(target_line, goal_column(), self.tab_width)
+                buf.display_column_to_byte(target_line, goal_column(), self.indent.width())
             }
             Motion::LineStart => self.line_start(point.line),
             Motion::FirstNonBlank => self.first_non_blank_on_line(point.line),
@@ -696,6 +830,7 @@ impl Editor<'_> {
             }
             Motion::TillCharForward(ch) => self.find_char_on_line(from, ch, count, true, true)?,
             Motion::TillCharBackward(ch) => self.find_char_on_line(from, ch, count, false, true)?,
+            Motion::MatchingBracket => pair::percent_target(buf, self.syntax, from)?,
         })
     }
 
@@ -715,10 +850,7 @@ impl Editor<'_> {
                     .saturating_add(count.saturating_sub(1))
                     .min(buf.line_count() - 1),
             }),
-            OperatorTarget::TextObject(obj) => {
-                let around = matches!(obj, TextObject::AroundWord);
-                word::word_object(buf, cursor, around, count).map(OperatorRange::Chars)
-            }
+            OperatorTarget::TextObject(object) => self.text_object_range(cursor, object, count),
             // `dw` and `cw` do not cover the same text as the `w` motion.
             OperatorTarget::Motion(Motion::WordForward) => {
                 if operator == Operator::Change
@@ -739,6 +871,11 @@ impl Editor<'_> {
                         last: cursor_line.max(to_line),
                     });
                 }
+                // `%` は、移動する向きによらず両端の括弧を含む。
+                if motion == Motion::MatchingBracket {
+                    let end = buf.next_grapheme_boundary(cursor.max(to));
+                    return Some(OperatorRange::Chars(cursor.min(to)..end));
+                }
                 if to < cursor {
                     return Some(self.exclusive_range(to, cursor));
                 }
@@ -753,6 +890,144 @@ impl Editor<'_> {
                 };
                 Some(OperatorRange::Chars(cursor..end))
             }
+        }
+    }
+
+    fn text_object_range(
+        &self,
+        cursor: ByteOffset,
+        object: TextObject,
+        count: usize,
+    ) -> Option<OperatorRange> {
+        let buf = self.document.buffer();
+        match object {
+            TextObject::InnerWord | TextObject::AroundWord => {
+                let around = object == TextObject::AroundWord;
+                word::word_object(buf, cursor, around, count).map(OperatorRange::Chars)
+            }
+            TextObject::Bracket { bracket, around } => {
+                let delimiters = match bracket {
+                    Bracket::Paren => (b'(', b')'),
+                    Bracket::Brace => (b'{', b'}'),
+                    Bracket::Square => (b'[', b']'),
+                };
+                let (open, close) =
+                    pair::enclosing_brackets(buf, self.syntax, cursor, delimiters, count)?;
+                Some(if around {
+                    OperatorRange::Chars(open..ByteOffset(close.0 + 1))
+                } else {
+                    self.inner_block(open, close)
+                })
+            }
+            TextObject::Quote { quote, around } => {
+                let (open, close) = self.quote_delimiters(cursor, quote)?;
+                Some(OperatorRange::Chars(if around {
+                    self.around_quotes(open, close)
+                } else {
+                    ByteOffset(open.0 + 1)..close
+                }))
+            }
+        }
+    }
+
+    /// `cursor` を含むか、同じ行の後ろから始まるクォートの組の位置。
+    fn quote_delimiters(
+        &self,
+        cursor: ByteOffset,
+        quote: Quote,
+    ) -> Option<(ByteOffset, ByteOffset)> {
+        let buf = self.document.buffer();
+        if quote == Quote::Backtick && matches!(self.syntax, Syntax::Go | Syntax::Js) {
+            return pair::backtick_pair(buf, self.syntax, cursor);
+        }
+        let quote = match quote {
+            Quote::Double => '"',
+            Quote::Single => '\'',
+            Quote::Backtick => '`',
+        };
+        let line = buf.byte_to_point(cursor).line;
+        let start = self.line_start(line);
+        let (open, close) = pair::quote_pair(&self.line_text(line), cursor.0 - start.0, quote)?;
+        Some((ByteOffset(start.0 + open), ByteOffset(start.0 + close)))
+    }
+
+    /// クォートを含む範囲。Vimと同じく後ろの空白を含め、なければ手前の空白を含める。
+    fn around_quotes(&self, open: ByteOffset, close: ByteOffset) -> Range<ByteOffset> {
+        let buf = self.document.buffer();
+        let end = ByteOffset(close.0 + 1);
+        let rest = buf.slice_to_string(end..self.line_end(buf.byte_to_point(close).line));
+        let trailing = leading_whitespace(&rest).len();
+        if trailing > 0 {
+            return open..ByteOffset(end.0 + trailing);
+        }
+        let head = buf.slice_to_string(self.line_start(buf.byte_to_point(open).line)..open);
+        let leading = head.len() - head.trim_end_matches([' ', '\t']).len();
+        ByteOffset(open.0 - leading)..end
+    }
+
+    /// 括弧の内側。Vimと同じく、開き括弧の直後の改行と、閉じ括弧の行のインデントは含めない。
+    /// 内側が行全体になる場合は行単位になる。
+    fn inner_block(&self, open: ByteOffset, close: ByteOffset) -> OperatorRange {
+        let buf = self.document.buffer();
+        let mut start = ByteOffset(open.0 + 1);
+        let open_line = buf.byte_to_point(open).line;
+        if start == self.line_end(open_line) {
+            start = self.line_start(open_line + 1);
+        }
+        let close_line = buf.byte_to_point(close).line;
+        let close_line_start = self.line_start(close_line);
+        let before_close = buf.slice_to_string(close_line_start..close);
+        let end = if close_line > open_line && leading_whitespace(&before_close) == before_close {
+            close_line_start
+        } else {
+            close
+        };
+        self.exclusive_range(start, end.max(start))
+    }
+
+    fn select_text_object(&mut self, object: TextObject, count: usize) {
+        let selection = self.view.selection();
+        // Vimと同じく、2文字以上を選択している場合は、括弧の組を選択より外側へ広げる。
+        let selected = (matches!(object, TextObject::Bracket { .. }) && !selection.is_empty())
+            .then(|| {
+                let range = self.visual_range(selection, self.view.granularity());
+                self.byte_range(&range)
+            });
+        let from = match selected {
+            Some(_) => selection.start(),
+            None => selection.head,
+        };
+        let range = (count..)
+            .map_while(|level| self.text_object_range(from, object, level))
+            .find(|range| {
+                let range = self.byte_range(range);
+                selected
+                    .as_ref()
+                    .is_none_or(|selected| range.start < selected.start || range.end > selected.end)
+            });
+        let (anchor, head, granularity) = match range {
+            Some(OperatorRange::Chars(bytes)) if !bytes.is_empty() => {
+                let last = self.document.buffer().prev_grapheme_boundary(bytes.end);
+                (bytes.start, last, SelectionGranularity::Char)
+            }
+            // 1行だけの場合も選択済みと分かるように、カーソルは行末の文字に置く。
+            Some(OperatorRange::Lines { first, last }) => (
+                self.line_start(first),
+                self.clamp_normal_cursor(self.line_end(last)),
+                SelectionGranularity::Line,
+            ),
+            _ => return,
+        };
+        self.view.set_selection(Selection::new(anchor, head));
+        self.view.set_granularity(granularity);
+        self.vim.set_visual_granularity(granularity);
+        self.view.set_goal_column(None);
+    }
+
+    fn byte_range(&self, range: &OperatorRange) -> Range<ByteOffset> {
+        match range {
+            OperatorRange::Chars(bytes) => bytes.clone(),
+            &OperatorRange::Lines { first, last } => self.line_start(first)..self.line_end(last),
         }
     }
 
@@ -844,6 +1119,14 @@ impl Editor<'_> {
                 OperatorRange::Chars(cursor..end.max(cursor))
             }
         }
+    }
+
+    fn line_text(&self, line: usize) -> String {
+        self.document
+            .buffer()
+            .line_text(line)
+            .unwrap_or_default()
+            .into_owned()
     }
 
     fn line_start(&self, line: usize) -> ByteOffset {
@@ -983,6 +1266,6 @@ impl Editor<'_> {
 }
 
 /// 改行を含む内容を、貼り付け先の改行コードにそろえる。
-fn with_line_breaks(text: &str, eol: &str) -> String {
+pub(crate) fn with_line_breaks(text: &str, eol: &str) -> String {
     text.replace("\r\n", "\n").replace('\n', eol)
 }

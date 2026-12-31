@@ -5,6 +5,7 @@
 
 mod files;
 mod focus;
+mod format;
 mod ime;
 mod lifecycle;
 mod open;
@@ -14,11 +15,17 @@ mod search;
 mod tabs;
 
 #[cfg(test)]
+mod bracket_tests;
+#[cfg(test)]
 mod clipboard_tests;
 #[cfg(test)]
 mod editing_tests;
 #[cfg(test)]
 mod focus_tests;
+#[cfg(test)]
+mod format_tests;
+#[cfg(test)]
+mod indent_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
@@ -41,6 +48,8 @@ use crate::composition::Composition;
 use crate::editor::{Editor, clamp_normal_cursor};
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::file_io::{FileMeta, LineEnding};
+use crate::indent::IndentStyle;
+use crate::pair::Syntax;
 use crate::register::Registers;
 use crate::selection::Selection;
 use crate::vim::{
@@ -97,10 +106,19 @@ struct DocumentEntry {
     check: Option<RequestId>,
     /// 実行できなかった外部変更確認がある。
     pending_check: bool,
+    /// ファイル名で決まるインデント方式。
+    indent: IndentStyle,
+    /// ファイルがない文書の改行コード。
+    unnamed_line_ending: LineEnding,
+    /// 最新の整形要求。これより古い結果は破棄する。
+    format: Option<RequestId>,
 }
 
 impl DocumentEntry {
     fn new(document: Document, file: Option<FileMeta>) -> Self {
+        let indent = file.as_ref().map_or_else(IndentStyle::default, |file| {
+            IndentStyle::for_path(&file.path)
+        });
         Self {
             document,
             file,
@@ -111,7 +129,22 @@ impl DocumentEntry {
             reload: None,
             check: None,
             pending_check: false,
+            indent,
+            unnamed_line_ending: LineEnding::default(),
+            format: None,
         }
+    }
+
+    fn line_ending(&self) -> LineEnding {
+        self.file
+            .as_ref()
+            .map_or(self.unnamed_line_ending, |file| file.format.line_ending)
+    }
+
+    fn syntax(&self) -> Syntax {
+        self.file
+            .as_ref()
+            .map_or_else(Syntax::default, |file| Syntax::for_path(&file.path))
     }
 
     /// 保存を実行中か、待っているか。
@@ -158,7 +191,6 @@ pub struct Workspace {
     showing_save_error: bool,
     /// ディスクとの食い違いに関するメッセージを表示している場合の、その内容。
     disk_status: Option<DiskStatus>,
-    tab_width: usize,
     quit: Quit,
     pending_open: Option<PendingOpen>,
     /// 実行中の保存。タブを閉じた文書の保存も、終わるまで残る。
@@ -186,7 +218,8 @@ impl Workspace {
     pub fn from_text(text: &str) -> Self {
         let document = DocumentId(1);
         let view = ViewId(1);
-        let entry = DocumentEntry::new(Document::from_text(document, text), None);
+        let mut entry = DocumentEntry::new(Document::from_text(document, text), None);
+        entry.unnamed_line_ending = LineEnding::detect(text);
         Self {
             documents: HashMap::from([(document, entry)]),
             views: HashMap::from([(view, EditorView::new(document))]),
@@ -205,7 +238,6 @@ impl Workspace {
             status_message: None,
             showing_save_error: false,
             disk_status: None,
-            tab_width: 4,
             quit: Quit::default(),
             pending_open: None,
             saves_in_flight: HashMap::new(),
@@ -293,8 +325,9 @@ impl Workspace {
         self.status_message.as_deref()
     }
 
+    /// アクティブな文書のタブの表示幅。
     pub fn tab_width(&self) -> usize {
-        self.tab_width
+        self.active_entry().indent.width()
     }
 
     /// 呼び出し側がプロセスを終了してよいか。強制終了でも、実行中の保存が終わるまでは
@@ -501,8 +534,6 @@ impl Workspace {
                 self.command_composition = None;
                 self.execute_ex_command(ex);
             }
-            EditorCommand::InsertNewline => self.commit_text_input("\n"),
-            EditorCommand::InsertTab => self.commit_text_input("\t"),
             EditorCommand::AlternateTab => self.switch_to_previous_tab(),
             EditorCommand::OpenFilePicker => self.open_picker(Overlay::FilePicker),
             EditorCommand::OpenBufferPicker => self.open_picker(Overlay::BufferPicker),
@@ -537,6 +568,7 @@ impl Workspace {
             ExCommand::PreviousTab => self.cycle_tabs(-1),
             ExCommand::AlternateTab => self.switch_to_previous_tab(),
             ExCommand::NoHighlight => self.clear_search_highlight(),
+            ExCommand::Format => self.format_document(),
             ExCommand::Unknown(cmd) => {
                 self.status_message = Some(format!("Unknown command: :{cmd}"));
             }
@@ -583,17 +615,17 @@ impl Workspace {
             .documents
             .get_mut(&view.document_id())
             .expect("a view refers to an open document");
+        let line_ending = entry.line_ending();
+        let syntax = entry.syntax();
         Editor {
-            line_ending: entry
-                .file
-                .as_ref()
-                .map_or_else(LineEnding::default, |file| file.format.line_ending),
+            line_ending,
+            syntax,
             document: &mut entry.document,
             view,
             vim: &mut self.vim,
             registers: &mut self.registers,
             status_message: &mut self.status_message,
-            tab_width: self.tab_width,
+            indent: entry.indent,
         }
     }
 

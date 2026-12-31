@@ -20,6 +20,8 @@ pub enum DiffLineKind {
 pub enum BackgroundKind {
     DiffLine(DiffLineKind),
     CurrentLine,
+    /// カーソル位置の括弧と、その相手。
+    MatchingBracket,
     SearchMatch,
     ActiveSearchMatch,
     Selection,
@@ -111,6 +113,7 @@ pub struct VisibleLine {
 pub struct Decorations {
     /// 論理行番号ごとの差分。
     pub line_diffs: BTreeMap<usize, DiffLineKind>,
+    pub matching_brackets: Vec<Range<ByteOffset>>,
     pub search_matches: Vec<Range<ByteOffset>>,
     pub active_search_match: Option<Range<ByteOffset>>,
     /// 重なる場合は、後ろの要素を優先する。
