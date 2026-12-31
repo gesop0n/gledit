@@ -3,6 +3,8 @@
 # 本文を含めるように指定する。`initialize` の後には、サーバーからのリクエストと通知を送る。
 # 定義の要求には、記録先の名前に `.definition` を付けたファイルの内容を結果にして応答する。
 # ファイルがなければ結果は `null` にし、内容が `silent` なら応答しない。
+# 記録先の名前に `.diagnostics` を付けたファイルがあれば、`didOpen` の後にその内容を診断の配列
+# として通知する。`send` は文字数を長さにするため、ASCIIだけを書く。
 log=$1
 send() {
   printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"
@@ -27,6 +29,13 @@ while :; do
       send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":$capabilities}}"
       send '{"jsonrpc":"2.0","id":"cfg","method":"workspace/configuration","params":{"items":[{},{}]}}'
       send '{"jsonrpc":"2.0","method":"window/showMessage","params":{"type":2,"message":"mock warning"}}'
+      ;;
+    *'"method":"textDocument/didOpen"'*)
+      if [ -f "$log.diagnostics" ]; then
+        uri=$(printf '%s' "$body" | sed -n 's/.*"uri":"\([^"]*\)".*/\1/p')
+        params="{\"uri\":\"$uri\",\"version\":1,\"diagnostics\":$(cat "$log.diagnostics")}"
+        send "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":$params}"
+      fi
       ;;
     *'"method":"textDocument/definition"'*)
       result=null

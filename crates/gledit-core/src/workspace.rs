@@ -5,6 +5,7 @@
 
 mod config;
 mod definition;
+mod diagnostics;
 mod file_tree;
 mod files;
 mod focus;
@@ -31,6 +32,8 @@ mod clipboard_tests;
 mod config_tests;
 #[cfg(test)]
 mod definition_tests;
+#[cfg(test)]
+mod diagnostics_tests;
 #[cfg(test)]
 mod editing_tests;
 #[cfg(test)]
@@ -110,6 +113,7 @@ use render::ComposedLine;
 use search::SearchState;
 use syntax::ParseRequest;
 
+pub use diagnostics::DiagnosticCounts;
 pub use file_tree::{
     FILE_TREE_DEFAULT_WIDTH, FILE_TREE_INDENT, FILE_TREE_MARKER_COLUMNS, FILE_TREE_MIN_WIDTH,
     FILE_TREE_PADDING, FILE_TREE_WIDTH_STEP, FileTreeView,
@@ -469,6 +473,7 @@ impl Workspace {
         self.sync_language_servers();
         // キー以外の操作、読み込みの結果、サーバーの停止で条件が変わった場合も取り消す。
         self.cancel_stale_definition();
+        self.forget_stale_diagnostic();
         if let Some(text) = self.registers.take_clipboard_write() {
             self.effects.push(WorkspaceEffect::WriteClipboard(text));
         }
@@ -771,6 +776,7 @@ impl Workspace {
             EditorCommand::MoveToPane(direction) => self.move_to_pane(direction),
             EditorCommand::NextPane => self.cycle_panes(),
             EditorCommand::GoToDefinition => self.go_to_definition(),
+            EditorCommand::GoToDiagnostic { forward } => self.jump_to_diagnostic(forward),
             EditorCommand::ExecuteExCommand(ex) => {
                 self.command_composition = None;
                 self.execute_ex_command(ex);

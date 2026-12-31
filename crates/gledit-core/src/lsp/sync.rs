@@ -6,6 +6,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::buffer::TextBuffer;
+use crate::history::Splice;
 use crate::position::ByteOffset;
 
 /// `TextDocumentSyncKind`。
@@ -143,6 +144,10 @@ pub(crate) struct PendingLspChanges {
     changes: Vec<LspContentChange>,
     /// 本文の全体を置き換えた。次は全文を送るため、`changes` は持たない。
     full: bool,
+    /// サーバーが持つ本文。変更がない間は `None`。
+    server_text: Option<TextBuffer>,
+    /// `server_text` を現在の本文にする置き換え。適用した順に並ぶ。
+    splices: Vec<Splice>,
 }
 
 impl PendingLspChanges {
@@ -163,7 +168,35 @@ impl PendingLspChanges {
 
     pub(crate) fn replace_all(&mut self) {
         self.changes.clear();
+        self.splices.clear();
+        self.server_text = None;
         self.full = true;
+    }
+
+    /// 本文を置き換える直前に呼び、最初の変更の前の本文を残す。
+    pub(crate) fn keep_server_text(&mut self, buffer: &TextBuffer) {
+        if !self.full {
+            self.server_text.get_or_insert_with(|| buffer.clone());
+        }
+    }
+
+    /// 本文を置き換えた後に呼ぶ。
+    pub(crate) fn follow(&mut self, splice: Splice) {
+        if !self.full {
+            self.splices.push(splice);
+        }
+    }
+
+    /// サーバーが持つ本文と、それを現在の本文 `current` にする置き換え。診断の位置はこの本文を
+    /// 指す。本文の全体を置き換えた変更を送っていない場合は、対応付けられないため `None`。
+    pub(crate) fn server_text<'a>(
+        &'a self,
+        current: &'a TextBuffer,
+    ) -> Option<(&'a TextBuffer, &'a [Splice])> {
+        (!self.full).then(|| {
+            let text = self.server_text.as_ref().unwrap_or(current);
+            (text, self.splices.as_slice())
+        })
     }
 
     /// `didChange` の `contentChanges`。サーバーが全文の同期だけに対応する場合と、本文の全体を

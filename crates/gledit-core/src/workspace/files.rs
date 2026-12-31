@@ -661,6 +661,10 @@ impl Workspace {
             .documents
             .get_mut(&document)
             .expect("the document is open");
+        // 再読み込みは診断を破棄するため、描画し直せるように番号を進める。
+        if entry.document.diagnostics().is_some() {
+            self.lsp.diagnostics_revision += 1;
+        }
         entry.document.reload_from_text(text);
         // 再読み込みした本文は、待たずに全体を解析し直す。
         entry.parse = None;

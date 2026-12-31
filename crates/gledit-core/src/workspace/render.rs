@@ -9,12 +9,12 @@ use crate::display::DisplayLine;
 use crate::pair;
 use crate::position::ByteOffset;
 use crate::render::{
-    BackgroundHighlight, BackgroundKind, CursorDraw, CursorStyle, Decorations, VisibleLine,
-    normalize_style_spans,
+    BackgroundHighlight, BackgroundKind, CursorDraw, CursorStyle, Decorations, DiagnosticUnderline,
+    VisibleLine, normalize_style_spans,
 };
 use crate::selection::SelectionGranularity;
 use crate::vim::VimMode;
-use crate::{EditorView, ViewId};
+use crate::{Document, EditorView, ViewId};
 
 /// 描画する1つのビューと、その文書。
 #[derive(Clone, Copy)]
@@ -133,6 +133,20 @@ fn line_window(buffer: &TextBuffer, lines: &Range<usize>) -> Option<Range<ByteOf
     Some(start..end)
 }
 
+/// `window` に重なる診断の下線。
+fn diagnostic_underlines(
+    document: &Document,
+    window: &Range<ByteOffset>,
+) -> Vec<(Range<ByteOffset>, DiagnosticUnderline)> {
+    document
+        .diagnostics()
+        .into_iter()
+        .flat_map(|diagnostics| &diagnostics.items)
+        .filter(|item| item.range.start <= window.end && item.range.end > window.start)
+        .filter_map(|item| Some((item.range.clone(), item.severity.underline()?)))
+        .collect()
+}
+
 /// 外部から受け取った範囲を、文字の境界にそろえる。
 fn cursor_line(buffer: &TextBuffer, view: &EditorView) -> usize {
     let at = view
@@ -173,7 +187,8 @@ fn snap(buffer: &TextBuffer, range: &Range<ByteOffset>) -> Range<ByteOffset> {
 }
 
 impl Workspace {
-    /// `lines` のうち、アクティブな文書にある行の描画データ。構文、検索、対応括弧の強調を含む。
+    /// `lines` のうち、アクティブな文書にある行の描画データ。構文、検索、対応括弧の強調と、
+    /// 診断の下線を含む。
     pub fn visible_lines(&self, lines: Range<usize>) -> Vec<VisibleLine> {
         self.visible_lines_for_view(self.active_view_id(), lines)
     }
@@ -182,8 +197,8 @@ impl Workspace {
     /// 空になる。
     ///
     /// アクティブでないビューには、IMEの変換中の文字列、カーソル、現在行の強調、Visualモードの
-    /// 選択範囲、対応括弧の強調、カーソル位置の検索の一致を含めない。構文と行の差分の印に加えて、
-    /// 検索した文書を表示していれば検索の一致を含む。
+    /// 選択範囲、対応括弧の強調、カーソル位置の検索の一致を含めない。構文、行の差分の印、診断の
+    /// 下線に加えて、検索した文書を表示していれば検索の一致を含む。
     pub fn visible_lines_for_view(&self, view: ViewId, lines: Range<usize>) -> Vec<VisibleLine> {
         let Some(target) = self.render_target(view) else {
             return Vec::new();
@@ -201,6 +216,7 @@ impl Workspace {
             if target.active {
                 decorations.matching_brackets = self.matching_brackets(window.clone());
             }
+            decorations.diagnostics = diagnostic_underlines(&target.entry.document, &window);
             decorations.syntax = self.syntax_decorations(target.entry, window);
         }
         self.compose_lines(target, lines, &decorations)

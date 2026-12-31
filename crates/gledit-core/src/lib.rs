@@ -68,8 +68,9 @@ pub use language::{
     HighlightQuery, LanguageDefinition, LanguageId, LanguageRegistry, language_key_for_path,
 };
 pub use lsp::{
-    FrameDecoder, JsonRpcError, JsonRpcId, JsonRpcMessage, LspCommand, LspEvent, LspServerId,
-    LspServerKey, LspServerState, ServerGeneration, encode_frame, file_uri, path_from_file_uri,
+    DiagnosticSeverity, DocumentDiagnostic, DocumentDiagnostics, FrameDecoder, JsonRpcError,
+    JsonRpcId, JsonRpcMessage, LspCommand, LspEvent, LspServerId, LspServerKey, LspServerState,
+    ServerGeneration, encode_frame, file_uri, path_from_file_uri,
 };
 pub use pane::{PaneDirection, PaneId, PaneRect, PaneTree, SplitAxis};
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
@@ -87,9 +88,10 @@ pub use vim::{
 };
 pub use virtual_text::{Replacement, VirtualText, utf16_offset_to_str_byte};
 pub use workspace::{
-    FILE_LIMIT, FILE_TREE_DEFAULT_WIDTH, FILE_TREE_INDENT, FILE_TREE_MARKER_COLUMNS,
-    FILE_TREE_MIN_WIDTH, FILE_TREE_PADDING, FILE_TREE_WIDTH_STEP, FileTreeView, Focus,
-    GitViewState, Overlay, PaneFocus, PickerRow, PickerState, TabSummary, Workspace,
+    DiagnosticCounts, FILE_LIMIT, FILE_TREE_DEFAULT_WIDTH, FILE_TREE_INDENT,
+    FILE_TREE_MARKER_COLUMNS, FILE_TREE_MIN_WIDTH, FILE_TREE_PADDING, FILE_TREE_WIDTH_STEP,
+    FileTreeView, Focus, GitViewState, Overlay, PaneFocus, PickerRow, PickerState, TabSummary,
+    Workspace,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -140,6 +142,8 @@ pub struct Document {
     track_splices: bool,
     /// 言語サーバーへまだ送っていない変更（ADR-0022）。`None` は記録しない。
     lsp_changes: Option<lsp::PendingLspChanges>,
+    /// 言語サーバーから届いた最新の診断（ADR-0025）。
+    diagnostics: Option<DocumentDiagnostics>,
 }
 
 impl Document {
@@ -162,6 +166,7 @@ impl Document {
             splices: Vec::new(),
             track_splices: false,
             lsp_changes: None,
+            diagnostics: None,
         }
     }
 
@@ -243,6 +248,7 @@ impl Document {
         self.line_marks = git::LineMarks::default();
         // 読み込み直した本文では、ビューの位置を行と列で戻す。
         self.splices.clear();
+        self.diagnostics = None;
         if let Some(changes) = &mut self.lsp_changes {
             changes.replace_all();
         }
@@ -263,8 +269,14 @@ impl Document {
             return;
         }
         let line = self.buffer.byte_to_point(applied.range.start).line;
-        self.splices
-            .push(history::Splice::new(applied, line, inverted));
+        let splice = history::Splice::new(applied, line, inverted);
+        self.splices.push(splice);
+        if let Some(changes) = &mut self.lsp_changes {
+            changes.follow(splice);
+        }
+        if let Some(diagnostics) = &mut self.diagnostics {
+            diagnostics.follow(&splice);
+        }
     }
 
     /// 本文の行（0始まり）ごとの `HEAD` との差分の印。保存済みの内容に対する差分で、未保存の
@@ -328,6 +340,37 @@ impl Document {
         self.lsp_changes.replace(lsp::PendingLspChanges::default())
     }
 
+    /// 言語サーバーから届いた診断。届いていない間と、破棄した後は `None`。
+    pub fn diagnostics(&self) -> Option<&DocumentDiagnostics> {
+        self.diagnostics.as_ref()
+    }
+
+    /// 言語サーバーが持つ本文の位置で届いた診断を保持する。本文の全体を置き換えて未送信の間は、
+    /// 位置を対応付けられないため保持せず、`false` を返す。
+    pub(crate) fn set_diagnostics(
+        &mut self,
+        server: LspServerId,
+        generation: ServerGeneration,
+        published: &lsp::PublishedDiagnostics,
+    ) -> bool {
+        let (text, splices) = match &self.lsp_changes {
+            Some(changes) => match changes.server_text(&self.buffer) {
+                Some(server_text) => server_text,
+                None => return false,
+            },
+            None => (&self.buffer, [].as_slice()),
+        };
+        self.diagnostics = Some(DocumentDiagnostics::new(
+            server, generation, published, text, splices,
+        ));
+        true
+    }
+
+    /// 診断を破棄し、破棄した場合は `true` を返す。
+    pub(crate) fn clear_diagnostics(&mut self) -> bool {
+        self.diagnostics.take().is_some()
+    }
+
     /// 本文を置き換え、言語サーバーへ送る変更を記録し、構文木があれば同じ編集を反映する。
     ///
     /// 編集、Undo、Redoはすべてここを通る。
@@ -335,9 +378,10 @@ impl Document {
         // LSPの位置は編集する直前の本文で表すため、置き換える前に作る。
         let change = self
             .lsp_changes
-            .as_ref()
+            .as_mut()
             .filter(|changes| !changes.is_full())
-            .map(|_| {
+            .map(|changes| {
+                changes.keep_server_text(&self.buffer);
                 let start = self.buffer.floor_char_boundary(edit.range.start);
                 let end = self.buffer.floor_char_boundary(edit.range.end).max(start);
                 lsp::LspContentChange::new(&self.buffer, start..end, &edit.new_text)

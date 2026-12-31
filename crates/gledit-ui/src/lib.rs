@@ -21,10 +21,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use gledit_core::{
-    CommandLineKind, CursorStyle, DEFAULT_FONT_FAMILY, KeyCode, KeyEvent, KeyModifiers,
-    LaunchTarget, LspEvent, Overlay, PaneId, ProjectScope, RequestId, SearchDirection, TabSummary,
-    TaskSlot, TextStyleKind, ThemeColor, ThemeConfig, VimMode, VimOutcome, Workspace,
-    WorkspaceEffect, WorkspaceEvent, formatter_input, parse_launch_args,
+    CommandLineKind, CursorStyle, DEFAULT_FONT_FAMILY, DiagnosticCounts, KeyCode, KeyEvent,
+    KeyModifiers, LaunchTarget, LspEvent, Overlay, PaneId, ProjectScope, RequestId,
+    SearchDirection, TabSummary, TaskSlot, TextStyleKind, ThemeColor, ThemeConfig, VimMode,
+    VimOutcome, Workspace, WorkspaceEffect, WorkspaceEvent, formatter_input, parse_launch_args,
 };
 use gpui::{
     AnyElement, App, AsyncApp, Bounds, Canvas, ClipboardItem, ContentMask, Context, Div, Entity,
@@ -291,7 +291,7 @@ impl GleditAppView {
         }
     }
 
-    /// 利用者の操作を待たずに届く結果を反映する。定義ジャンプの応答を除いて本文の表示は
+    /// 利用者の操作を待たずに届く結果を反映する。定義ジャンプの応答と診断を除いて本文の表示は
     /// 変わらないため、表示が変わった場合だけ更新する。IMEの変換を妨げないように、テキスト
     /// 入力の通知は、入力先かカーソルが変わった場合だけにする。
     fn apply_background(
@@ -309,13 +309,16 @@ impl GleditAppView {
         };
         let before = place(&self.workspace);
         let status = self.workspace.status_message().map(str::to_string);
+        let diagnostics = self.workspace.diagnostics_revision();
         apply(self);
         self.dispatch_effects(window, cx);
         if place(&self.workspace) != before {
             self.sync_scroll();
             window.notify_text_input_changed(&self.focus_handle);
             cx.notify();
-        } else if self.workspace.status_message() != status.as_deref() {
+        } else if self.workspace.status_message() != status.as_deref()
+            || self.workspace.diagnostics_revision() != diagnostics
+        {
             cx.notify();
         }
     }
@@ -893,9 +896,33 @@ impl Render for GleditAppView {
             single_line(msg.to_string())
         } else if let Some(path) = tree_path {
             fitted_path_element(cx.entity(), "", path, "").into_any_element()
+        } else if let Some(msg) = self.workspace.diagnostic_message() {
+            // ディスクとの食い違いの印は、長いメッセージで切れないように前に置く。
+            single_line(match disk_flag.trim_start() {
+                "" => msg.to_string(),
+                flag => format!("{flag} {msg}"),
+            })
         } else {
             single_line(location)
         };
+        // Gitの画面の右端には、診断の件数を表示しない。
+        let counts = match git_focus {
+            Some(_) => DiagnosticCounts::default(),
+            None => self.workspace.diagnostic_counts(),
+        };
+        let status_end = div().flex().flex_none().gap_3().child(position).children(
+            [
+                (counts.errors, "E", ThemeColor::DiagnosticError),
+                (counts.warnings, "W", ThemeColor::DiagnosticWarning),
+            ]
+            .into_iter()
+            .filter(|&(count, ..)| count > 0)
+            .map(|(count, label, color)| {
+                div()
+                    .text_color(self.theme.color(color))
+                    .child(format!("{label}:{count}"))
+            }),
+        );
         // 本文を表示している間は、ペインごとのタブ一覧を本文の要素が描画する。
         let git_tab_bar = (git_focus.is_some() && self.workspace.tabs().len() > 1)
             .then(|| self.tab_bar(self.workspace.tab_summaries()));
@@ -969,7 +996,7 @@ impl Render for GleditAppView {
                             )
                             .child(center),
                     )
-                    .child(position),
+                    .child(status_end),
             )
             .into_any_element()
     }

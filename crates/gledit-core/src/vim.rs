@@ -507,6 +507,10 @@ pub enum EditorCommand {
     NextPane,
     /// `gd`。カーソル位置のシンボルの定義へ移る（ADR-0024）。
     GoToDefinition,
+    /// `]d`（`forward`）と `[d`。次か前の診断へ移る（ADR-0025）。
+    GoToDiagnostic {
+        forward: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -540,6 +544,10 @@ enum PendingPrefix {
     Register,
     /// `Ctrl+w` の後の、ペイン操作を選ぶキー待ち。
     Window,
+    /// `]`（`forward`）か `[` の後の、移動先の種類を選ぶキー待ち。
+    Bracket {
+        forward: bool,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1239,6 +1247,10 @@ impl VimState {
                     register,
                 })
             }
+            ']' | '[' => {
+                self.pending.prefix = Some(PendingPrefix::Bracket { forward: ch == ']' });
+                VimOutcome::Pending
+            }
             '.' => {
                 let register = self.pending.register;
                 let typed_count = self.pending.count;
@@ -1292,6 +1304,10 @@ impl VimState {
                 PendingPrefix::G if ch == 'd' && !visual && self.pending.operator.is_none() => {
                     self.pending.clear();
                     VimOutcome::Command(EditorCommand::GoToDefinition)
+                }
+                PendingPrefix::Bracket { forward } if ch == 'd' && !visual => {
+                    self.pending.clear();
+                    VimOutcome::Command(EditorCommand::GoToDiagnostic { forward })
                 }
                 PendingPrefix::G
                     if matches!(ch, 't' | 'T') && !visual && self.pending.operator.is_none() =>

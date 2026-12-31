@@ -138,6 +138,22 @@ impl Splice {
         }
     }
 
+    /// 置き換える前の範囲 `range` と同じ文字を指す範囲。置き換えた範囲と重なる場合と、空の
+    /// `range` に置き換えが接する場合は `None`。
+    pub(crate) fn shift_range(&self, range: Range<ByteOffset>) -> Option<Range<ByteOffset>> {
+        let replaced_end = self.start + self.removed;
+        if range.is_empty() && (self.start..=replaced_end).contains(&range.start.0) {
+            None
+        } else if range.end.0 <= self.start {
+            Some(range)
+        } else if range.start.0 >= replaced_end {
+            let shift = |at: ByteOffset| ByteOffset(at.0 - self.removed + self.inserted);
+            Some(shift(range.start)..shift(range.end))
+        } else {
+            None
+        }
+    }
+
     /// 先頭に表示していた `top` 行目と同じ内容を表示する行。置き換える行より上は変わらない。
     pub(crate) fn top_line(&self, top: usize) -> usize {
         match self.lines {

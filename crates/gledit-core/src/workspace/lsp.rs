@@ -6,10 +6,11 @@
 //! 同じになるように末尾の改行を含める。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde_json::json;
 
+use super::diagnostics::SelectedDiagnostic;
 use super::files::SaveKind;
 use super::{DocumentEntry, Workspace};
 use crate::config::LspSpec;
@@ -29,6 +30,10 @@ pub(super) const LSP_NOT_READY: &str = "LSP: language server is not ready";
 pub(super) struct LspState {
     pub(super) manager: LspManager,
     documents: HashMap<DocumentId, LspDocument>,
+    /// 診断が届くか消えるたびに増える番号。
+    pub(super) diagnostics_revision: u64,
+    /// `]d` / `[d` で選んだ診断（ADR-0025）。
+    pub(super) selected_diagnostic: Option<SelectedDiagnostic>,
     /// アプリの終了で停止した後は、起動し直さない。
     shutting_down: bool,
 }
@@ -110,6 +115,12 @@ impl Workspace {
     /// なるまで、イベントの反映と指示の実行を続ける。
     pub fn shutdown_language_servers(&mut self) -> Vec<LspCommand> {
         self.lsp.shutting_down = true;
+        // 以後は文書の開閉を反映しないため、ここで診断を破棄する。
+        for entry in self.documents.values_mut() {
+            if entry.document.clear_diagnostics() {
+                self.lsp.diagnostics_revision += 1;
+            }
+        }
         self.lsp.manager.sync(&BTreeMap::new());
         self.lsp.manager.take_commands()
     }
@@ -227,6 +238,10 @@ impl Workspace {
                 .documents
                 .get_mut(&document)
                 .expect("the document is open");
+            // 入れ替わる前のサーバーの診断は残さない。
+            if entry.document.clear_diagnostics() {
+                self.lsp.diagnostics_revision += 1;
+            }
             let Some(server) = ready else {
                 registered.opened = None;
                 entry.document.stop_change_tracking();
@@ -272,6 +287,9 @@ impl Workspace {
         };
         if let Some(entry) = self.documents.get_mut(&document) {
             entry.document.stop_change_tracking();
+            if entry.document.clear_diagnostics() {
+                self.lsp.diagnostics_revision += 1;
+            }
         }
         let Some(opened) = registered.opened else {
             return;
@@ -492,7 +510,11 @@ impl Workspace {
                     self.report_after_config_notice(message);
                 }
             }
-            Some(LspNotice::Diagnostics(params)) => self.receive_diagnostics(params),
+            Some(LspNotice::Diagnostics {
+                server,
+                generation,
+                params,
+            }) => self.receive_diagnostics(server, generation, &params),
             // リクエストを送るのは定義ジャンプだけ。
             Some(LspNotice::Response { request, result }) => {
                 self.on_definition_response(request, result);
@@ -524,9 +546,25 @@ impl Workspace {
         }
     }
 
-    /// `textDocument/publishDiagnostics` の内容を受け取る。診断の保持と表示は後続のIssueで
-    /// 追加するため、今は受け取るだけにする。
-    fn receive_diagnostics(&mut self, _params: Value) {}
+    /// `server` の `generation` のプロセスで `path` を開いている文書と、最後に送ったバージョン。
+    pub(super) fn synced_document(
+        &self,
+        server: LspServerId,
+        generation: ServerGeneration,
+        path: &Path,
+    ) -> Option<(DocumentId, i32)> {
+        self.lsp.manager.sync_options(server, generation)?;
+        self.lsp
+            .documents
+            .iter()
+            .find_map(|(&document, registered)| {
+                let opened = registered.opened.as_ref()?;
+                (registered.path == path
+                    && opened.server == server
+                    && opened.generation == generation)
+                    .then_some((document, opened.version))
+            })
+    }
 
     /// `:lsp-restart`。
     pub(super) fn restart_language_server(&mut self) {

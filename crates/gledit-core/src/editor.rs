@@ -155,6 +155,7 @@ impl Editor<'_> {
             | EditorCommand::MoveToPane(_)
             | EditorCommand::NextPane
             | EditorCommand::GoToDefinition
+            | EditorCommand::GoToDiagnostic { .. }
             | EditorCommand::EnterSearch { .. }
             | EditorCommand::ConfirmSearch { .. }
             | EditorCommand::SearchNext { .. }

@@ -670,7 +670,7 @@ fn rendered(view: &GleditAppView, line: usize) -> &RenderedLine {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 28] = [
+    let cases: [(&str, fn()); 29] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -743,6 +743,7 @@ pub fn run_all() {
             e2e_language_server_runs_with_the_app,
         ),
         ("e2e_go_to_definition", e2e_go_to_definition),
+        ("e2e_lsp_diagnostics", e2e_lsp_diagnostics),
         ("e2e_project_grep_picker", e2e_project_grep_picker),
         (
             "e2e_received_urls_open_in_order",
@@ -1774,6 +1775,162 @@ fn e2e_go_to_definition() {
     harness.cx.advance_clock(crate::LSP_REQUEST_TIMEOUT);
     harness.settle();
     assert_eq!(harness.status(), "LSP: definition timed out");
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// 言語サーバーの診断を、全ペインの波線とステータスバーに描画し、`]d` / `[d` で移動する。
+fn e2e_lsp_diagnostics() {
+    let temp = std::env::temp_dir().join(format!("gledit_e2e_diagnostics_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).expect("create temp project");
+    let temp = temp.canonicalize().expect("canonical temp project");
+    std::fs::write(
+        temp.join("main.go"),
+        "package main\n\nfunc main() {\n\t_ = \"😀\"; helper(x)\n\ty := 1\n}\n",
+    )
+    .expect("write main.go");
+    let mock = temp.join("mock_server.sh");
+    let log = temp.join("received.log");
+    std::fs::write(&mock, include_str!("lsp/mock_server.sh")).expect("write the mock server");
+    // `helper` はUTF-16の列 `11..17`、バイト位置 `13..19`。
+    let diagnostic = |line: usize, start: usize, end: usize, severity: u8, message: &str| {
+        let position = |character| format!(r#"{{"line":{line},"character":{character}}}"#);
+        format!(
+            r#"{{"range":{{"start":{},"end":{}}},"severity":{severity},"message":"{message}"}}"#,
+            position(start),
+            position(end)
+        )
+    };
+    std::fs::write(
+        temp.join("received.log.diagnostics"),
+        format!(
+            "[{},{}]",
+            diagnostic(3, 11, 17, 1, "undefined: helper"),
+            diagnostic(4, 1, 2, 2, "declared and not used: y")
+        ),
+    )
+    .expect("write the diagnostics");
+
+    let mut workspace = Workspace::new_in_directory(&temp);
+    workspace.load_startup_config(Ok(Some(format!(
+        "[languages.go]\nlsp = {{ program = 'sh', args = ['{}', '{}'] }}\n",
+        mock.display(),
+        log.display()
+    ))));
+    workspace.open_path(&temp.join("main.go"), None, None);
+    let mut harness = E2eHarness::launch(workspace, true, 760.0, 300.0, None);
+    harness.cx.allow_parking();
+    let counts = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            let counts = view.workspace.diagnostic_counts();
+            (counts.errors, counts.warnings)
+        })
+    };
+    // サーバーの出力は別のスレッドから届くため、実時間で待つ。
+    for _ in 0..1000 {
+        if counts(&harness) == (1, 1) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        harness.cx.advance_clock(crate::LSP_EVENT_YIELD);
+        harness.settle();
+    }
+    assert_eq!(counts(&harness), (1, 1), "{}", harness.status());
+
+    let (helper, _) = harness.token(3, "helper");
+    let (variable, _) = harness.token(4, "y");
+    let theme = harness.theme();
+    let error = theme.color(ThemeColor::DiagnosticError);
+    let warning = theme.color(ThemeColor::DiagnosticWarning);
+    // 文字の色と区別するため、行の下端だけを調べる。
+    let underlined = |harness: &E2eHarness,
+                      image: &(u32, u32, Vec<u8>),
+                      pane: PaneId,
+                      line: usize,
+                      columns: Range<usize>,
+                      color: Rgba| {
+        let (left, top) = harness.cell_in(pane, line, columns.start);
+        let (right, _) = harness.cell_in(pane, line, columns.end);
+        let height = harness.line_height();
+        harness.region_paints(
+            image,
+            (left, top + height * 0.7, right, top + height),
+            color,
+        )
+    };
+    let pane = harness.active_pane();
+    let image = harness.capture("33_diagnostics_underline");
+    assert!(underlined(&harness, &image, pane, 3, helper.clone(), error));
+    assert!(underlined(
+        &harness,
+        &image,
+        pane,
+        4,
+        variable.clone(),
+        warning
+    ));
+    // UTF-16の列で指定した範囲より前の `;` と、診断のない行には引かない。
+    let semicolon = helper.start - 2..helper.start - 1;
+    assert!(!underlined(&harness, &image, pane, 3, semicolon, error));
+    assert!(!underlined(
+        &harness,
+        &image,
+        pane,
+        2,
+        helper.clone(),
+        error
+    ));
+    let counts_area = (760.0 - 90.0, 300.0 - 26.0, 760.0, 300.0);
+    assert!(harness.region_paints(&image, counts_area, error));
+    assert!(harness.region_paints(&image, counts_area, warning));
+
+    let bracket_d = |harness: &mut E2eHarness, bracket: &str| {
+        harness.press_key(bracket, Some(bracket), Modifiers::none());
+        harness.press_key("d", Some("d"), Modifiers::none());
+    };
+    let message = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            view.workspace.diagnostic_message().map(str::to_string)
+        })
+    };
+    bracket_d(&mut harness, "]");
+    assert_eq!(harness.cursor(), (3, 13));
+    assert_eq!(message(&harness).as_deref(), Some("undefined: helper"));
+    bracket_d(&mut harness, "]");
+    assert_eq!(harness.cursor(), (4, 1));
+    assert_eq!(
+        message(&harness).as_deref(),
+        Some("declared and not used: y")
+    );
+    bracket_d(&mut harness, "]");
+    assert_eq!(harness.cursor(), (3, 13));
+    harness.press_key("o", None, Modifiers::control());
+    assert_eq!(harness.cursor(), (4, 1));
+    bracket_d(&mut harness, "[");
+    assert_eq!(harness.cursor(), (3, 13));
+
+    // 移動した後にカーソルを動かすと、カーソル位置の診断を表示する。
+    harness.press_key("l", Some("l"), Modifiers::none());
+    assert_eq!(harness.status(), "");
+    assert_eq!(message(&harness).as_deref(), Some("undefined: helper"));
+    harness.capture("34_diagnostic_message");
+
+    harness.command("vsplit");
+    let image = harness.capture("35_diagnostics_split");
+    let panes = harness.panes();
+    assert_eq!(panes.len(), 2, "{panes:?}");
+    for (pane, ..) in panes {
+        assert!(underlined(&harness, &image, pane, 3, helper.clone(), error));
+        assert!(underlined(
+            &harness,
+            &image,
+            pane,
+            4,
+            variable.clone(),
+            warning
+        ));
+    }
 
     let _ = std::fs::remove_dir_all(&temp);
 }

@@ -5,6 +5,7 @@
 //! 呼び出し側がその結果を [`LspEvent`] として返す。
 
 mod definition;
+mod diagnostics;
 mod rpc;
 mod sync;
 mod uri;
@@ -16,6 +17,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 pub(crate) use definition::{DefinitionTarget, parse_definitions};
+pub use diagnostics::{DiagnosticSeverity, DocumentDiagnostic, DocumentDiagnostics};
+pub(crate) use diagnostics::{PublishedDiagnostics, parse_publish_diagnostics};
 pub use rpc::{FrameDecoder, JsonRpcError, JsonRpcId, JsonRpcMessage, encode_frame};
 pub(crate) use sync::{
     LspContentChange, PendingLspChanges, SyncKind, TextDocumentSync, language_id,
@@ -146,8 +149,12 @@ impl LspEvent {
 pub(crate) enum LspNotice {
     /// ステータスバーに表示する説明。
     Status(String),
-    /// `textDocument/publishDiagnostics` の内容。
-    Diagnostics(Value),
+    /// `textDocument/publishDiagnostics` の内容と、送ったサーバーのプロセス。
+    Diagnostics {
+        server: LspServerId,
+        generation: ServerGeneration,
+        params: Value,
+    },
     /// [`LspManager::request`] で送ったリクエストへの応答。
     Response {
         request: RequestId,
@@ -647,7 +654,11 @@ impl Server {
                         LspNotice::Status(format!("{}: {text}", self.spec.program))
                     })
                 }
-                "textDocument/publishDiagnostics" => params.map(LspNotice::Diagnostics),
+                "textDocument/publishDiagnostics" => params.map(|params| LspNotice::Diagnostics {
+                    server: self.id,
+                    generation: self.generation,
+                    params,
+                }),
                 _ => None,
             },
         }
@@ -695,7 +706,8 @@ fn initialize_params(root: &Path) -> Value {
             "workspace": {"configuration": true},
             "textDocument": {
                 "synchronization": {"didSave": true},
-                "publishDiagnostics": {},
+                // 古い本文の診断を捨てられるように、`version` を付けるよう指定する。
+                "publishDiagnostics": {"versionSupport": true},
                 "definition": {"linkSupport": true},
             },
         },
