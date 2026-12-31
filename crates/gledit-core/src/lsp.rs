@@ -1,18 +1,24 @@
-//! 常駐する言語サーバーとの接続を管理する、純同期の状態機械（ADR-0020）。
+//! 常駐する言語サーバーとの接続を管理する、純同期の状態機械（ADR-0020）と、文書同期の
+//! 通知（ADR-0022）。
 //!
 //! このクレートはプロセスを起動しない。状態機械は [`LspCommand`] で起動、送信、停止を指示し、
 //! 呼び出し側がその結果を [`LspEvent`] として返す。
 
 mod rpc;
+mod sync;
+mod uri;
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 pub use rpc::{FrameDecoder, JsonRpcError, JsonRpcId, JsonRpcMessage, encode_frame};
+pub(crate) use sync::{
+    LspContentChange, PendingLspChanges, SyncKind, TextDocumentSync, language_id,
+};
+pub use uri::{file_uri, path_from_file_uri};
 
 use crate::config::{Config, LspSpec};
 
@@ -166,6 +172,16 @@ struct Server {
     restarts: Vec<Instant>,
     /// 終了を確かめた後は、起動し直さずに `Failed` にする。
     fails_after_exit: bool,
+    /// `initialize` の応答で決まる文書同期の方式。
+    sync: TextDocumentSync,
+}
+
+/// 準備を終えたサーバー。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReadyServer {
+    pub(crate) id: LspServerId,
+    pub(crate) generation: ServerGeneration,
+    pub(crate) sync: TextDocumentSync,
 }
 
 impl LspManager {
@@ -178,6 +194,47 @@ impl LspManager {
             .values()
             .find(|server| server.key == *key)
             .map(|server| server.state)
+    }
+
+    /// 準備を終えた `key` のサーバー。
+    pub(crate) fn ready_server(&self, key: &LspServerKey) -> Option<ReadyServer> {
+        self.servers
+            .values()
+            .find(|server| server.key == *key)
+            .filter(|server| server.state == LspServerState::Ready)
+            .map(|server| ReadyServer {
+                id: server.id,
+                generation: server.generation,
+                sync: server.sync,
+            })
+    }
+
+    /// `generation` のプロセスが準備を終えている場合の、文書同期の方式。
+    pub(crate) fn sync_options(
+        &self,
+        server: LspServerId,
+        generation: ServerGeneration,
+    ) -> Option<TextDocumentSync> {
+        self.servers
+            .get(&server)
+            .filter(|server| server.generation == generation)
+            .filter(|server| server.state == LspServerState::Ready)
+            .map(|server| server.sync)
+    }
+
+    /// `generation` のプロセスが準備を終えていれば、通知を送る指示を追加する。
+    pub(crate) fn notify(
+        &mut self,
+        server: LspServerId,
+        generation: ServerGeneration,
+        method: &str,
+        params: Value,
+    ) {
+        if self.sync_options(server, generation).is_some()
+            && let Some(server) = self.servers.get(&server)
+        {
+            server.notify(method, Some(params), &mut self.commands);
+        }
     }
 
     /// 開いている文書が使うサーバーに合わせて、起動と停止を指示する。起動に失敗したサーバーは
@@ -211,6 +268,7 @@ impl LspManager {
                         awaiting: None,
                         restarts: Vec::new(),
                         fails_after_exit: false,
+                        sync: TextDocumentSync::default(),
                     };
                     server.start(&mut self.next_generation, &mut self.commands);
                     self.servers.insert(id, server);
@@ -449,7 +507,12 @@ impl Server {
                 }
                 self.awaiting = None;
                 match (self.state, result) {
-                    (LspServerState::Initializing, Ok(Value::Object(_))) => {
+                    (LspServerState::Initializing, Ok(Value::Object(result))) => {
+                        self.sync = TextDocumentSync::from_capability(
+                            result
+                                .get("capabilities")
+                                .and_then(|capabilities| capabilities.get("textDocumentSync")),
+                        );
                         self.notify("initialized", Some(json!({})), commands);
                         self.state = LspServerState::Ready;
                         None
@@ -533,22 +596,12 @@ fn initialize_params(root: &Path) -> Value {
             "general": {"positionEncodings": ["utf-16"]},
             "window": {"workDoneProgress": true},
             "workspace": {"configuration": true},
-            "textDocument": {"publishDiagnostics": {}},
+            "textDocument": {
+                "synchronization": {"didSave": true},
+                "publishDiagnostics": {},
+            },
         },
     })
-}
-
-/// 絶対パスの `file` URI。
-fn file_uri(path: &Path) -> String {
-    let mut uri = String::from("file://");
-    for &byte in path.as_os_str().as_encoded_bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
-            uri.push(char::from(byte));
-        } else {
-            write!(uri, "%{byte:02X}").expect("writing to a string succeeds");
-        }
-    }
-    uri
 }
 
 /// ステータスバーに収まるように、改行を空白にする。

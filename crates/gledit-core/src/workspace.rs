@@ -44,6 +44,8 @@ mod jump_tests;
 #[cfg(test)]
 mod lifecycle_tests;
 #[cfg(test)]
+mod lsp_sync_tests;
+#[cfg(test)]
 mod lsp_tests;
 #[cfg(test)]
 mod pane_tests;

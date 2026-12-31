@@ -1,19 +1,26 @@
-//! 開いている文書と言語サーバーの対応（ADR-0020）。
+//! 開いている文書と言語サーバーの対応（ADR-0020）と、本文の同期（ADR-0022）。
 //!
 //! 文書ごとにLSPプロジェクトルートを呼び出し側で解決し、言語とルートの組ごとに1つの
-//! サーバーを起動する。組を使う文書がなくなると停止する。
+//! サーバーを起動する。組を使う文書がなくなると停止する。準備を終えたサーバーには文書を
+//! `didOpen` で開き、以後の編集を `didChange` で送る。送る本文は、保存するファイルの内容と
+//! 同じになるように末尾の改行を含める。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::Workspace;
-use crate::DocumentId;
+use super::files::SaveKind;
+use super::{DocumentEntry, Workspace};
 use crate::config::LspSpec;
 use crate::effect::{RequestId, WorkspaceEffect};
+use crate::file_io::FileFormat;
 use crate::language::{LanguageId, language_key_for_path};
-use crate::lsp::{LspCommand, LspEvent, LspManager, LspNotice, LspServerKey, LspServerState};
+use crate::lsp::{
+    LspCommand, LspEvent, LspManager, LspNotice, LspServerId, LspServerKey, LspServerState,
+    ServerGeneration, SyncKind, file_uri, language_id,
+};
+use crate::{ByteOffset, DocumentId, DocumentRevision, TextSnapshot};
 
 #[derive(Debug, Default)]
 pub(super) struct LspState {
@@ -29,6 +36,41 @@ struct LspDocument {
     path: PathBuf,
     language: &'static str,
     root: Root,
+    /// 準備を終えたサーバーと同期している間だけ値を持つ。
+    opened: Option<OpenedDocument>,
+}
+
+/// サーバーと同期している文書の状態。
+#[derive(Debug)]
+struct OpenedDocument {
+    server: LspServerId,
+    generation: ServerGeneration,
+    uri: String,
+    /// 最後に送った本文のバージョン。`didOpen` が1で、`didChange` ごとに増やす。
+    version: i32,
+    /// サーバーが持つ本文の末尾の改行。ない場合は空文字列。
+    final_line_break: &'static str,
+    /// 待っている [`WorkspaceEffect::ScheduleLspSync`] の要求と、要求した時点の本文のバージョン。
+    scheduled: Option<(RequestId, DocumentRevision)>,
+}
+
+/// サーバーが持つ本文のバージョン。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SyncedVersion {
+    server: LspServerId,
+    generation: ServerGeneration,
+    version: i32,
+}
+
+/// 保存を始めた時点の内容とサーバーの状態。保存の成功後に `didSave` を送るかどうかを決める。
+#[derive(Debug)]
+pub(super) struct LspSave {
+    revision: DocumentRevision,
+    snapshot: TextSnapshot,
+    format: FileFormat,
+    /// 保存する内容を送り終えたバージョン。文書自身のファイルへの保存として始めていないか、
+    /// サーバーで開いていなかった場合は `None`。
+    synced: Option<SyncedVersion>,
 }
 
 #[derive(Debug)]
@@ -74,12 +116,14 @@ impl Workspace {
         self.lsp.manager.has_running()
     }
 
-    /// 開いている文書に合わせて、ルートの解決と、サーバーの起動と停止を要求する。
+    /// 開いている文書に合わせて、ルートの解決、サーバーの起動と停止、文書の開閉を要求する。
     pub(super) fn sync_language_servers(&mut self) {
         // 終了を指示した後は、`shutdown` の応答に続く `exit` などを取り出すだけにする。
         if !self.lsp.shutting_down {
             let wanted = self.wanted_language_servers();
             self.lsp.manager.sync(&wanted);
+            self.open_language_documents();
+            self.schedule_lsp_syncs();
         }
         let commands = self.lsp.manager.take_commands();
         self.effects
@@ -101,18 +145,40 @@ impl Workspace {
                 Some((document, file.canonical_path.clone(), language, spec))
             })
             .collect();
-        self.lsp.documents.retain(|id, registered| {
-            targets.iter().any(|(document, path, language, _)| {
-                document == id && *path == registered.path && *language == registered.language
+        let mut stale: Vec<DocumentId> = self
+            .lsp
+            .documents
+            .iter()
+            .filter(|(id, registered)| {
+                !targets.iter().any(|(document, path, language, _)| {
+                    document == *id && *path == registered.path && *language == registered.language
+                })
             })
-        });
+            .map(|(&id, _)| id)
+            .collect();
+        stale.sort_by_key(|document| document.0);
+        // 使う文書がなくなったサーバーを停止する前に、文書を閉じる。
+        for document in stale {
+            self.close_language_document(document);
+        }
 
+        // リンク先の変更で、2つの文書が同じファイルになることがある。同じURIを重ねて開かない
+        // ように、登録済みの文書を残し、ほかの文書はそれを閉じるまで登録しない。
+        let mut registered_paths: HashSet<PathBuf> = self
+            .lsp
+            .documents
+            .values()
+            .map(|registered| registered.path.clone())
+            .collect();
         let mut wanted = BTreeMap::new();
         for (document, path, language, spec) in targets {
             if let Some(registered) = self.lsp.documents.get(&document) {
                 if let Some(key) = registered.key() {
                     wanted.insert(key, spec);
                 }
+                continue;
+            }
+            if !registered_paths.insert(path.clone()) {
                 continue;
             }
             let request = self.alloc_request_id();
@@ -122,6 +188,7 @@ impl Workspace {
                     path: path.clone(),
                     language,
                     root: Root::Resolving(request),
+                    opened: None,
                 },
             );
             self.effects.push(WorkspaceEffect::ResolveLspRoot {
@@ -133,6 +200,273 @@ impl Workspace {
             });
         }
         wanted
+    }
+
+    /// 準備を終えたサーバーに、まだ開いていない文書を現在の本文で開く。再起動したサーバーも
+    /// 同じで、それまでの未送信の変更は捨てる。準備を終えた状態ではなくなったサーバーの文書は、
+    /// 開いていないものとして扱う。
+    fn open_language_documents(&mut self) {
+        for document in self.document_ids() {
+            let Some(registered) = self.lsp.documents.get_mut(&document) else {
+                continue;
+            };
+            let ready = registered
+                .key()
+                .and_then(|key| self.lsp.manager.ready_server(&key));
+            let current = registered
+                .opened
+                .as_ref()
+                .map(|opened| (opened.server, opened.generation));
+            if ready.map(|server| (server.id, server.generation)) == current {
+                continue;
+            }
+            let entry = self
+                .documents
+                .get_mut(&document)
+                .expect("the document is open");
+            let Some(server) = ready else {
+                registered.opened = None;
+                entry.document.stop_change_tracking();
+                continue;
+            };
+            if server.sync.change == SyncKind::None {
+                entry.document.stop_change_tracking();
+            } else {
+                entry.document.start_change_tracking();
+            }
+            let uri = file_uri(&registered.path);
+            let final_line_break = current_final_line_break(entry);
+            if server.sync.open_close {
+                let params = json!({"textDocument": {
+                    "uri": uri,
+                    "languageId": language_id(registered.language, &registered.path),
+                    "version": 1,
+                    "text": text_of(entry),
+                }});
+                self.lsp.manager.notify(
+                    server.id,
+                    server.generation,
+                    "textDocument/didOpen",
+                    params,
+                );
+            }
+            registered.opened = Some(OpenedDocument {
+                server: server.id,
+                generation: server.generation,
+                uri,
+                version: 1,
+                final_line_break,
+                scheduled: None,
+            });
+        }
+    }
+
+    /// 文書を閉じたか、パスや言語が変わった文書を、サーバーで閉じて登録を取り消す。
+    fn close_language_document(&mut self, document: DocumentId) {
+        // 未送信の変更は送らずに捨てる。パスが変わった文書の本文は、閉じるURIの内容ではない。
+        let Some(registered) = self.lsp.documents.remove(&document) else {
+            return;
+        };
+        if let Some(entry) = self.documents.get_mut(&document) {
+            entry.document.stop_change_tracking();
+        }
+        let Some(opened) = registered.opened else {
+            return;
+        };
+        let sync = self
+            .lsp
+            .manager
+            .sync_options(opened.server, opened.generation);
+        if sync.is_some_and(|sync| sync.open_close) {
+            let params = json!({"textDocument": {"uri": opened.uri}});
+            self.lsp.manager.notify(
+                opened.server,
+                opened.generation,
+                "textDocument/didClose",
+                params,
+            );
+        }
+    }
+
+    /// 未送信の変更がある文書に、送信の時期を知らせるように要求する。本文が変わるたびに要求し
+    /// 直すため、連続する入力の間は送らない。文書自身のファイルへ保存している間は要求せず、
+    /// 保存中の変更を `didSave` より後に送る。
+    fn schedule_lsp_syncs(&mut self) {
+        let unscheduled: Vec<(DocumentId, DocumentRevision)> = self
+            .document_ids()
+            .into_iter()
+            .filter_map(|document| {
+                let entry = &self.documents[&document];
+                if entry
+                    .save
+                    .as_ref()
+                    .is_some_and(|save| save.kind == SaveKind::Own)
+                {
+                    return None;
+                }
+                let current = &entry.document;
+                let opened = self.lsp.documents.get(&document)?.opened.as_ref()?;
+                let revision = current.revision();
+                let waiting = opened.scheduled.is_some_and(|(_, at)| at == revision);
+                (current.has_pending_changes() && !waiting).then_some((document, revision))
+            })
+            .collect();
+        for (document, revision) in unscheduled {
+            let request = self.alloc_request_id();
+            if let Some(opened) = self
+                .lsp
+                .documents
+                .get_mut(&document)
+                .and_then(|registered| registered.opened.as_mut())
+            {
+                opened.scheduled = Some((request, revision));
+            }
+            self.effects
+                .push(WorkspaceEffect::ScheduleLspSync { request, document });
+        }
+    }
+
+    /// 最新の要求の待ち時間が過ぎた場合に、未送信の変更を送る。
+    pub(super) fn on_lsp_sync_due(&mut self, request: RequestId, document: DocumentId) {
+        let latest = self
+            .lsp
+            .documents
+            .get(&document)
+            .and_then(|registered| registered.opened.as_ref())
+            .and_then(|opened| opened.scheduled)
+            .is_some_and(|(current, _)| current == request);
+        if latest {
+            self.flush_lsp_changes(document);
+        }
+    }
+
+    /// `document` の未送信の変更を、待たずに `textDocument/didChange` で送る指示を追加する
+    /// （ADR-0022）。定義ジャンプのように、サーバーの本文が最新である必要がある要求の直前に呼ぶ。
+    /// 指示は次の [`Self::take_effects`] が返す。
+    ///
+    /// 保存中に呼んで変更を送ると、サーバーの本文が保存する内容より新しくなるため、その保存の
+    /// `didSave` は送らない。
+    pub fn flush_lsp_changes(&mut self, document: DocumentId) {
+        let Some(opened) = self
+            .lsp
+            .documents
+            .get_mut(&document)
+            .and_then(|registered| registered.opened.as_mut())
+        else {
+            return;
+        };
+        let Some(entry) = self.documents.get_mut(&document) else {
+            return;
+        };
+        let Some(mut changes) = entry.document.take_pending_changes() else {
+            return;
+        };
+        opened.scheduled = None;
+        let Some(sync) = self
+            .lsp
+            .manager
+            .sync_options(opened.server, opened.generation)
+        else {
+            return;
+        };
+        // 末尾の改行はバッファの外にあり、編集の範囲で表せないため、有無が変わる場合は全文を送る。
+        let final_line_break = current_final_line_break(entry);
+        if opened.final_line_break != final_line_break {
+            changes.replace_all();
+            opened.final_line_break = final_line_break;
+        }
+        opened.version = opened.version.saturating_add(1);
+        let params = json!({
+            "textDocument": {"uri": opened.uri, "version": opened.version},
+            "contentChanges": changes.content_changes(sync.change, || text_of(entry)),
+        });
+        self.lsp.manager.notify(
+            opened.server,
+            opened.generation,
+            "textDocument/didChange",
+            params,
+        );
+    }
+
+    /// 保存を始めるときに呼ぶ。文書自身のファイルへの保存（`own`）では、未送信の変更を先に送り、
+    /// サーバーの本文を保存する内容にそろえる。
+    pub(super) fn prepare_lsp_save(
+        &mut self,
+        document: DocumentId,
+        own: bool,
+        snapshot: TextSnapshot,
+        format: FileFormat,
+    ) -> LspSave {
+        if own {
+            self.flush_lsp_changes(document);
+        }
+        LspSave {
+            revision: self.documents[&document].document.revision(),
+            snapshot,
+            format,
+            synced: own.then(|| self.synced_version(document)).flatten(),
+        }
+    }
+
+    fn synced_version(&self, document: DocumentId) -> Option<SyncedVersion> {
+        let opened = self.lsp.documents.get(&document)?.opened.as_ref()?;
+        Some(SyncedVersion {
+            server: opened.server,
+            generation: opened.generation,
+            version: opened.version,
+        })
+    }
+
+    /// 文書自身のファイルへの保存が成功した後に呼ぶ。サーバーの本文が保存した内容と同じ場合に
+    /// `didSave` を送る。解決したパスが変わった文書は、次の同期で閉じて開き直すため、何もしない。
+    pub(super) fn on_lsp_document_saved(&mut self, document: DocumentId, save: &LspSave) {
+        let saved = self.documents[&document]
+            .file
+            .as_ref()
+            .map(|file| &file.canonical_path);
+        let registered = self.lsp.documents.get(&document);
+        if registered.map(|registered| &registered.path) != saved {
+            return;
+        }
+        match save.synced {
+            // 保存中に送った変更があるか、サーバーが入れ替わった。
+            Some(synced) if self.synced_version(document) != Some(synced) => return,
+            Some(_) => {}
+            // 保存を始めてから編集していなければ、未送信の変更は保存した内容に含まれる。
+            None if self.documents[&document].document.revision() == save.revision => {
+                self.flush_lsp_changes(document);
+            }
+            None => return,
+        }
+        let Some(opened) = self
+            .lsp
+            .documents
+            .get(&document)
+            .and_then(|registered| registered.opened.as_ref())
+        else {
+            return;
+        };
+        let Some(options) = self
+            .lsp
+            .manager
+            .sync_options(opened.server, opened.generation)
+            .and_then(|sync| sync.save)
+        else {
+            return;
+        };
+        let mut params = json!({"textDocument": {"uri": opened.uri}});
+        if options.include_text {
+            let text = save
+                .snapshot
+                .slice_to_string(ByteOffset::ZERO..save.snapshot.byte_len());
+            params["text"] = with_final_line_break(text, save.format).into();
+        }
+        self.lsp.manager.notify(
+            opened.server,
+            opened.generation,
+            "textDocument/didSave",
+            params,
+        );
     }
 
     pub(super) fn on_lsp_root_resolved(
@@ -181,4 +515,30 @@ impl Workspace {
         };
         self.status_message = Some(message);
     }
+}
+
+/// 言語サーバーを使う文書はファイルを持つ。
+fn format_of(entry: &DocumentEntry) -> FileFormat {
+    entry
+        .file
+        .as_ref()
+        .map_or_else(FileFormat::default, |file| file.format)
+}
+
+/// 現在の本文を保存するときに、後ろに付ける改行。
+fn current_final_line_break(entry: &DocumentEntry) -> &'static str {
+    format_of(entry).final_line_break(entry.document.buffer().is_empty())
+}
+
+/// 言語サーバーへ送る現在の本文の全体。
+fn text_of(entry: &DocumentEntry) -> String {
+    let buffer = entry.document.buffer();
+    let text = buffer.slice_to_string(ByteOffset::ZERO..buffer.byte_len());
+    with_final_line_break(text, format_of(entry))
+}
+
+/// バッファの内容 `text` を、`format` で保存するファイルと同じように改行で終える。
+fn with_final_line_break(mut text: String, format: FileFormat) -> String {
+    text.push_str(format.final_line_break(text.is_empty()));
+    text
 }

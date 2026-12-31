@@ -21,9 +21,9 @@ const CONFIG_PATH: &str = "/config/gledit/config.toml";
 
 /// 起動を指示されたサーバー。
 #[derive(Debug, Clone, PartialEq)]
-struct Started {
-    server: LspServerId,
-    generation: ServerGeneration,
+pub(super) struct Started {
+    pub(super) server: LspServerId,
+    pub(super) generation: ServerGeneration,
     program: String,
     args: Vec<String>,
     root: PathBuf,
@@ -68,7 +68,7 @@ fn keys(ws: &mut Workspace, root: &Path, keys: &str) -> Vec<LspCommand> {
     drive(ws, root)
 }
 
-fn started(commands: &[LspCommand]) -> Vec<Started> {
+pub(super) fn started(commands: &[LspCommand]) -> Vec<Started> {
     commands
         .iter()
         .filter_map(|command| match command {
@@ -91,7 +91,7 @@ fn started(commands: &[LspCommand]) -> Vec<Started> {
 }
 
 #[track_caller]
-fn only_started(commands: &[LspCommand]) -> Started {
+pub(super) fn only_started(commands: &[LspCommand]) -> Started {
     let mut started = started(commands);
     assert_eq!(started.len(), 1, "{commands:?}");
     started.remove(0)
@@ -138,7 +138,7 @@ fn exited(ws: &mut Workspace, server: &Started, at: Instant) -> Vec<LspCommand> 
     )
 }
 
-fn response(id: i64, result: Value) -> JsonRpcMessage {
+pub(super) fn response(id: i64, result: Value) -> JsonRpcMessage {
     JsonRpcMessage::Response {
         id: Some(JsonRpcId::Number(id)),
         result: Ok(result),
@@ -153,7 +153,7 @@ fn notification(method: &str, params: Value) -> JsonRpcMessage {
 }
 
 /// 指示の並びを、種類とメソッド名で表す。
-fn summary(commands: &[LspCommand]) -> Vec<String> {
+pub(super) fn summary(commands: &[LspCommand]) -> Vec<String> {
     commands
         .iter()
         .map(|command| match command {
@@ -168,7 +168,7 @@ fn summary(commands: &[LspCommand]) -> Vec<String> {
         .collect()
 }
 
-fn request_id(commands: &[LspCommand], name: &str) -> i64 {
+pub(super) fn request_id(commands: &[LspCommand], name: &str) -> i64 {
     commands
         .iter()
         .find_map(|command| match command {
@@ -191,7 +191,14 @@ fn make_ready(ws: &mut Workspace, server: &Started) {
     let initialize = spawned(ws, server);
     let id = request_id(&initialize, "initialize");
     let commands = message(ws, server, response(id, json!({"capabilities": {}})));
-    assert_eq!(summary(&commands), ["initialized"]);
+    let summary = summary(&commands);
+    assert_eq!(summary.first().map(String::as_str), Some("initialized"));
+    assert!(
+        summary[1..]
+            .iter()
+            .all(|method| method == "textDocument/didOpen"),
+        "{summary:?}"
+    );
 }
 
 fn state(ws: &Workspace) -> Option<LspServerState> {
@@ -305,7 +312,7 @@ fn a_started_server_is_initialized_and_becomes_ready() {
     let id = request_id(&commands, "initialize");
     let commands = message(&mut ws, &server, response(id, json!({"capabilities": {}})));
 
-    assert_eq!(summary(&commands), ["initialized"]);
+    assert_eq!(summary(&commands), ["initialized", "textDocument/didOpen"]);
     assert_eq!(state(&ws), Some(LspServerState::Ready));
 }
 
@@ -481,12 +488,21 @@ fn documents_of_one_root_share_a_server_that_stops_with_the_last_tab() {
     let mut ws = Workspace::new();
     let server = only_started(&open(&mut ws, &files[0], &dir.0));
     make_ready(&mut ws, &server);
-    assert!(open(&mut ws, &files[1], &dir.0).is_empty());
+    assert_eq!(
+        summary(&open(&mut ws, &files[1], &dir.0)),
+        ["textDocument/didOpen"]
+    );
 
-    assert!(keys(&mut ws, &dir.0, ":bd\n").is_empty());
+    assert_eq!(
+        summary(&keys(&mut ws, &dir.0, ":bd\n")),
+        ["textDocument/didClose"]
+    );
     let commands = keys(&mut ws, &dir.0, ":bd\n");
 
-    assert_eq!(summary(&commands), ["shutdown", "stop"]);
+    assert_eq!(
+        summary(&commands),
+        ["textDocument/didClose", "shutdown", "stop"]
+    );
     let id = request_id(&commands, "shutdown");
     let commands = message(&mut ws, &server, response(id, Value::Null));
     assert_eq!(summary(&commands), ["exit"]);
@@ -854,7 +870,10 @@ fn reload_config_stops_a_disabled_server_and_starts_it_again_when_enabled() {
         "[languages.go]\nlsp = { enabled = false }\n",
     );
 
-    assert_eq!(summary(&commands), ["shutdown", "stop"]);
+    assert_eq!(
+        summary(&commands),
+        ["textDocument/didClose", "shutdown", "stop"]
+    );
     message(
         &mut ws,
         &server,

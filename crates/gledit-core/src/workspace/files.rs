@@ -3,6 +3,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use super::lsp::LspSave;
 use super::{DiskState, Workspace, absolute};
 use crate::effect::{LoadResult, RequestId, WorkspaceEffect, WorkspaceEvent};
 use crate::file_io::{ExternalChange, FileFormat, FileIoError, FileMeta};
@@ -67,6 +68,7 @@ pub(super) struct InFlightSave {
     node: HistoryNodeId,
     pub(super) path: PathBuf,
     pub(super) kind: SaveKind,
+    lsp: LspSave,
 }
 
 /// 実行中の保存が書き込むファイル。タブを閉じた文書の保存も、終わるまで残る。
@@ -252,11 +254,15 @@ impl Workspace {
         let node = entry.document.checkpoint(selection);
         let revision = entry.document.revision();
         let snapshot = entry.document.snapshot();
+        let lsp = self.prepare_lsp_save(document, kind == SaveKind::Own, snapshot.clone(), format);
+
+        let entry = self.entry_mut(document);
         entry.save = Some(InFlightSave {
             request,
             node,
             path: path.clone(),
             kind,
+            lsp,
         });
         // 保存前のディスクを読んだ結果は反映せず、保存後に確認し直す。
         let reload = entry.reload.take();
@@ -411,6 +417,10 @@ impl Workspace {
             }
             WorkspaceEvent::Lsp(event) => {
                 self.on_lsp_event(event);
+                return;
+            }
+            WorkspaceEvent::LspSyncDue { request, document } => {
+                self.on_lsp_sync_due(request, document);
                 return;
             }
             WorkspaceEvent::SearchCompleted {
@@ -915,6 +925,7 @@ impl Workspace {
             } else {
                 written
             };
+            self.on_lsp_document_saved(document, &save.lsp);
             self.request_document_diff(document);
             message
         };

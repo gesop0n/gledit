@@ -86,8 +86,11 @@ impl Client {
             for effect in effects {
                 match effect {
                     WorkspaceEffect::Lsp(command) => self.host.execute(command),
+                    // 変更の送信は待たずに実行する。待ち時間はe2eで通す。
                     effect @ (WorkspaceEffect::LoadFile { .. }
-                    | WorkspaceEffect::ResolveLspRoot { .. }) => {
+                    | WorkspaceEffect::SaveFile { .. }
+                    | WorkspaceEffect::ResolveLspRoot { .. }
+                    | WorkspaceEffect::ScheduleLspSync { .. }) => {
                         if let Some(event) = crate::run_effect(effect) {
                             self.ws.handle_event(event);
                         }
@@ -115,10 +118,12 @@ impl Client {
         }
     }
 
-    fn command(&mut self, command: &str) {
-        for ch in format!(":{command}\n").chars() {
+    /// キーを続けて入力してから、外部処理を実行する。`\n` はEnter、`\x1b` はEsc。
+    fn type_keys(&mut self, keys: &str) {
+        for ch in keys.chars() {
             let key = match ch {
                 '\n' => KeyEvent::enter(),
+                '\x1b' => KeyEvent::escape(),
                 _ => KeyEvent::new(KeyCode::Char(ch), Default::default()),
             };
             if self.ws.handle_key(key) == VimOutcome::ExpectTextInput {
@@ -128,23 +133,33 @@ impl Client {
         self.dispatch();
     }
 
+    fn command(&mut self, command: &str) {
+        self.type_keys(&format!(":{command}\n"));
+    }
+
     fn state(&self) -> Option<LspServerState> {
         self.ws.language_server_state(self.ws.document().id())
     }
 }
 
-/// サーバーが受け取ったメッセージを、順にメソッド名か応答の内容で表す。
-fn received(log: &Path) -> Vec<String> {
+/// サーバーが受け取ったメッセージ。
+fn messages(log: &Path) -> Vec<JsonRpcMessage> {
     fs::read_to_string(log)
         .unwrap()
         .lines()
-        .map(
-            |line| match JsonRpcMessage::parse(line.as_bytes()).unwrap() {
-                JsonRpcMessage::Request { method, .. }
-                | JsonRpcMessage::Notification { method, .. } => method,
-                JsonRpcMessage::Response { id, result } => format!("{id:?} {result:?}"),
-            },
-        )
+        .map(|line| JsonRpcMessage::parse(line.as_bytes()).unwrap())
+        .collect()
+}
+
+/// サーバーが受け取ったメッセージを、順にメソッド名か応答の内容で表す。
+fn received(log: &Path) -> Vec<String> {
+    messages(log)
+        .into_iter()
+        .map(|message| match message {
+            JsonRpcMessage::Request { method, .. }
+            | JsonRpcMessage::Notification { method, .. } => method,
+            JsonRpcMessage::Response { id, result } => format!("{id:?} {result:?}"),
+        })
         .collect()
 }
 
@@ -177,10 +192,78 @@ fn a_server_process_is_initialized_answered_and_shut_down_through_its_pipes() {
         [
             "initialize",
             "initialized",
+            "textDocument/didOpen",
             r#"Some(String("cfg")) Ok(Array [Null, Null])"#,
+            "textDocument/didClose",
             "shutdown",
             "exit",
         ]
+    );
+}
+
+#[test]
+fn a_server_process_receives_the_open_changes_save_and_close_of_a_document() {
+    let dir = TempDir::new();
+    let source = dir.write("main.go", "package main\n");
+    let mock = dir.write("mock.sh", MOCK_SERVER);
+    let log = dir.0.join("received.log");
+    let mut client = Client::open(
+        "sh",
+        &[mock.to_str().unwrap(), log.to_str().unwrap()],
+        &source,
+    );
+    client.run_until(|ws, _| ws.status_message() == Some("sh: mock warning"));
+
+    client.type_keys("A // 日本語 😀\x1b");
+    // 2回目の変更は、待ち時間を待たずに保存の直前に送る。
+    client.type_keys("A!\x1b:w\n");
+    client.command("bd");
+    client.run_until(|_, event| matches!(event, LspEvent::Exited { .. }));
+
+    let documents: Vec<(String, String)> = messages(&log)
+        .into_iter()
+        .filter_map(|message| match message {
+            JsonRpcMessage::Notification {
+                method,
+                params: Some(params),
+            } => {
+                let method = method.strip_prefix("textDocument/")?.to_string();
+                let detail = match method.as_str() {
+                    "didOpen" => params["textDocument"]["text"].to_string(),
+                    // バージョン、最初の変更の列、入力した順につないだ文字列。
+                    "didChange" => {
+                        let changes = params["contentChanges"].as_array()?;
+                        let text: String = changes
+                            .iter()
+                            .filter_map(|change| change["text"].as_str())
+                            .collect();
+                        format!(
+                            "{} {} {text}",
+                            params["textDocument"]["version"],
+                            changes[0]["range"]["start"]["character"]
+                        )
+                    }
+                    "didSave" => params["text"].to_string(),
+                    _ => String::new(),
+                };
+                Some((method, detail))
+            }
+            _ => None,
+        })
+        .collect();
+    let expected = [
+        ("didOpen", r#""package main\n""#),
+        ("didChange", "2 12  // 日本語 😀"),
+        // 「😀」はUTF-16で2単位になる。
+        ("didChange", "3 22 !"),
+        ("didSave", r#""package main // 日本語 😀!\n""#),
+        ("didClose", ""),
+    ]
+    .map(|(method, detail)| (method.to_string(), detail.to_string()));
+    assert_eq!(documents, expected);
+    assert_eq!(
+        fs::read_to_string(&source).unwrap(),
+        "package main // 日本語 😀!\n"
     );
 }
 

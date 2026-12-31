@@ -65,6 +65,20 @@ pub struct FileFormat {
 }
 
 impl FileFormat {
+    /// この形式で保存するときに、本文の後ろに付ける改行。付けない場合は空文字列。
+    pub(crate) fn final_line_break(self, empty: bool) -> &'static str {
+        let terminated = match self.final_newline {
+            FinalNewline::IfNotEmpty => !empty,
+            FinalNewline::Always => true,
+            FinalNewline::Never => false,
+        };
+        if terminated {
+            self.line_ending.as_str()
+        } else {
+            ""
+        }
+    }
+
     /// Detects the format of `text` and removes the final line break from it.
     fn take_from(text: &mut String) -> Self {
         let line_ending = LineEnding::detect(text);
@@ -383,14 +397,7 @@ fn serialize(snapshot: &TextSnapshot, format: FileFormat) -> String {
             out.push_str(eol);
         }
     }
-    let terminate = match format.final_newline {
-        FinalNewline::IfNotEmpty => snapshot.byte_len().0 > 0,
-        FinalNewline::Always => true,
-        FinalNewline::Never => false,
-    };
-    if terminate {
-        out.push_str(eol);
-    }
+    out.push_str(format.final_line_break(snapshot.is_empty()));
     out
 }
 

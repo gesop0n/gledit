@@ -63,6 +63,8 @@ pub enum TaskSlot {
     LoadConfig,
     /// LSPプロジェクトルートの解決。
     LspRoot(DocumentId),
+    /// 言語サーバーへの `didChange` の送信待ち。
+    LspSync(DocumentId),
 }
 
 #[derive(Debug)]
@@ -175,6 +177,12 @@ pub enum WorkspaceEffect {
     /// 常駐する言語サーバーのプロセスへの操作。呼び出し側は、受け取った順にすぐ実行し、
     /// 結果を [`WorkspaceEvent::Lsp`] で返す（ADR-0020）。
     Lsp(LspCommand),
+    /// 編集した本文を言語サーバーへ送る時期を知らせる（ADR-0022）。連続する入力で要求が増えるため、
+    /// 呼び出し側は80ms待ってから [`Self::run`] を呼ぶ。
+    ScheduleLspSync {
+        request: RequestId,
+        document: DocumentId,
+    },
     LoadFile {
         request: RequestId,
         path: PathBuf,
@@ -226,6 +234,11 @@ pub enum WorkspaceEvent {
         root: PathBuf,
     },
     Lsp(LspEvent),
+    /// [`WorkspaceEffect::ScheduleLspSync`] の待ち時間が過ぎた。
+    LspSyncDue {
+        request: RequestId,
+        document: DocumentId,
+    },
     FilesListed {
         request: RequestId,
         result: Result<FileListing, FileIoError>,
@@ -330,6 +343,7 @@ impl WorkspaceEffect {
             | Self::LoadGitDiff { request, .. }
             | Self::LoadDocumentDiff { request, .. }
             | Self::ResolveLspRoot { request, .. }
+            | Self::ScheduleLspSync { request, .. }
             | Self::LoadConfig { request, .. } => Some(*request),
             Self::WriteClipboard(_) | Self::Lsp(_) => None,
         }
@@ -352,6 +366,7 @@ impl WorkspaceEffect {
             Self::LoadDocumentDiff { document, .. } => Some(TaskSlot::DocumentDiff(*document)),
             Self::LoadConfig { .. } => Some(TaskSlot::LoadConfig),
             Self::ResolveLspRoot { document, .. } => Some(TaskSlot::LspRoot(*document)),
+            Self::ScheduleLspSync { document, .. } => Some(TaskSlot::LspSync(*document)),
             Self::SaveFile { .. } | Self::WriteClipboard(_) | Self::Lsp(_) => None,
         }
     }
@@ -360,6 +375,8 @@ impl WorkspaceEffect {
     /// 外で呼ぶ。[`Self::WriteClipboard`]、[`Self::FormatDocument`]、[`Self::LoadConfig`]、
     /// [`Self::ResolveLspRoot`]、[`Self::Lsp`]、`git` を実行する要求は呼び出し側が実行するため、
     /// `None` を返す。打ち切られた構文解析も `None` を返す。
+    ///
+    /// [`Self::ScheduleLspSync`] はここでは待たないため、呼び出し側が呼ぶ前に待つ。
     pub fn run(self) -> Option<WorkspaceEvent> {
         let event = match self {
             Self::WriteClipboard(_)
@@ -370,6 +387,9 @@ impl WorkspaceEffect {
             | Self::LoadGitStatus { .. }
             | Self::LoadGitDiff { .. }
             | Self::LoadDocumentDiff { .. } => return None,
+            Self::ScheduleLspSync { request, document } => {
+                WorkspaceEvent::LspSyncDue { request, document }
+            }
             Self::ParseSyntax {
                 request,
                 document,

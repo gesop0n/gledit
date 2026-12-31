@@ -1,6 +1,6 @@
 # 結合テストとe2eで使うサーバー役。受け取った本文を引数のファイルへ1行ずつ記録し、
-# `initialize` と `shutdown` に応答する。`initialize` の後には、サーバーからのリクエストと
-# 通知を送る。
+# `initialize` と `shutdown` に応答する。文書の同期はインクリメンタル方式で、保存の通知には
+# 本文を含めるように指定する。`initialize` の後には、サーバーからのリクエストと通知を送る。
 log=$1
 send() {
   printf 'Content-Length: %d\r\n\r\n%s' "${#1}" "$1"
@@ -20,7 +20,8 @@ while :; do
   id=$(printf '%s' "$body" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case $body in
     *'"method":"initialize"'*)
-      send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{}}}"
+      sync='{"openClose":true,"change":2,"save":{"includeText":true}}'
+      send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":{\"textDocumentSync\":$sync}}}"
       send '{"jsonrpc":"2.0","id":"cfg","method":"workspace/configuration","params":{"items":[{},{}]}}'
       send '{"jsonrpc":"2.0","method":"window/showMessage","params":{"type":2,"message":"mock warning"}}'
       ;;

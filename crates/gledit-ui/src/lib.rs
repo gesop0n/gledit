@@ -56,6 +56,8 @@ const INPUT_DEBOUNCE: Duration = Duration::from_millis(25);
 const SYNTAX_DEBOUNCE: Duration = Duration::from_millis(40);
 /// 検索語の入力が続く間は、プロジェクト全体の走査を始めないための待ち時間（ADR-0019）。
 const GREP_DEBOUNCE: Duration = Duration::from_millis(100);
+/// 連続する編集の間は、言語サーバーへ変更を送らないための待ち時間（ADR-0022）。
+const LSP_SYNC_DEBOUNCE: Duration = Duration::from_millis(80);
 
 struct GleditAppView {
     focus_handle: FocusHandle,
@@ -205,6 +207,7 @@ impl GleditAppView {
                 | WorkspaceEffect::LoadGitDiff { .. } => Some(INPUT_DEBOUNCE),
                 WorkspaceEffect::ParseSyntax { debounce: true, .. } => Some(SYNTAX_DEBOUNCE),
                 WorkspaceEffect::GrepProject { .. } => Some(GREP_DEBOUNCE),
+                WorkspaceEffect::ScheduleLspSync { .. } => Some(LSP_SYNC_DEBOUNCE),
                 _ => None,
             };
             let executor = cx.background_executor().clone();
@@ -248,6 +251,7 @@ impl GleditAppView {
             TaskSlot::LoadConfig => true,
             TaskSlot::DocumentDiff(document)
             | TaskSlot::LspRoot(document)
+            | TaskSlot::LspSync(document)
             | TaskSlot::Reload(document)
             | TaskSlot::ExternalCheck(document)
             | TaskSlot::Format(document)
@@ -330,6 +334,13 @@ impl GleditAppView {
     }
 
     fn apply_event(&mut self, event: WorkspaceEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // 言語サーバーへ送るだけで表示は変わらない。IMEの変換を妨げないように、テキスト入力の
+        // 通知もしない。
+        if matches!(event, WorkspaceEvent::LspSyncDue { .. }) {
+            self.workspace.handle_event(event);
+            self.dispatch_effects(window, cx);
+            return;
+        }
         self.workspace.handle_event(event);
         self.sync_appearance(window);
         self.dispatch_effects(window, cx);

@@ -871,9 +871,11 @@ fn e2e_language_server_runs_with_the_app() {
     let _ = std::fs::remove_dir_all(&temp);
     std::fs::create_dir_all(&temp).expect("create temp project");
     let source = temp.join("main.go");
+    let other = temp.join("other.go");
     let mock = temp.join("mock_server.sh");
     let log = temp.join("received.log");
     std::fs::write(&source, "package main\n").expect("write main.go");
+    std::fs::write(&other, "package main\n").expect("write other.go");
     std::fs::write(&mock, include_str!("lsp/mock_server.sh")).expect("write the mock server");
 
     let mut workspace = Workspace::new();
@@ -896,6 +898,31 @@ fn e2e_language_server_runs_with_the_app() {
         harness.settle();
     }
     assert_eq!(harness.status(), "sh: mock warning");
+
+    // サーバーが受け取るまで実時間で待つ。送信の待ち時間は時計を進めて終わらせる。
+    let wait_for = |harness: &mut E2eHarness, method: &str| {
+        let method = format!(r#""method":"textDocument/{method}""#);
+        for _ in 0..1000 {
+            let received = std::fs::read_to_string(&log).unwrap_or_default();
+            if received.contains(&method) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            harness.cx.advance_clock(crate::LSP_SYNC_DEBOUNCE);
+            harness.settle();
+        }
+        panic!("the server did not receive {method}");
+    };
+    wait_for(&mut harness, "didOpen");
+    harness.command(&format!("e {}", other.display()));
+    harness.press_key("A", Some("A"), Modifiers::shift());
+    harness.type_text(" // x");
+    harness.press_key("escape", None, Modifiers::none());
+    wait_for(&mut harness, "didChange");
+    harness.command("w");
+    wait_for(&mut harness, "didSave");
+    harness.command("bd");
+    wait_for(&mut harness, "didClose");
 
     harness.command("q");
     // 停止を待つ間は、入力を受け付けない。
@@ -927,8 +954,20 @@ fn e2e_language_server_runs_with_the_app() {
         position("initialize") < position("initialized"),
         "{received}"
     );
-    assert!(position("initialized") < position("shutdown"), "{received}");
-    assert!(position("shutdown") < position("exit"), "{received}");
+    let order = [
+        "initialized",
+        "textDocument/didOpen",
+        "textDocument/didChange",
+        "textDocument/didSave",
+        "textDocument/didClose",
+        "shutdown",
+        "exit",
+    ]
+    .map(&position);
+    assert!(
+        order.iter().all(Option::is_some) && order.is_sorted(),
+        "{order:?}: {received}"
+    );
 
     let _ = std::fs::remove_dir_all(&temp);
 }

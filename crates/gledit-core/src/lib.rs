@@ -65,7 +65,7 @@ pub use language::{
 };
 pub use lsp::{
     FrameDecoder, JsonRpcError, JsonRpcId, JsonRpcMessage, LspCommand, LspEvent, LspServerId,
-    LspServerKey, LspServerState, ServerGeneration, encode_frame,
+    LspServerKey, LspServerState, ServerGeneration, encode_frame, file_uri, path_from_file_uri,
 };
 pub use pane::{PaneDirection, PaneId, PaneRect, PaneTree, SplitAxis};
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
@@ -133,6 +133,8 @@ pub struct Document {
     /// `splices` を記録する。取り出さない使い方では記録が増え続けるため、`Workspace` が管理する
     /// 文書だけ有効にする。
     track_splices: bool,
+    /// 言語サーバーへまだ送っていない変更（ADR-0022）。`None` は記録しない。
+    lsp_changes: Option<lsp::PendingLspChanges>,
 }
 
 impl Document {
@@ -154,6 +156,7 @@ impl Document {
             anchors: anchor::LineAnchors::default(),
             splices: Vec::new(),
             track_splices: false,
+            lsp_changes: None,
         }
     }
 
@@ -235,6 +238,9 @@ impl Document {
         self.line_marks = git::LineMarks::default();
         // 読み込み直した本文では、ビューの位置を行と列で戻す。
         self.splices.clear();
+        if let Some(changes) = &mut self.lsp_changes {
+            changes.replace_all();
+        }
     }
 
     /// 以後の置き換えを、別のビューへ反映するために記録する。
@@ -294,8 +300,54 @@ impl Document {
         self.syntax_tree = tree;
     }
 
-    /// 本文を置き換え、構文木があれば同じ編集を反映する。
+    /// 言語サーバーへ送る変更の記録を始める。記録済みの変更は捨てる。
+    pub(crate) fn start_change_tracking(&mut self) {
+        self.lsp_changes = Some(lsp::PendingLspChanges::default());
+    }
+
+    pub(crate) fn stop_change_tracking(&mut self) {
+        self.lsp_changes = None;
+    }
+
+    pub(crate) fn has_pending_changes(&self) -> bool {
+        self.lsp_changes
+            .as_ref()
+            .is_some_and(|changes| !changes.is_empty())
+    }
+
+    /// 記録した変更を取り出し、記録は続ける。変更がなければ `None`。
+    pub(crate) fn take_pending_changes(&mut self) -> Option<lsp::PendingLspChanges> {
+        if !self.has_pending_changes() {
+            return None;
+        }
+        self.lsp_changes.replace(lsp::PendingLspChanges::default())
+    }
+
+    /// 本文を置き換え、言語サーバーへ送る変更を記録し、構文木があれば同じ編集を反映する。
+    ///
+    /// 編集、Undo、Redoはすべてここを通る。
     fn replace_text(&mut self, edit: TextEdit) -> AppliedEdit {
+        // LSPの位置は編集する直前の本文で表すため、置き換える前に作る。
+        let change = self
+            .lsp_changes
+            .as_ref()
+            .filter(|changes| !changes.is_full())
+            .map(|_| {
+                let start = self.buffer.floor_char_boundary(edit.range.start);
+                let end = self.buffer.floor_char_boundary(edit.range.end).max(start);
+                lsp::LspContentChange::new(&self.buffer, start..end, &edit.new_text)
+            });
+        let applied = self.replace_buffer_text(edit);
+        if let (Some(changes), Some(change)) = (&mut self.lsp_changes, change)
+            && applied.old_text != applied.new_text
+        {
+            changes.push(change);
+        }
+        applied
+    }
+
+    /// 本文を置き換え、構文木があれば同じ編集を反映する。
+    fn replace_buffer_text(&mut self, edit: TextEdit) -> AppliedEdit {
         let Some(tree) = &mut self.syntax_tree else {
             return history::apply_text_edit(&mut self.buffer, edit);
         };
