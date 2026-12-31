@@ -8,10 +8,11 @@ use gpui::{
     prelude::*, px, rgb,
 };
 
-use crate::{
-    COMMAND_FONT_SIZE_PX, GUTTER_FG_COLOR, GleditAppView, InputField, STATUS_BG_COLOR, TEXT_COLOR,
-    disk_flag, input_line_element,
+use crate::theme::{
+    GUTTER_FG_COLOR, MATCH_COLOR, PANEL_BG_COLOR, PANEL_BORDER_COLOR, SELECTED_ROW_BG_COLOR,
+    STATUS_BG_COLOR, TEXT_COLOR, mono_font,
 };
+use crate::{COMMAND_FONT_SIZE_PX, GleditAppView, InputField, disk_flag, input_line_element};
 
 const PANEL_WIDTH_PX: f32 = 640.0;
 const PANEL_TOP_PX: f32 = 32.0;
@@ -19,10 +20,6 @@ const ROW_HEIGHT_PX: f32 = 22.0;
 const MAX_ROWS: usize = 12;
 /// 見出し、検索欄、下部の表示と余白の高さ。
 const PANEL_CHROME_PX: f32 = 96.0;
-const PANEL_BG_COLOR: u32 = 0x181825;
-const PANEL_BORDER_COLOR: u32 = 0x45475a;
-const SELECTED_ROW_BG_COLOR: u32 = 0x313244;
-const MATCH_COLOR: u32 = 0xf9e2af;
 
 impl GleditAppView {
     /// ピッカーが開いていれば、本文の上に重ねるパネルを返す。
@@ -52,7 +49,7 @@ impl GleditAppView {
             .shadow_lg()
             .text_size(px(COMMAND_FONT_SIZE_PX))
             .text_color(rgb(TEXT_COLOR))
-            .font_family("Menlo")
+            .font_family(mono_font().family)
             .occlude()
             .child(header(overlay, &state))
             .child(

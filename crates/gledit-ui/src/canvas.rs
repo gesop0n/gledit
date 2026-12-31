@@ -1,0 +1,393 @@
+//! 本文とガターの描画（ADR-0012）。
+
+use std::ops::Range;
+
+use gledit_core::{
+    BackgroundKind, CursorStyle, DiffLineKind, DisplayCell, TextStyleKind, VisibleLine,
+};
+use gpui::{
+    App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, Font,
+    GlobalElementId, Hsla, LayoutId, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style,
+    TextRun, UnderlineStyle, Window, fill, point, px, rgb, size, underline_y_offset,
+};
+
+use crate::GleditAppView;
+use crate::layout::{
+    DIFF_STRIP_WIDTH_PX, EditorLayout, FONT_SIZE_PX, GUTTER_PADDING_RIGHT_PX, RenderedLine,
+    TEXT_PADDING_LEFT_PX, gutter_width,
+};
+use crate::theme;
+
+pub struct EditorCanvasElement {
+    pub view: Entity<GleditAppView>,
+}
+
+/// 塗る順に分けた、1フレーム分の描画内容。
+#[derive(Default)]
+pub struct CanvasPrepaint {
+    lines: Vec<RenderedLine>,
+    diff_markers: Vec<PaintQuad>,
+    line_numbers: Vec<(Point<Pixels>, ShapedLine)>,
+    backgrounds: Vec<PaintQuad>,
+    glyphs: Vec<(Point<Pixels>, ShapedLine)>,
+    underlines: Vec<(Point<Pixels>, Pixels, UnderlineStyle)>,
+    cursor: Option<PaintQuad>,
+}
+
+impl Element for EditorCanvasElement {
+    type RequestLayoutState = ();
+    type PrepaintState = CanvasPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = gpui::relative(1.0).into();
+        style.size.height = gpui::relative(1.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let view = self.view.read(cx);
+        let workspace = &view.workspace;
+        let layout = &view.layout;
+        let line_count = workspace.document().buffer().line_count();
+        let scroll_top = workspace
+            .view()
+            .scroll_top_line()
+            .min(line_count.saturating_sub(1));
+        let scroll_left = workspace.view().scroll_left_column().0;
+        let row_count = EditorLayout::visible_line_capacity(bounds.size.height) + 1;
+
+        let body = layout.body_bounds(bounds, line_count);
+        let text_x = layout.text_origin_x(body.left(), scroll_left);
+        // 左の余白に出る列と、右端で欠ける列も描画する。ウィンドウを広げた直後も右端まで
+        // 描画するため、前のフレームではなく今の幅から求める。
+        let padding_columns = (TEXT_PADDING_LEFT_PX / layout.cell_width).ceil() as usize;
+        let body_columns = (f32::from(body.size.width) / layout.cell_width).ceil() as usize;
+        let columns =
+            scroll_left.saturating_sub(padding_columns + 1)..scroll_left + body_columns + 1;
+        let painter = LinePainter {
+            layout,
+            body,
+            columns,
+            font: theme::mono_font(),
+        };
+        let number_right = bounds.left() + px(gutter_width(line_count, layout.cell_width))
+            - px(GUTTER_PADDING_RIGHT_PX);
+
+        let mut prepaint = CanvasPrepaint::default();
+        for (row, line) in workspace
+            .visible_lines(scroll_top..scroll_top.saturating_add(row_count))
+            .into_iter()
+            .enumerate()
+        {
+            let origin = point(text_x, bounds.top() + EditorLayout::line_height() * row);
+
+            if let Some(kind) = line.line_diff {
+                prepaint
+                    .diff_markers
+                    .push(diff_marker(kind, point(bounds.left(), origin.y)));
+            }
+
+            let number_color = if line.is_current_line {
+                theme::ACTIVE_LINE_NUMBER_COLOR
+            } else {
+                theme::GUTTER_FG_COLOR
+            };
+            let number = painter.shape(
+                (line.line_index + 1).to_string(),
+                Hsla::from(rgb(number_color)),
+                window,
+            );
+            let number_origin = point(number_right - number.width, origin.y);
+
+            painter.push_line(&line, origin, &number, &mut prepaint, window);
+            prepaint.line_numbers.push((number_origin, number));
+            prepaint.lines.push(RenderedLine {
+                line_index: line.line_index,
+                text_origin: origin,
+                display: line.display,
+            });
+        }
+        prepaint
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let focus_handle = self.view.read(cx).focus_handle.clone();
+        window.handle_input(
+            &focus_handle,
+            ElementInputHandler::new(bounds, self.view.clone()),
+            cx,
+        );
+        let body = {
+            let view = self.view.read(cx);
+            let line_count = view.workspace.document().buffer().line_count();
+            view.layout.body_bounds(bounds, line_count)
+        };
+
+        window.paint_quad(fill(bounds, rgb(theme::BG_COLOR)));
+        window.paint_quad(fill(
+            Bounds::new(
+                bounds.origin,
+                size(body.left() - bounds.left(), bounds.size.height),
+            ),
+            rgb(theme::GUTTER_BG_COLOR),
+        ));
+        for quad in prepaint.diff_markers.drain(..) {
+            window.paint_quad(quad);
+        }
+        for (origin, number) in &prepaint.line_numbers {
+            paint_text(number, *origin, window, cx);
+        }
+
+        let focused = focus_handle.is_focused(window);
+        // 横スクロールした本文がガターに重ならないように、本文の領域で切り抜く。
+        window.with_content_mask(Some(ContentMask { bounds: body }), |window| {
+            for quad in prepaint.backgrounds.drain(..) {
+                window.paint_quad(quad);
+            }
+            for (origin, glyphs) in &prepaint.glyphs {
+                paint_text(glyphs, *origin, window, cx);
+            }
+            for (origin, width, style) in &prepaint.underlines {
+                window.paint_underline(*origin, *width, style);
+            }
+            if focused && let Some(cursor) = prepaint.cursor.take() {
+                window.paint_quad(cursor);
+            }
+        });
+
+        let rendered_lines = std::mem::take(&mut prepaint.lines);
+        self.view.update(cx, |view, _| {
+            view.layout.last_viewport_bounds = Some(bounds);
+            view.layout.visible_lines = rendered_lines;
+            // Commandモードではステータスバーが、ピッカーを開いている間はピッカーが、
+            // この要素の後に描画して設定し直す。
+            view.layout.command_line = None;
+            view.layout.picker_query = None;
+        });
+    }
+}
+
+fn paint_text(line: &ShapedLine, origin: Point<Pixels>, window: &mut Window, cx: &mut App) {
+    if let Err(err) = line.paint(
+        origin,
+        EditorLayout::line_height(),
+        gpui::TextAlign::Left,
+        None,
+        window,
+        cx,
+    ) {
+        eprintln!("gle: line paint error: {err:#}");
+    }
+}
+
+fn diff_marker(kind: DiffLineKind, row_origin: Point<Pixels>) -> PaintQuad {
+    let line_height = EditorLayout::line_height();
+    // 行の下で削除された場合は、行の下端だけに印を付ける。
+    let (top, height) = match kind {
+        DiffLineKind::DeletedBelow => (line_height - px(4.0), px(4.0)),
+        DiffLineKind::Added | DiffLineKind::Modified => (px(0.), line_height),
+    };
+    fill(
+        Bounds::new(
+            point(row_origin.x, row_origin.y + top),
+            size(px(DIFF_STRIP_WIDTH_PX), height),
+        ),
+        theme::diff_marker(kind),
+    )
+}
+
+/// 本文の1行を、表示列の位置へ配置する。
+struct LinePainter<'a> {
+    layout: &'a EditorLayout,
+    body: Bounds<Pixels>,
+    /// 描画する表示列。長い行は、この範囲だけを整形する。
+    columns: Range<usize>,
+    font: Font,
+}
+
+impl LinePainter<'_> {
+    fn shape(&self, text: String, color: Hsla, window: &Window) -> ShapedLine {
+        let run = TextRun {
+            len: text.len(),
+            font: self.font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        window
+            .text_system()
+            .shape_line(SharedString::from(text), px(FONT_SIZE_PX), &[run], None)
+    }
+
+    fn push_line(
+        &self,
+        line: &VisibleLine,
+        origin: Point<Pixels>,
+        metrics: &ShapedLine,
+        prepaint: &mut CanvasPrepaint,
+        window: &Window,
+    ) {
+        let line_height = EditorLayout::line_height();
+        let x = |byte: usize| origin.x + self.layout.column_x(line.display.column_of(byte));
+        let cell = px(self.layout.cell_width);
+
+        for highlight in &line.bg_highlights {
+            let (left, right) = match highlight.kind {
+                BackgroundKind::DiffLine(_) | BackgroundKind::CurrentLine => {
+                    (self.body.left(), self.body.right())
+                }
+                // 空の範囲（空の行や改行）も、1セル分を塗って見えるようにする。
+                _ => {
+                    let left = x(highlight.range.start);
+                    (left, x(highlight.range.end).max(left + cell))
+                }
+            };
+            prepaint.backgrounds.push(fill(
+                Bounds::from_corners(point(left, origin.y), point(right, origin.y + line_height)),
+                theme::background(highlight.kind),
+            ));
+        }
+
+        self.push_glyphs(line, origin, prepaint, window);
+
+        let underline_y =
+            origin.y + underline_y_offset(line_height, metrics.ascent, metrics.descent);
+        for span in &line.style_spans {
+            let composition = (span.style == TextStyleKind::Composition).then(|| UnderlineStyle {
+                color: Some(Hsla::from(theme::text_color(span.style))),
+                thickness: px(1.0),
+                wavy: false,
+            });
+            let diagnostic = span.underline.map(|underline| UnderlineStyle {
+                color: Some(Hsla::from(theme::underline_color(underline))),
+                thickness: px(1.0),
+                wavy: true,
+            });
+            let left = x(span.range.start);
+            let width = x(span.range.end) - left;
+            prepaint.underlines.extend(
+                composition
+                    .into_iter()
+                    .chain(diagnostic)
+                    .map(|style| (point(left, underline_y), width, style)),
+            );
+        }
+
+        if let Some(cursor) = &line.cursor {
+            let left = x(cursor.range.start);
+            let width = match cursor.style {
+                CursorStyle::Bar => px(2.0),
+                CursorStyle::Block => (x(cursor.range.end) - left).max(cell),
+            };
+            prepaint.cursor = Some(fill(
+                Bounds::new(point(left, origin.y), size(width, line_height)),
+                theme::cursor_color(cursor.style),
+            ));
+        }
+    }
+
+    /// 全角文字などの代替フォントの幅は表示列の幅と一致しないため、ASCII以外は書記素ごとに
+    /// 表示列の位置へ置く。横スクロールやカーソルの位置は表示列から計算する。
+    fn push_glyphs(
+        &self,
+        line: &VisibleLine,
+        origin: Point<Pixels>,
+        prepaint: &mut CanvasPrepaint,
+        window: &Window,
+    ) {
+        let cells = line.display.cells();
+        let first = cells.partition_point(|cell| cell.column + cell.width <= self.columns.start);
+        let visible = cells[first..]
+            .iter()
+            .take_while(|cell| cell.column < self.columns.end);
+
+        let text = line.display.text();
+        let style_of = |cell: &DisplayCell| {
+            let index = line
+                .style_spans
+                .partition_point(|span| span.range.end <= cell.range.start);
+            line.style_spans
+                .get(index)
+                .map_or(TextStyleKind::Default, |span| span.style)
+        };
+        let shape = |range: Range<usize>, style, window: &Window| {
+            self.shape(
+                text[range].to_string(),
+                Hsla::from(theme::text_color(style)),
+                window,
+            )
+        };
+        // まとめて整形する、同じ見た目のASCIIの並び。
+        let mut run: Option<(usize, Range<usize>, TextStyleKind)> = None;
+        let flush = |run: &mut Option<(usize, Range<usize>, TextStyleKind)>,
+                     prepaint: &mut CanvasPrepaint| {
+            if let Some((column, range, style)) = run.take() {
+                let position = point(origin.x + self.layout.column_x(column), origin.y);
+                prepaint
+                    .glyphs
+                    .push((position, shape(range, style, window)));
+            }
+        };
+
+        for cell in visible {
+            let style = style_of(cell);
+            let bytes = &text.as_bytes()[cell.range.clone()];
+            if matches!(bytes, [b' '..=b'~']) {
+                match &mut run {
+                    Some((_, range, run_style))
+                        if *run_style == style && range.end == cell.range.start =>
+                    {
+                        range.end = cell.range.end;
+                    }
+                    _ => {
+                        flush(&mut run, prepaint);
+                        run = Some((cell.column, cell.range.clone(), style));
+                    }
+                }
+                continue;
+            }
+            flush(&mut run, prepaint);
+            let glyph = shape(cell.range.clone(), style, window);
+            let spare = (self.layout.column_x(cell.width) - glyph.width).max(px(0.));
+            let position = point(
+                origin.x + self.layout.column_x(cell.column) + spare / 2.0,
+                origin.y,
+            );
+            prepaint.glyphs.push((position, glyph));
+        }
+        flush(&mut run, prepaint);
+    }
+}

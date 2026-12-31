@@ -9,6 +9,7 @@ mod ime;
 mod lifecycle;
 mod open;
 mod picker;
+mod render;
 mod tabs;
 
 #[cfg(test)]
@@ -22,6 +23,10 @@ mod picker_tests;
 #[cfg(test)]
 mod race_tests;
 #[cfg(test)]
+mod render_tests;
+#[cfg(test)]
+mod scroll_tests;
+#[cfg(test)]
 mod tab_tests;
 
 use std::collections::HashMap;
@@ -33,7 +38,7 @@ use crate::effect::{RequestId, WorkspaceEffect};
 use crate::file_io::{FileMeta, LineEnding};
 use crate::selection::Selection;
 use crate::vim::{EditorCommand, ExCommand, KeyEvent, VimMode, VimOutcome, VimState};
-use crate::{Document, DocumentId, EditorView, ViewId};
+use crate::{DisplayColumn, Document, DocumentId, EditorView, ViewId};
 
 use files::{DiskStatus, InFlightSave, PendingReload, SaveKind, SaveRequest, SaveTarget};
 use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
@@ -314,13 +319,69 @@ impl Workspace {
         self.active_view_mut().scroll_by_lines(delta, line_count);
     }
 
-    /// Scrolls so that the cursor is inside a viewport of `capacity` lines.
-    pub fn ensure_cursor_visible(&mut self, capacity: usize) {
-        let buf = self.document().buffer();
-        let line = buf.byte_to_point(self.view().selection().head).line;
-        let line_count = buf.line_count();
+    /// カーソルを動かさずに本文を横へスクロールする（ADR-0006）。右へは、表示中の
+    /// `viewport_lines` 行のうち最も長い行の行末までしか進まない。`viewport_columns` は本文に
+    /// 収まる表示列数。
+    pub fn scroll_horizontally_by(
+        &mut self,
+        delta_columns: isize,
+        viewport_lines: usize,
+        viewport_columns: usize,
+    ) {
+        let content_width = if delta_columns > 0 {
+            self.visible_width(viewport_lines)
+        } else {
+            0
+        };
         self.active_view_mut()
-            .ensure_line_visible(line, capacity, line_count);
+            .scroll_by_columns(delta_columns, content_width, viewport_columns);
+    }
+
+    /// 操作や処理結果を反映するたびに呼ぶ。次の場合に、カーソル（変換中は変換中の文字列内の
+    /// カーソル）が `viewport_lines` 行と `viewport_columns` 表示列の表示範囲に入るように
+    /// スクロールする。それ以外では、ホイールで読んでいる位置とタブごとの位置を保つ。
+    ///
+    /// - 表示中のビューで、移動や編集の操作をした。
+    /// - 行を指定して移動した、またはファイルを開いた。
+    /// - このビューで最後に追従した後や離れた後に、カーソルの行か表示列が変わった。
+    pub fn follow_cursor(&mut self, viewport_lines: usize, viewport_columns: usize) {
+        let cursor = self.cursor_columns();
+        let (line, column, width) = cursor;
+        let revision = self.document().revision();
+        let line_count = self.document().buffer().line_count();
+        let view = self.active_view_mut();
+        let follows = view.seen_cursor.replace(cursor) != Some(cursor);
+        let edited = std::mem::replace(&mut view.seen_revision, revision) != revision;
+        if follows {
+            view.ensure_line_visible(line, viewport_lines, line_count);
+        }
+        // 編集や再読み込みで内容が短くなった場合は、表示する行の幅に収める。
+        if edited && view.scroll_left_column() > DisplayColumn::ZERO {
+            let content_width = self.visible_width(viewport_lines);
+            self.active_view_mut()
+                .clamp_scroll_left(content_width, viewport_columns);
+        }
+        if follows {
+            self.active_view_mut().ensure_columns_visible(
+                DisplayColumn(column),
+                width,
+                viewport_columns,
+            );
+        }
+    }
+
+    /// 表示中の行のうち、最も長い行の表示列数。大きな文書でも操作が止まらないように、ほかの行は
+    /// 数えない。
+    fn visible_width(&self, viewport_lines: usize) -> usize {
+        let top = self.view().scroll_top_line();
+        let end = top
+            .saturating_add(viewport_lines)
+            .min(self.document().buffer().line_count());
+        // 変換中の文字列は文書の外にあるため、差し込んだ行を数える。
+        (top..end)
+            .map(|line| self.composed_line(line).display.width())
+            .max()
+            .unwrap_or(0)
     }
 
     /// キー入力を、オーバーレイ、コマンドライン、本文の順に優先して処理する（ADR-0010）。
@@ -384,6 +445,8 @@ impl Workspace {
             EditorCommand::NextTab { index: Some(index) } => self.go_to_tab(index),
             EditorCommand::PreviousTab { count } => self.cycle_tabs(-(count as isize)),
             cmd => {
+                // カーソルが動かない場合も、移動や編集の操作ではカーソルの位置へ戻る。
+                self.active_view_mut().seen_cursor = None;
                 self.editor().execute(cmd);
                 self.sync_views(self.view().document_id());
             }

@@ -136,6 +136,7 @@ impl Workspace {
             InputTarget::PickerQuery => self.replace_picker_query(range, &replacement.text),
             InputTarget::CommandLine => self.vim.replace_command_text(range, &replacement.text),
             InputTarget::Document => {
+                self.active_view_mut().seen_cursor = None;
                 self.editor()
                     .replace_in_insert(replacement.range, &replacement.text, cursor);
                 self.sync_views(self.view().document_id());
@@ -201,7 +202,11 @@ impl Workspace {
                 }
             }
             InputTarget::CommandLine => self.command_composition = Some(composition),
-            InputTarget::Document => self.active_view_mut().set_composition(composition),
+            InputTarget::Document => {
+                let view = self.active_view_mut();
+                view.seen_cursor = None;
+                view.set_composition(composition);
+            }
         }
     }
 

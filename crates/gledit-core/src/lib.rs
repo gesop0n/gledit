@@ -9,6 +9,7 @@ mod file_walk;
 mod fuzzy;
 pub mod history;
 pub mod position;
+pub mod render;
 pub mod selection;
 pub mod vim;
 pub mod virtual_text;
@@ -18,7 +19,7 @@ pub mod workspace;
 pub use buffer::{TextBuffer, TextSnapshot};
 pub use cli::{LaunchTarget, parse_launch_args};
 pub use composition::Composition;
-pub use display::DisplayLine;
+pub use display::{DisplayCell, DisplayLine};
 pub use effect::{LoadResult, RequestId, TaskSlot, WorkspaceEffect, WorkspaceEvent};
 pub use file_io::{
     ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, FinalNewline, LineEnding,
@@ -28,6 +29,10 @@ pub use file_walk::FileListing;
 pub use fuzzy::Candidates;
 pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
+pub use render::{
+    BackgroundHighlight, BackgroundKind, CursorDraw, CursorStyle, Decorations, DiagnosticUnderline,
+    DiffLineKind, StyledSpan, TextStyleKind, TokenKind, VisibleLine,
+};
 pub use selection::{Selection, SelectionGranularity};
 pub use vim::{
     EditorCommand, ExCommand, InsertPosition, KeyCode, KeyEvent, KeyModifiers, LastEdit, Motion,
@@ -246,6 +251,20 @@ impl Document {
     }
 }
 
+/// 横スクロールの追従でカーソルの左右に残す表示列数。
+const HORIZONTAL_SCROLL_MARGIN: usize = 5;
+
+/// 狭い表示範囲では、カーソルが範囲内に収まるように余白を縮める。
+fn horizontal_margin(viewport_columns: usize, cursor_width: usize) -> usize {
+    HORIZONTAL_SCROLL_MARGIN.min(viewport_columns.saturating_sub(cursor_width) / 2)
+}
+
+/// `content_width` 列の行末と余白が表示範囲の右端に来る横スクロール位置。
+fn max_scroll_left(content_width: usize, viewport_columns: usize) -> usize {
+    let margin = horizontal_margin(viewport_columns, 1);
+    (content_width + 1 + margin).saturating_sub(viewport_columns.max(1))
+}
+
 #[derive(Debug)]
 pub struct EditorView {
     document_id: DocumentId,
@@ -254,6 +273,12 @@ pub struct EditorView {
     goal_column: Option<DisplayColumn>,
     composition: Option<Composition>,
     scroll_top_line: usize,
+    scroll_left_column: DisplayColumn,
+    /// 利用者が最後に見たカーソルの `(行, 表示列, 表示列数)`。現在の位置と違う場合と `None` の
+    /// 場合は、次の追従でカーソルを表示範囲に入れる。
+    seen_cursor: Option<(usize, usize, usize)>,
+    /// 横スクロール位置が内容の幅に収まることを確かめた時点の、文書のバージョン。
+    seen_revision: DocumentRevision,
 }
 
 impl EditorView {
@@ -265,6 +290,9 @@ impl EditorView {
             goal_column: None,
             composition: None,
             scroll_top_line: 0,
+            scroll_left_column: DisplayColumn::ZERO,
+            seen_cursor: None,
+            seen_revision: DocumentRevision::default(),
         }
     }
 
@@ -292,6 +320,55 @@ impl EditorView {
             self.scroll_top_line = line;
         } else if line >= self.scroll_top_line + capacity {
             self.scroll_top_line = line + 1 - capacity;
+        }
+    }
+
+    /// 本文の表示範囲の左端の表示列。
+    pub fn scroll_left_column(&self) -> DisplayColumn {
+        self.scroll_left_column
+    }
+
+    /// 横スクロール位置を、`content_width` 列の行末と余白が表示範囲の右端に来る位置より右にしない。
+    pub fn clamp_scroll_left(&mut self, content_width: usize, viewport_columns: usize) {
+        let limit = max_scroll_left(content_width, viewport_columns);
+        self.scroll_left_column.0 = self.scroll_left_column.0.min(limit);
+    }
+
+    /// カーソルを動かさずに横へスクロールする（負の `delta` は左）。右へは、`content_width` 列の
+    /// 行末と余白が表示範囲の右端に来る位置までしか進まない。
+    pub fn scroll_by_columns(
+        &mut self,
+        delta: isize,
+        content_width: usize,
+        viewport_columns: usize,
+    ) {
+        let left = self.scroll_left_column.0;
+        let target = left.saturating_add_signed(delta);
+        self.scroll_left_column.0 = if delta > 0 {
+            // 上限より右にある場合に、右への操作で左へ戻さない。
+            target
+                .min(max_scroll_left(content_width, viewport_columns))
+                .max(left)
+        } else {
+            target
+        };
+    }
+
+    /// `column` から `width` 列のカーソルが左右の余白を保って表示されるように、最小の移動をする。
+    pub fn ensure_columns_visible(
+        &mut self,
+        column: DisplayColumn,
+        width: usize,
+        viewport_columns: usize,
+    ) {
+        let capacity = viewport_columns.max(1);
+        let width = width.max(1);
+        let margin = horizontal_margin(capacity, width);
+        let left = self.scroll_left_column.0;
+        if column.0 < left + margin {
+            self.scroll_left_column.0 = column.0.saturating_sub(margin);
+        } else if column.0 + width + margin > left + capacity {
+            self.scroll_left_column.0 = (column.0 + width + margin - capacity).min(column.0);
         }
     }
 

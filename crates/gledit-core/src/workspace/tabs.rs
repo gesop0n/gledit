@@ -81,6 +81,11 @@ impl Workspace {
         } else if self.vim.leave_visual() {
             self.editor().exit_visual();
         }
+        // 戻るまでにカーソルが動かなければ、ホイールで読んでいた位置を保つ。
+        if self.view().seen_cursor.is_some() {
+            let cursor = self.cursor_columns();
+            self.active_view_mut().seen_cursor = Some(cursor);
+        }
     }
 
     pub(super) fn cycle_tabs(&mut self, offset: isize) {
@@ -115,6 +120,8 @@ impl Workspace {
             self.leave_active_view();
         }
         self.jump_to(self.active_view, line, column);
+        // 開き直す操作では、行の指定がなくてもカーソルの位置を表示する。
+        self.active_view_mut().seen_cursor = None;
     }
 
     /// 読み込んだ文書を新しいタブで表示する。未編集の空の無名バッファだけが開いている場合は、
@@ -177,6 +184,7 @@ impl Workspace {
         let head = clamp_normal_cursor(buffer, target);
         view.set_selection(Selection::cursor(head));
         view.set_goal_column(None);
+        view.seen_cursor = None;
     }
 }
 
