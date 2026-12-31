@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::{Focus, PaneFocus, Workspace};
+use super::{DocumentEntry, Focus, PaneFocus, Workspace};
 use crate::buffer::TextBuffer;
 use crate::composition::Composition;
 use crate::display::DisplayLine;
@@ -15,6 +15,15 @@ use crate::render::{
 use crate::selection::SelectionGranularity;
 use crate::vim::VimMode;
 use crate::{EditorView, ViewId};
+
+/// 描画する1つのビューと、その文書。
+#[derive(Clone, Copy)]
+struct Target<'a> {
+    view: &'a EditorView,
+    entry: &'a DocumentEntry,
+    /// キー入力を受け取るビューか。
+    active: bool,
+}
 
 /// 変換中の文字列を差し込んだ1行と、文書のバイト位置から表示位置への対応。
 pub(super) struct ComposedLine {
@@ -116,6 +125,14 @@ impl ComposedLine {
     }
 }
 
+/// `lines` のうち文書にある行が占める範囲。該当する行がなければ `None`。
+fn line_window(buffer: &TextBuffer, lines: &Range<usize>) -> Option<Range<ByteOffset>> {
+    let end_line = lines.end.min(buffer.line_count());
+    let start = buffer.line_start_byte(lines.start)?;
+    let end = buffer.line_end_byte(end_line.checked_sub(1)?)?;
+    Some(start..end)
+}
+
 /// 外部から受け取った範囲を、文字の境界にそろえる。
 fn cursor_line(buffer: &TextBuffer, view: &EditorView) -> usize {
     let at = view
@@ -158,28 +175,44 @@ fn snap(buffer: &TextBuffer, range: &Range<ByteOffset>) -> Range<ByteOffset> {
 impl Workspace {
     /// `lines` のうち、アクティブな文書にある行の描画データ。構文、検索、対応括弧の強調を含む。
     pub fn visible_lines(&self, lines: Range<usize>) -> Vec<VisibleLine> {
-        let mut decorations = self.search_decorations(&lines);
-        decorations.line_diffs = self
-            .document()
+        self.visible_lines_for_view(self.active_view_id(), lines)
+    }
+
+    /// `lines` のうち、`view` の文書にある行の描画データ。フォーカスは変えない。閉じたビューでは
+    /// 空になる。
+    ///
+    /// アクティブでないビューには、IMEの変換中の文字列、カーソル、Visualモードの選択範囲、対応
+    /// 括弧の強調、カーソル位置の検索の一致を含めない。構文と行の差分の印に加えて、検索した文書を
+    /// 表示していれば検索の一致を含む。
+    pub fn visible_lines_for_view(&self, view: ViewId, lines: Range<usize>) -> Vec<VisibleLine> {
+        let Some(target) = self.render_target(view) else {
+            return Vec::new();
+        };
+        let mut decorations = self.search_decorations(target.view, target.active, &lines);
+        decorations.line_diffs = target
+            .entry
+            .document
             .line_diffs()
             .range(lines.start..)
             .take_while(|&(&line, _)| line < lines.end)
             .map(|(&line, &kind)| (line, kind))
             .collect();
-        if let Some(window) = self.line_window(&lines) {
-            decorations.matching_brackets = self.matching_brackets(window.clone());
-            decorations.syntax = self.syntax_decorations(window);
+        if let Some(window) = line_window(target.entry.document.buffer(), &lines) {
+            if target.active {
+                decorations.matching_brackets = self.matching_brackets(window.clone());
+            }
+            decorations.syntax = self.syntax_decorations(target.entry, window);
         }
-        self.visible_lines_with_decorations(lines, &decorations)
+        self.compose_lines(target, lines, &decorations)
     }
 
-    /// `lines` のうち文書にある行が占める範囲。該当する行がなければ `None`。
-    fn line_window(&self, lines: &Range<usize>) -> Option<Range<ByteOffset>> {
-        let buffer = self.document().buffer();
-        let end_line = lines.end.min(buffer.line_count());
-        let start = buffer.line_start_byte(lines.start)?;
-        let end = buffer.line_end_byte(end_line.checked_sub(1)?)?;
-        Some(start..end)
+    fn render_target(&self, id: ViewId) -> Option<Target<'_>> {
+        let view = self.views.get(&id)?;
+        Some(Target {
+            view,
+            entry: &self.documents[&view.document_id()],
+            active: id == self.active_view_id(),
+        })
     }
 
     /// 本文にフォーカスがある場合に、カーソル位置の括弧と相手の範囲を返す。毎フレーム文書全体を
@@ -218,25 +251,54 @@ impl Workspace {
         lines: Range<usize>,
         decorations: &Decorations,
     ) -> Vec<VisibleLine> {
-        let line_count = self.document().buffer().line_count();
-        let cursor_line = self.cursor_line();
-        let selection = self.visual_selection();
-        (lines.start..lines.end.min(line_count))
+        let target = self
+            .render_target(self.active_view_id())
+            .expect("the active view exists");
+        self.compose_lines(target, lines, decorations)
+    }
+
+    fn compose_lines(
+        &self,
+        target: Target<'_>,
+        lines: Range<usize>,
+        decorations: &Decorations,
+    ) -> Vec<VisibleLine> {
+        let buffer = target.entry.document.buffer();
+        let cursor_line = cursor_line(buffer, target.view);
+        let selection = if target.active {
+            self.visual_selection()
+        } else {
+            None
+        };
+        (lines.start..lines.end.min(buffer.line_count()))
             .map(|line| {
-                self.visible_line(line, line == cursor_line, selection.as_ref(), decorations)
+                let is_current_line = line == cursor_line;
+                self.visible_line(
+                    target,
+                    line,
+                    is_current_line,
+                    selection.as_ref(),
+                    decorations,
+                )
             })
             .collect()
     }
 
     fn visible_line(
         &self,
+        target: Target<'_>,
         line: usize,
         is_current_line: bool,
         selection: Option<&Range<ByteOffset>>,
         decorations: &Decorations,
     ) -> VisibleLine {
-        let buffer = self.document().buffer();
-        let composed = self.composed_line(line);
+        let buffer = target.entry.document.buffer();
+        let composed = ComposedLine::new(
+            buffer,
+            line,
+            target.view.composition(),
+            target.entry.indent.width(),
+        );
         let len = composed.display.text().len();
         let line_diff = decorations.line_diffs.get(&line).copied();
 
@@ -292,15 +354,17 @@ impl Workspace {
             .collect();
         let style_spans = normalize_style_spans(len, &syntax, composed.preedit(), &diagnostics);
 
-        let cursor = (is_current_line && self.active_focus() == Focus::Pane(PaneFocus::Editor))
-            .then(|| {
-                cursor_in(
-                    self.document().buffer(),
-                    self.view().selection().head,
-                    &composed,
-                    self.vim.mode(),
-                )
-            });
+        let cursor = (target.active
+            && is_current_line
+            && self.active_focus() == Focus::Pane(PaneFocus::Editor))
+        .then(|| {
+            cursor_in(
+                buffer,
+                target.view.selection().head,
+                &composed,
+                self.vim.mode(),
+            )
+        });
 
         VisibleLine {
             line_index: line,
@@ -322,14 +386,9 @@ impl Workspace {
         )
     }
 
-    /// カーソルを描画する行。変換中は、変換中の文字列がある行。
-    fn cursor_line(&self) -> usize {
-        cursor_line(self.document().buffer(), self.view())
-    }
-
     /// アクティブなビューのカーソルの `(行, 左端の表示列, 表示列数)`。
     pub(super) fn cursor_columns(&self) -> (usize, usize, usize) {
-        self.cursor_columns_of(self.active_view)
+        self.cursor_columns_of(self.active_view_id())
     }
 
     /// `id` のビューのカーソルの `(行, 左端の表示列, 表示列数)`。変換中は、変換中の文字列内の
@@ -342,7 +401,7 @@ impl Workspace {
         let line = cursor_line(buffer, view);
         let composed = ComposedLine::new(buffer, line, view.composition(), entry.indent.width());
         // 表示していないビューは、表示に戻るときにはNormalモードになる。
-        let mode = if id == self.active_view {
+        let mode = if id == self.active_view_id() {
             self.vim.mode()
         } else {
             VimMode::Normal

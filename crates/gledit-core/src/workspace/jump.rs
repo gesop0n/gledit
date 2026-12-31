@@ -1,5 +1,6 @@
 //! 移動履歴の記録と、`Ctrl+o` / `Ctrl+i` の移動（ADR-0017）。
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use super::{Workspace, absolute};
@@ -45,7 +46,7 @@ impl Workspace {
         }
         self.sync_jumps();
         let from = self.anchored(from);
-        self.jumps.record(from);
+        self.pane_mut().jumps.record(from);
         None
     }
 
@@ -57,18 +58,24 @@ impl Workspace {
         place
     }
 
-    /// 履歴の行番号を、現在の本文の行にする。
+    /// すべてのペインの履歴の行番号を、現在の本文の行にする。
     fn sync_jumps(&mut self) {
         let documents = &self.documents;
-        self.jumps.refresh(|document, anchor| {
-            let text = &documents.get(&document)?.document;
-            // 末尾の行を削除した位置は、同じ行かを判定する前に本文内に収める。
-            let last = text.buffer().line_count().saturating_sub(1);
-            Some(text.anchored_line(anchor)?.min(last))
-        });
-        // 履歴から外れた件の位置は、追従をやめる。
+        for pane in self.panes.values_mut() {
+            pane.jumps.refresh(|document, anchor| {
+                let text = &documents.get(&document)?.document;
+                // 末尾の行を削除した位置は、同じ行かを判定する前に本文内に収める。
+                let last = text.buffer().line_count().saturating_sub(1);
+                Some(text.anchored_line(anchor)?.min(last))
+            });
+        }
+        // どのペインの履歴からも外れた件の位置は、追従をやめる。
         for (&id, entry) in &mut self.documents {
-            let used = self.jumps.anchors(id);
+            let used: HashSet<_> = self
+                .panes
+                .values()
+                .flat_map(|pane| pane.jumps.anchors(id))
+                .collect();
             entry
                 .document
                 .retain_line_anchors(|anchor| used.contains(&anchor));
@@ -85,12 +92,14 @@ impl Workspace {
         };
         let spelled = absolute(&file.path);
         let text = &mut entry.document;
-        self.jumps.attach(
-            document,
-            file,
-            |path| absolute(path) == spelled,
-            |line| text.add_line_anchor(line),
-        );
+        for pane in self.panes.values_mut() {
+            pane.jumps.attach(
+                document,
+                file,
+                |path| absolute(path) == spelled,
+                |line| text.add_line_anchor(line),
+            );
+        }
     }
 
     pub(super) fn navigate_jumps(&mut self, direction: JumpDirection) {
@@ -100,7 +109,7 @@ impl Workspace {
 
     fn follow_jumps(&mut self, direction: JumpDirection) {
         self.sync_jumps();
-        let Some((id, entry)) = self.jumps.target(&self.current_place(), direction) else {
+        let Some((id, entry)) = self.pane().jumps.target(&self.current_place(), direction) else {
             self.status_message.get_or_insert_with(|| {
                 match direction {
                     JumpDirection::Older => "Already at oldest position",
@@ -142,13 +151,13 @@ impl Workspace {
         self.sync_jumps();
         let current = self.current_place();
         let current = self.anchored(current);
-        self.jumps.step(id, current);
+        self.pane_mut().jumps.step(id, current);
     }
 
     /// 開き直すファイルがなくなっていたため、その件を飛ばして次の件へ移る。
     pub(super) fn skip_missing_jump(&mut self, path: &Path, direction: JumpDirection) {
         self.status_message = Some(format!("File not found: {}", path.display()));
-        self.jumps.forget(path);
+        self.pane_mut().jumps.forget(path);
         self.follow_jumps(direction);
     }
 }

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tree_sitter::Tree;
 
-use super::Workspace;
+use super::{DocumentEntry, Workspace};
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::language::LanguageId;
 use crate::position::ByteOffset;
@@ -106,12 +106,12 @@ impl Workspace {
         }
     }
 
-    /// `window` に重なるアクティブな文書のトークン。構文木がなければ空。
+    /// `window` に重なる `entry` の文書のトークン。構文木がなければ空。
     pub(super) fn syntax_decorations(
         &self,
+        entry: &DocumentEntry,
         window: Range<ByteOffset>,
     ) -> Vec<(Range<ByteOffset>, TokenKind)> {
-        let entry = self.active_entry();
         let (Some(language), Some(tree)) = (&entry.language, entry.document.syntax_tree()) else {
             return Vec::new();
         };

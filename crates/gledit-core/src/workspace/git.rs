@@ -498,9 +498,9 @@ impl Workspace {
 
     /// タブを切り替える操作。切り替わった場合は、そのタブの本文を表示する。
     fn switch_tab_from_git(&mut self, switch: impl FnOnce(&mut Self)) {
-        let before = self.active_view;
+        let before = self.active_view_id();
         switch(self);
-        if self.active_view != before {
+        if self.active_view_id() != before {
             self.close_git_view();
         }
     }

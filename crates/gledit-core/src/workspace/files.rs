@@ -123,15 +123,26 @@ impl Workspace {
 
     /// `:wa`。名前のない未保存バッファがある場合は、どの文書も保存しない。
     pub(super) fn write_all(&mut self, force: bool) -> bool {
-        let unnamed = self.tabs.iter().position(|view| {
-            let entry = &self.documents[&self.views[view].document_id()];
+        let needs_name = |document: DocumentId| {
+            let entry = &self.documents[&document];
             entry.document.is_dirty() && entry.file.is_none() && !entry.is_saving()
-        });
-        if let Some(index) = unnamed {
-            self.status_message = Some(format!(
+        };
+        // タブ番号はペインごとのため、表示中のペインにある場合に示す。
+        let tab = self
+            .tabs()
+            .iter()
+            .position(|view| needs_name(self.views[view].document_id()));
+        let message = match tab {
+            Some(index) => Some(format!(
                 "No file name for tab {} (:w <path> there first)",
                 index + 1
-            ));
+            )),
+            None => self.document_ids().into_iter().any(needs_name).then(|| {
+                "No file name for a tab in another pane (:w <path> there first)".to_string()
+            }),
+        };
+        if let Some(message) = message {
+            self.status_message = Some(message);
             // 後から届く結果のメッセージで、この警告を置き換えない。
             self.showing_save_error = true;
             return false;
@@ -270,7 +281,7 @@ impl Workspace {
 
     fn selection_of(&self, document: DocumentId) -> Selection {
         let view = if self.view().document_id() == document {
-            self.active_view
+            self.active_view_id()
         } else {
             self.view_of(document).expect("a document has a view")
         };
@@ -592,7 +603,7 @@ impl Workspace {
             .map(|(&id, view)| (id, buffer.byte_to_point(view.selection().head)))
             .collect();
         let mode = self.vim.mode();
-        let active_view = self.active_view;
+        let active_view = self.active_view_id();
         let path = file.path.clone();
 
         let entry = self
@@ -723,7 +734,7 @@ impl Workspace {
         };
         Some(format!(
             "{kind} in another tab: {}",
-            self.tab_title(document)
+            self.title_of(document)
         ))
     }
 

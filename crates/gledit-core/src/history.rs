@@ -98,6 +98,55 @@ impl AppliedEdit {
     }
 }
 
+/// 本文の置き換え1回分。同じ文書を表示する別のビューの位置を追従させる（ADR-0021）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Splice {
+    start: usize,
+    removed: usize,
+    inserted: usize,
+    /// `start` がある行。
+    line: usize,
+    lines: Option<LineShift>,
+}
+
+impl Splice {
+    /// `applied` を本文に適用した直後に作る。`line` は置き換えを始める行で、`inverted` は
+    /// 打ち消す向きに適用した場合。
+    pub(crate) fn new(applied: &AppliedEdit, line: usize, inverted: bool) -> Self {
+        let (mut removed, mut inserted) = (applied.old_text.len(), applied.new_text.len());
+        if inverted {
+            std::mem::swap(&mut removed, &mut inserted);
+        }
+        Self {
+            start: applied.range.start.0,
+            removed,
+            inserted,
+            line,
+            lines: applied.line_shift(inverted),
+        }
+    }
+
+    /// 置き換える前の位置 `at` と同じ文字を指す位置。置き換えた範囲の中は、置き換えた後の
+    /// 範囲に収める。
+    pub(crate) fn offset(&self, at: ByteOffset) -> ByteOffset {
+        if at.0 < self.start {
+            at
+        } else if at.0 >= self.start + self.removed {
+            ByteOffset(at.0 - self.removed + self.inserted)
+        } else {
+            ByteOffset(at.0.min(self.start + self.inserted))
+        }
+    }
+
+    /// 先頭に表示していた `top` 行目と同じ内容を表示する行。置き換える行より上は変わらない。
+    pub(crate) fn top_line(&self, top: usize) -> usize {
+        match self.lines {
+            Some(shift) if top > self.line => shift.follow(top),
+            _ => top,
+        }
+    }
+}
+
 /// 保存中のテキストを指すための、トランザクション途中の位置。
 ///
 /// 保存が失敗したときにUndo単位が分かれないように、保存が成功するまでは区切らない。

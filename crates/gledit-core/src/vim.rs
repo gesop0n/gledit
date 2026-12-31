@@ -1,3 +1,4 @@
+use crate::pane::{PaneDirection, SplitAxis};
 use crate::search::SearchDirection;
 use crate::selection::SelectionGranularity;
 
@@ -298,6 +299,15 @@ pub enum ExCommand {
     CloseTab {
         force: bool,
     },
+    /// `:split` / `:vsplit [path]`、`Ctrl+w s` / `v`。
+    Split {
+        axis: SplitAxis,
+        path: Option<String>,
+    },
+    /// `:only` / `:only!`、`Ctrl+w o`。
+    Only {
+        force: bool,
+    },
     /// `:bn`。
     NextTab,
     /// `:bp`。
@@ -483,6 +493,10 @@ pub enum EditorCommand {
     JumpBack,
     /// `Ctrl+i`。移動履歴を1つ進む。
     JumpForward,
+    /// `Ctrl+w h` / `j` / `k` / `l`。
+    MoveToPane(PaneDirection),
+    /// `Ctrl+w w`。
+    NextPane,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -514,6 +528,8 @@ enum PendingPrefix {
     Leader,
     /// `"` の後の、レジスタ名の待ち。
     Register,
+    /// `Ctrl+w` の後の、ペイン操作を選ぶキー待ち。
+    Window,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -979,9 +995,38 @@ impl VimState {
         VimOutcome::Command(command)
     }
 
+    fn handle_window_key(&mut self, key: KeyEvent) -> VimOutcome {
+        self.pending.clear();
+        if key.modifiers.meta {
+            return VimOutcome::Ignored;
+        }
+        // Vimと同じく、2打目は `Ctrl` を押したままでもよい。
+        let command = match key.code {
+            KeyCode::Char('h') | KeyCode::Left => EditorCommand::MoveToPane(PaneDirection::Left),
+            KeyCode::Char('j') | KeyCode::Down => EditorCommand::MoveToPane(PaneDirection::Down),
+            KeyCode::Char('k') | KeyCode::Up => EditorCommand::MoveToPane(PaneDirection::Up),
+            KeyCode::Char('l') | KeyCode::Right => EditorCommand::MoveToPane(PaneDirection::Right),
+            KeyCode::Char('w') => EditorCommand::NextPane,
+            KeyCode::Char('s') => EditorCommand::ExecuteExCommand(ExCommand::Split {
+                axis: SplitAxis::Horizontal,
+                path: None,
+            }),
+            KeyCode::Char('v') => EditorCommand::ExecuteExCommand(ExCommand::Split {
+                axis: SplitAxis::Vertical,
+                path: None,
+            }),
+            KeyCode::Char('q') => EditorCommand::ExecuteExCommand(ExCommand::Quit { force: false }),
+            KeyCode::Char('o') => EditorCommand::ExecuteExCommand(ExCommand::Only { force: false }),
+            _ => return VimOutcome::Ignored,
+        };
+        VimOutcome::Command(command)
+    }
+
     fn handle_normal_key(&mut self, key: KeyEvent) -> VimOutcome {
-        if self.pending.prefix == Some(PendingPrefix::Leader) {
-            return self.handle_leader_key(key);
+        match self.pending.prefix {
+            Some(PendingPrefix::Leader) => return self.handle_leader_key(key),
+            Some(PendingPrefix::Window) => return self.handle_window_key(key),
+            _ => {}
         }
 
         if key.code == KeyCode::Escape {
@@ -1008,6 +1053,16 @@ impl VimState {
                 KeyCode::Char('i') if idle => VimOutcome::Command(EditorCommand::JumpForward),
                 _ => VimOutcome::Ignored,
             };
+        }
+
+        if key.modifiers.ctrl && key.code == KeyCode::Char('w') {
+            let idle = self.pending.is_empty();
+            self.pending.clear();
+            if !idle {
+                return VimOutcome::Ignored;
+            }
+            self.pending.prefix = Some(PendingPrefix::Window);
+            return VimOutcome::Pending;
         }
 
         if key.modifiers.ctrl && key.code == KeyCode::Char('r') {
@@ -1401,6 +1456,15 @@ fn parse_ex_command(raw: &str) -> ExCommand {
         ("qa" | "qa!", None) => ExCommand::QuitAll { force },
         ("wqa" | "wqa!" | "xa" | "xa!", None) => ExCommand::WriteAllAndQuit { force },
         ("bd" | "bd!", None) => ExCommand::CloseTab { force },
+        ("sp" | "split", path) => ExCommand::Split {
+            axis: SplitAxis::Horizontal,
+            path,
+        },
+        ("vsp" | "vsplit", path) => ExCommand::Split {
+            axis: SplitAxis::Vertical,
+            path,
+        },
+        ("only" | "only!", None) => ExCommand::Only { force },
         ("bn", None) => ExCommand::NextTab,
         ("bp", None) => ExCommand::PreviousTab,
         ("b#", None) => ExCommand::AlternateTab,

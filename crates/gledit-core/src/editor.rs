@@ -150,6 +150,8 @@ impl Editor<'_> {
             | EditorCommand::OpenGrepPicker
             | EditorCommand::JumpBack
             | EditorCommand::JumpForward
+            | EditorCommand::MoveToPane(_)
+            | EditorCommand::NextPane
             | EditorCommand::EnterSearch { .. }
             | EditorCommand::ConfirmSearch { .. }
             | EditorCommand::SearchNext { .. }
@@ -406,9 +408,7 @@ impl Editor<'_> {
         if standalone {
             self.document.begin_transaction(sel_before);
         }
-        for edit in edits {
-            self.document.apply_edit(edit, sel_before, sel_before);
-        }
+        self.document.apply_edits(edits, sel_before, sel_before);
         let sel_after = Selection::cursor(cursor(self));
         self.view.set_selection(sel_after);
         if standalone {

@@ -26,6 +26,14 @@ pub(super) struct CloseIntent {
     revision: DocumentRevision,
 }
 
+/// 文書の最後のビューを閉じると、内容を失うか保存の失敗に気付けなくなる理由。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Loss {
+    Saving,
+    Deleted,
+    Unsaved,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Quit {
     #[default]
@@ -47,7 +55,7 @@ impl Workspace {
             refused_for = Some(document);
             self.deleted_quit_warning(document)
         } else if let Some(document) = self.first_dirty_document() {
-            if self.tabs.len() == 1 {
+            if self.is_single_tab() {
                 "Unsaved changes (:w to save, :q! to quit without saving)".to_string()
             } else {
                 format!(
@@ -67,10 +75,16 @@ impl Workspace {
         false
     }
 
-    /// `:q`。タブが複数あればアクティブなタブを閉じ、最後のタブならアプリを終了する。
+    /// `:q`。ペインにタブが複数あればアクティブなタブを閉じる。最後のタブで他のペインがあれば
+    /// ペインを閉じ、最後のペインならアプリを終了する（ADR-0021）。
     pub(super) fn quit_tab(&mut self, force: bool) {
-        if self.tabs.len() > 1 {
+        if self.tabs().len() > 1 {
             self.close_tab(force);
+        } else if self.panes.len() > 1 {
+            if !force && self.refuse_closing(self.active_view_id()) {
+                return;
+            }
+            self.close_pane(self.active_pane);
         } else {
             self.quit_all(force);
         }
@@ -83,77 +97,107 @@ impl Workspace {
         }
     }
 
-    /// `:bd`。最後のタブを閉じた場合は、空の無名バッファを1つ残す。
+    /// `:bd`。ペインの最後のタブを閉じた場合は、空の無名バッファを1つ残す。
     pub(super) fn close_tab(&mut self, force: bool) {
-        if !force && let Some(reason) = self.reason_to_keep(self.active_view) {
-            self.status_message = Some(reason.to_string());
-            if reason == DELETED_CLOSE_REFUSAL {
-                self.track_disk_status(DiskStatusKind::Refused(self.view().document_id()));
-            }
+        if !force && self.refuse_closing(self.active_view_id()) {
             return;
         }
-        self.close_view(self.active_view);
+        self.close_view(self.active_view_id());
     }
 
-    /// `view` を閉じると未保存の内容を失う、または保存の失敗に気付けない場合の理由。
-    fn reason_to_keep(&self, view: ViewId) -> Option<&'static str> {
+    /// `view` を閉じると内容を失う場合は、理由を表示して `true` を返す。
+    fn refuse_closing(&mut self, view: ViewId) -> bool {
+        let Some(loss) = self.loss_by_closing(view) else {
+            return false;
+        };
+        let document = self.views[&view].document_id();
+        let reason = match loss {
+            Loss::Saving => "Save in progress (add ! to close now)",
+            Loss::Deleted => DELETED_CLOSE_REFUSAL,
+            Loss::Unsaved => "Unsaved changes (:w to save, add ! to discard)",
+        };
+        self.status_message = Some(reason.to_string());
+        if loss == Loss::Deleted {
+            self.track_disk_status(DiskStatusKind::Refused(document));
+        }
+        true
+    }
+
+    /// `view` を閉じると内容を失う場合の理由。同じ文書を他のビューが表示していれば `None`。
+    pub(super) fn loss_by_closing(&self, view: ViewId) -> Option<Loss> {
         let document = self.views[&view].document_id();
         let shown_elsewhere = self
             .views
             .iter()
             .any(|(&id, other)| id != view && other.document_id() == document);
         if shown_elsewhere {
-            return None;
+            None
+        } else {
+            self.loss_of(document)
         }
+    }
+
+    /// `document` の最後のビューを閉じると未保存の内容を失う、または保存の失敗に気付けない
+    /// 場合の理由。
+    pub(super) fn loss_of(&self, document: DocumentId) -> Option<Loss> {
         let entry = &self.documents[&document];
         if entry.is_saving() {
-            Some("Save in progress (add ! to close now)")
+            Some(Loss::Saving)
         } else if entry.disk == DiskState::Deleted {
-            Some(DELETED_CLOSE_REFUSAL)
+            Some(Loss::Deleted)
         } else if entry.document.is_dirty() {
-            Some("Unsaved changes (:w to save, add ! to discard)")
+            Some(Loss::Unsaved)
         } else {
             None
         }
     }
 
     fn close_view(&mut self, view: ViewId) {
-        let Some(index) = self.tabs.iter().position(|&tab| tab == view) else {
+        let Some(pane_id) = self.pane_of(view) else {
             return;
         };
-        let was_active = view == self.active_view;
+        let was_active = view == self.active_view_id();
         if was_active {
             self.leave_active_view();
         }
-        if self.tabs.len() == 1 {
+        let index = self.panes[&pane_id]
+            .tabs
+            .iter()
+            .position(|&tab| tab == view)
+            .expect("the pane has the tab");
+        if self.panes[&pane_id].tabs.len() == 1 {
             let document = self.insert_document("", None);
-            self.active_view = self.alloc_view(document);
-            self.tabs[0] = self.active_view;
+            let empty = self.alloc_view(document);
+            self.replace_tab(pane_id, view, empty);
         } else {
-            self.tabs.remove(index);
-            if was_active {
-                self.active_view = self
+            let pane = self.panes.get_mut(&pane_id).expect("the pane exists");
+            pane.tabs.remove(index);
+            if pane.active_view == view {
+                pane.active_view = pane
                     .previous_view
-                    .filter(|previous| self.tabs.contains(previous))
-                    .unwrap_or(self.tabs[index.min(self.tabs.len() - 1)]);
+                    .filter(|previous| pane.tabs.contains(previous))
+                    .unwrap_or(pane.tabs[index.min(pane.tabs.len() - 1)]);
             }
+            if pane.previous_view == Some(view) || pane.previous_view == Some(pane.active_view) {
+                pane.previous_view = None;
+            }
+            self.remove_view(view);
         }
-        if self.previous_view == Some(view) || self.previous_view == Some(self.active_view) {
-            self.previous_view = None;
-        }
-        self.remove_view(view);
         if was_active {
             self.check_document(self.view().document_id());
             self.show_disk_guidance();
         }
     }
 
+    /// `:wq` で保存した `view` を、`:q` と同じ段階で閉じる。
     fn close_or_quit(&mut self, view: ViewId) {
-        if !self.tabs.contains(&view) {
+        let Some(pane) = self.pane_of(view) else {
             return;
-        }
-        if self.tabs.len() > 1 {
+        };
+        if self.panes[&pane].tabs.len() > 1 {
             self.close_view(view);
+        } else if self.panes.len() > 1 {
+            self.close_pane(pane);
         } else {
             self.quit_when_saved();
         }
@@ -162,7 +206,7 @@ impl Workspace {
     /// `:wq` / `:x`。保存が成功した後に、`:q` と同じ閉じ方をする。
     pub(super) fn write_and_close(&mut self, path: Option<&str>, force: bool) {
         let document = self.view().document_id();
-        let view = self.active_view;
+        let view = self.active_view_id();
         let entry = self.entry_mut(document);
         // 書き込み先がなく、内容も失わないバッファはそのまま閉じる。
         if path.is_none()
@@ -289,13 +333,13 @@ impl Workspace {
     /// 保存するため、表示していないタブについては先に切り替えるように案内する。ほかに未保存の
     /// タブがあれば、強制終了でそれも失うことを示す。
     fn deleted_quit_warning(&self, deleted: DocumentId) -> String {
-        let name = self.tab_title(deleted);
+        let name = self.title_of(deleted);
         let recreate = if deleted == self.view().document_id() {
             ":w! to recreate"
         } else {
             "switch to that tab to recreate it"
         };
-        let quit = if self.tabs.len() == 1 { ":q!" } else { ":qa!" };
+        let quit = if self.is_single_tab() { ":q!" } else { ":qa!" };
         let unsaved = self
             .document_ids()
             .into_iter()
@@ -303,7 +347,7 @@ impl Workspace {
         match unsaved {
             Some(other) => format!(
                 "{name} was deleted on disk ({recreate}); unsaved changes in {} ({quit} discards all)",
-                self.tab_title(other)
+                self.title_of(other)
             ),
             None => {
                 format!("{name} was deleted on disk ({recreate}, {quit} to quit without saving)")

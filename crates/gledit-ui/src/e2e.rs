@@ -437,7 +437,7 @@ impl E2eHarness {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 17] = [
+    let cases: [(&str, fn()); 18] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -483,6 +483,7 @@ pub fn run_all() {
             e2e_block_cursor_and_translucent_background,
         ),
         ("e2e_jump_history_keys", e2e_jump_history_keys),
+        ("e2e_pane_keys", e2e_pane_keys),
         (
             "e2e_language_server_runs_with_the_app",
             e2e_language_server_runs_with_the_app,
@@ -836,6 +837,31 @@ fn e2e_jump_history_keys() {
     harness.press_key("tab", None, Modifiers::none());
     assert_eq!(harness.cursor(), (0, 0));
     harness.press_key("i", None, Modifiers::control());
+    assert_eq!(harness.cursor(), (2, 0));
+}
+
+/// `Ctrl+w` はOSやウィンドウの操作に使われず、ペインの操作としてコアに届く。
+fn e2e_pane_keys() {
+    let workspace = Workspace::from_text("one\ntwo\nthree");
+    let mut harness = E2eHarness::open(workspace, 640.0, 300.0);
+    let window_command = |harness: &mut E2eHarness, key: &str| {
+        harness.press_key("w", None, Modifiers::control());
+        harness.press_key(key, Some(key), Modifiers::none());
+    };
+    let pane_count = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            view.workspace.pane_tree().panes().len()
+        })
+    };
+
+    window_command(&mut harness, "v");
+    assert_eq!(pane_count(&harness), 2);
+    harness.press_key("g", Some("G"), Modifiers::shift());
+    window_command(&mut harness, "l");
+    assert_eq!(harness.cursor(), (0, 0));
+    window_command(&mut harness, "q");
+
+    assert_eq!(pane_count(&harness), 1);
     assert_eq!(harness.cursor(), (2, 0));
 }
 

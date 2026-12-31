@@ -1,6 +1,6 @@
 //! `:fmt` の要求と、整形結果の反映（ADR-0014、ADR-0009）。
 
-use super::Workspace;
+use super::{Workspace, format_diff};
 use crate::editor::{clamp_normal_cursor, with_line_breaks};
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::file_io::LineEnding;
@@ -8,7 +8,7 @@ use crate::history::TextEdit;
 use crate::position::ByteOffset;
 use crate::selection::Selection;
 use crate::vim::VimMode;
-use crate::{DocumentId, DocumentRevision, TextBuffer, ViewId};
+use crate::{DocumentId, DocumentRevision, ViewId};
 
 impl Workspace {
     /// `:fmt`。アクティブな文書の整形を要求する。
@@ -98,23 +98,23 @@ impl Workspace {
             self.report_unless_save_failed(document, "Already formatted");
             return;
         }
-        let change = Change::between(&old, &new);
+        let hunks = format_diff::hunks(&old, &new);
         let tab_width = entry.indent.width();
 
         // UndoとRedoで戻るカーソルは、表示中のビュー（なければ最初のタブ）のもの。
+        let active = self.active_view_id();
         let primary = if self.view().document_id() == document {
-            self.active_view
+            active
         } else {
             self.view_of(document).expect("a document has a view")
         };
         let selection = self.views[&primary].selection();
         // Insertモードで何も入力していない間に届いた場合は、整形を入力とは別のUndo単位にする。
-        let inserting = self.vim.mode() == VimMode::Insert && primary == self.active_view;
-        let views: Vec<ViewId> = self
-            .views
-            .iter()
-            .filter(|(_, view)| view.document_id() == document)
-            .map(|(&id, _)| id)
+        let inserting = self.vim.mode() == VimMode::Insert && primary == active;
+        let mut views: Vec<(ViewId, Selection)> = self
+            .views_of(document)
+            .into_iter()
+            .map(|id| (id, self.views[&id].selection()))
             .collect();
 
         let entry = self
@@ -125,33 +125,48 @@ impl Workspace {
             entry.document.commit_transaction(selection);
         }
         entry.document.begin_transaction(selection);
-        entry.document.apply_edit(
-            TextEdit::new(change.replaced(), &new[change.start..change.new_end]),
-            selection,
-            selection,
-        );
+        let mut applied = Vec::with_capacity(hunks.len());
+        // 後ろから適用すると、残りの置き換えの範囲がずれない。
+        for hunk in hunks.iter().rev() {
+            let before = entry.document.buffer().clone();
+            let replaced = ByteOffset(hunk.range.start)..ByteOffset(hunk.range.end);
+            applied.push(entry.document.apply_without_marks(
+                TextEdit::new(replaced, hunk.text),
+                selection,
+                selection,
+            ));
+            let after = entry.document.buffer();
+            for (_, selection) in &mut views {
+                let map = |at| hunk.map(&before, after, at, tab_width);
+                *selection = Selection::new(map(selection.anchor), map(selection.head));
+            }
+        }
+        entry.document.follow_line_marks(&applied);
         let after = entry.document.buffer().clone();
+        let splices = entry.document.take_splices();
 
         let mut selection_after = selection;
-        for id in views {
+        for (id, mapped) in views {
             let typing = inserting && id == primary;
             let place = |at: ByteOffset| {
-                let mapped = change.map(&before, &after, at, tab_width);
                 if typing {
-                    after.clamp_to_grapheme_boundary(mapped)
+                    after.clamp_to_grapheme_boundary(at)
                 } else {
-                    clamp_normal_cursor(&after, mapped)
+                    clamp_normal_cursor(&after, at)
                 }
             };
-            let view = self.views.get_mut(&id).expect("the view exists");
-            let current = view.selection();
-            let mapped = Selection::new(place(current.anchor), place(current.head));
+            let mapped = Selection::new(place(mapped.anchor), place(mapped.head));
             if id == primary {
                 selection_after = mapped;
             }
-            view.set_selection(mapped);
-            view.set_goal_column(None);
-            view.clamp_scroll(after.line_count());
+            if id == active {
+                let view = self.active_view_mut();
+                view.set_selection(mapped);
+                view.set_goal_column(None);
+                view.clamp_scroll(after.line_count());
+            } else {
+                self.follow_edit(id, mapped, &splices);
+            }
         }
 
         let entry = self.entry_mut(document);
@@ -160,60 +175,5 @@ impl Workspace {
             entry.document.begin_transaction(selection_after);
         }
         self.report_unless_save_failed(document, "Formatted");
-    }
-}
-
-/// 2つの本文で異なる範囲。`start` より前と、`old_end`（`new_end`）より後ろは一致する。
-struct Change {
-    start: usize,
-    old_end: usize,
-    new_end: usize,
-}
-
-impl Change {
-    fn between(old: &str, new: &str) -> Self {
-        let common = |a: &mut dyn Iterator<Item = u8>, b: &mut dyn Iterator<Item = u8>| {
-            a.zip(b).take_while(|(a, b)| a == b).count()
-        };
-        let mut start = common(&mut old.bytes(), &mut new.bytes());
-        while !old.is_char_boundary(start) {
-            start -= 1;
-        }
-        let mut suffix = common(
-            &mut old[start..].bytes().rev(),
-            &mut new[start..].bytes().rev(),
-        );
-        while !old.is_char_boundary(old.len() - suffix) {
-            suffix -= 1;
-        }
-        Self {
-            start,
-            old_end: old.len() - suffix,
-            new_end: new.len() - suffix,
-        }
-    }
-
-    fn replaced(&self) -> std::ops::Range<ByteOffset> {
-        ByteOffset(self.start)..ByteOffset(self.old_end)
-    }
-
-    /// 整形前の位置 `at` に対応する位置。変更の前後にある位置は同じ文字を指し、変更の中にある
-    /// 位置は行と表示列を保つ。
-    fn map(
-        &self,
-        before: &TextBuffer,
-        after: &TextBuffer,
-        at: ByteOffset,
-        tab_width: usize,
-    ) -> ByteOffset {
-        if at.0 < self.start {
-            at
-        } else if at.0 >= self.old_end {
-            ByteOffset(at.0 - self.old_end + self.new_end)
-        } else {
-            let line = before.byte_to_point(at).line;
-            let column = before.byte_to_display_column(at, tab_width);
-            after.display_column_to_byte(line, column, tab_width)
-        }
     }
 }

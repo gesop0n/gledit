@@ -15,7 +15,7 @@ use crate::render::Decorations;
 use crate::search::{SEARCH_MATCH_LIMIT, SearchDirection, SearchMatches, SearchQuery, Step};
 use crate::selection::Selection;
 use crate::vim::VimMode;
-use crate::{DisplayColumn, DocumentId, DocumentRevision, TextBuffer, ViewId, word};
+use crate::{DisplayColumn, DocumentId, DocumentRevision, EditorView, TextBuffer, ViewId, word};
 
 #[derive(Debug, Default)]
 pub(super) struct SearchState {
@@ -137,7 +137,7 @@ impl Workspace {
     pub(super) fn begin_search(&mut self, direction: SearchDirection, count: usize) {
         let view = self.view();
         let origin = Origin {
-            view: self.active_view,
+            view: self.active_view_id(),
             selection: view.selection(),
             goal_column: view.goal_column(),
             scroll_top_line: view.scroll_top_line,
@@ -248,7 +248,7 @@ impl Workspace {
             _ => {
                 let head = self.view().selection().head;
                 Jump {
-                    view: self.active_view,
+                    view: self.active_view_id(),
                     from: Some(search_from(self.document().buffer(), head, direction)),
                     direction,
                     remaining: count,
@@ -279,7 +279,7 @@ impl Workspace {
         self.search.last = Some(LastSearch { query, direction });
         self.search.highlight = true;
         self.run_jump(Jump {
-            view: self.active_view,
+            view: self.active_view_id(),
             from: Some(from),
             direction,
             remaining: count,
@@ -351,15 +351,22 @@ impl Workspace {
         }
     }
 
-    /// 可視行に重なる一致と、カーソル位置の一致。
-    pub(super) fn search_decorations(&self, lines: &Range<usize>) -> Decorations {
+    /// `view` の可視行に重なる一致。検索の結果は検索した文書の分だけを保持するため、ほかの文書を
+    /// 表示するビューには一致がない。`active` のビューには、カーソル位置の一致も含める。
+    pub(super) fn search_decorations(
+        &self,
+        view: &EditorView,
+        active: bool,
+        lines: &Range<usize>,
+    ) -> Decorations {
         let mut decorations = Decorations::default();
         if !self.search.highlight {
             return decorations;
         }
+        let document = &self.documents[&view.document_id()].document;
         let Some(results) = self.search.results.as_ref().filter(|results| {
-            results.document == self.view().document_id()
-                && results.revision == self.document().revision()
+            results.document == view.document_id()
+                && results.revision == document.revision()
                 // 入力中は、次の結果が届くまで直前の検索語の一致を残して点滅を防ぐ。
                 && (self.search.input.is_some()
                     || self.search.live_query().as_ref() == Some(&results.query))
@@ -367,7 +374,7 @@ impl Workspace {
             return decorations;
         };
 
-        let buffer = self.document().buffer();
+        let buffer = document.buffer();
         let start = buffer
             .line_start_byte(lines.start)
             .unwrap_or(buffer.byte_len());
@@ -383,12 +390,14 @@ impl Workspace {
             .max(first);
         decorations.search_matches = ranges[first..last].to_vec();
 
-        let head = self.view().selection().head;
-        let after = buffer.next_grapheme_boundary(head);
-        decorations.active_search_match = ranges
-            .get(ranges.partition_point(|range| range.end <= head))
-            .filter(|range| range.start < after)
-            .cloned();
+        if active {
+            let head = view.selection().head;
+            let after = buffer.next_grapheme_boundary(head);
+            decorations.active_search_match = ranges
+                .get(ranges.partition_point(|range| range.end <= head))
+                .filter(|range| range.start < after)
+                .cloned();
+        }
         decorations
     }
 
@@ -413,7 +422,7 @@ impl Workspace {
 
     /// `jump` を適用する。必要な結果がなければ検索して、届くまで保留する。
     fn run_jump(&mut self, mut jump: Jump) {
-        if jump.view != self.active_view {
+        if jump.view != self.active_view_id() {
             return;
         }
         let Some(query) = self.search.live_query() else {

@@ -7,12 +7,14 @@ mod config;
 mod files;
 mod focus;
 mod format;
+mod format_diff;
 mod git;
 mod ime;
 mod jump;
 mod lifecycle;
 mod lsp;
 mod open;
+mod panes;
 mod picker;
 mod render;
 mod search;
@@ -44,6 +46,8 @@ mod lifecycle_tests;
 #[cfg(test)]
 mod lsp_tests;
 #[cfg(test)]
+mod pane_tests;
+#[cfg(test)]
 mod picker_tests;
 #[cfg(test)]
 mod race_tests;
@@ -67,10 +71,12 @@ use crate::config::Config;
 use crate::editor::{Editor, clamp_normal_cursor};
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::file_io::{FileMeta, LineEnding};
+use crate::history::Splice;
 use crate::indent::IndentStyle;
 use crate::jump::{JumpDirection, JumpList};
 use crate::language::{LanguageDefinition, LanguageRegistry};
 use crate::pair::Syntax;
+use crate::pane::{PaneId, PaneTree};
 use crate::project::ProjectScope;
 use crate::register::Registers;
 use crate::selection::Selection;
@@ -86,6 +92,7 @@ use git::GitState;
 use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
 use lsp::LspState;
 use open::{PendingGoto, PendingOpen};
+use panes::Pane;
 use picker::Picker;
 use search::SearchState;
 use syntax::ParseRequest;
@@ -156,7 +163,8 @@ fn indent_for(config: &Config, file: Option<&FileMeta>) -> IndentStyle {
 }
 
 impl DocumentEntry {
-    fn new(document: Document, file: Option<FileMeta>, config: &Config) -> Self {
+    fn new(mut document: Document, file: Option<FileMeta>, config: &Config) -> Self {
+        document.track_splices();
         let indent = indent_for(config, file.as_ref());
         Self {
             document,
@@ -208,14 +216,15 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// 開いている文書とビューの所有者。どの文書にも、それを表示するタブが1つ以上ある。
+/// 開いている文書とビューの所有者。どの文書にも、それを表示するタブが1つ以上ある。どのビューも、
+/// いずれか1つのペインのタブである。
 #[derive(Debug)]
 pub struct Workspace {
     documents: HashMap<DocumentId, DocumentEntry>,
     views: HashMap<ViewId, EditorView>,
-    tabs: Vec<ViewId>,
-    active_view: ViewId,
-    previous_view: Option<ViewId>,
+    panes: HashMap<PaneId, Pane>,
+    pane_tree: PaneTree,
+    active_pane: PaneId,
     vim: VimState,
     registers: Registers,
     search: SearchState,
@@ -240,8 +249,6 @@ pub struct Workspace {
     quit: Quit,
     pending_open: Option<PendingOpen>,
     pending_goto: Option<PendingGoto>,
-    /// ペインが1つの間は、ワークスペースに1つ持つ（ADR-0017）。
-    jumps: JumpList,
     /// 実行中の保存。タブを閉じた文書の保存も、終わるまで残る。
     saves_in_flight: HashMap<RequestId, SaveTarget>,
     /// `:wqa` の実行中だけ値を持つ。
@@ -249,6 +256,7 @@ pub struct Workspace {
     effects: Vec<WorkspaceEffect>,
     next_document_id: u64,
     next_view_id: u64,
+    next_pane_id: u64,
     next_request_id: u64,
 }
 
@@ -267,6 +275,7 @@ impl Workspace {
     pub fn from_text(text: &str) -> Self {
         let document = DocumentId(1);
         let view = ViewId(1);
+        let pane = PaneId(1);
         let settings = Settings::default();
         let mut entry =
             DocumentEntry::new(Document::from_text(document, text), None, settings.config());
@@ -274,9 +283,9 @@ impl Workspace {
         Self {
             documents: HashMap::from([(document, entry)]),
             views: HashMap::from([(view, EditorView::new(document))]),
-            tabs: vec![view],
-            active_view: view,
-            previous_view: None,
+            panes: HashMap::from([(pane, Pane::new(view, JumpList::default()))]),
+            pane_tree: PaneTree::Leaf(pane),
+            active_pane: pane,
             vim: VimState::new(),
             registers: Registers::default(),
             search: SearchState::default(),
@@ -296,12 +305,12 @@ impl Workspace {
             quit: Quit::default(),
             pending_open: None,
             pending_goto: None,
-            jumps: JumpList::default(),
             saves_in_flight: HashMap::new(),
             quit_after_save: None,
             effects: Vec::new(),
             next_document_id: 2,
             next_view_id: 2,
+            next_pane_id: 2,
             next_request_id: 1,
         }
     }
@@ -339,9 +348,14 @@ impl Workspace {
         &self.active_entry().document
     }
 
+    /// 開いている `document`。閉じた文書では `None`。
+    pub fn document_by_id(&self, document: DocumentId) -> Option<&Document> {
+        self.documents.get(&document).map(|entry| &entry.document)
+    }
+
     /// アクティブなタブのビュー。
     pub fn view(&self) -> &EditorView {
-        &self.views[&self.active_view]
+        &self.views[&self.active_view_id()]
     }
 
     /// アクティブな文書のファイル情報。無名バッファでは `None`。
@@ -359,35 +373,23 @@ impl Workspace {
         self.active_entry().disk == DiskState::Deleted
     }
 
-    /// タブの並び順のビューID。
+    /// アクティブペインの、タブの並び順のビューID。
     pub fn tabs(&self) -> &[ViewId] {
-        &self.tabs
+        &self.pane().tabs
     }
 
     pub fn active_view_id(&self) -> ViewId {
-        self.active_view
+        self.pane().active_view
     }
 
     pub fn view_by_id(&self, view: ViewId) -> Option<&EditorView> {
         self.views.get(&view)
     }
 
+    /// アクティブペインのタブ一覧。
     pub fn tab_summaries(&self) -> Vec<TabSummary> {
-        self.tabs
-            .iter()
-            .zip(self.tab_titles())
-            .map(|(&view, title)| {
-                let entry = &self.documents[&self.views[&view].document_id()];
-                TabSummary {
-                    view,
-                    title,
-                    dirty: entry.document.is_dirty(),
-                    external_conflict: entry.disk != DiskState::InSync,
-                    deleted: entry.disk == DiskState::Deleted,
-                    active: view == self.active_view,
-                }
-            })
-            .collect()
+        self.pane_tab_summaries(self.active_pane)
+            .expect("the active pane exists")
     }
 
     pub fn vim(&self) -> &VimState {
@@ -405,6 +407,12 @@ impl Workspace {
     /// アクティブな文書のタブの表示幅。
     pub fn tab_width(&self) -> usize {
         self.active_entry().indent.width()
+    }
+
+    /// `view` の文書のタブの表示幅。閉じたビューでは `None`。
+    pub fn tab_width_for_view(&self, view: ViewId) -> Option<usize> {
+        let document = self.views.get(&view)?.document_id();
+        Some(self.documents[&document].indent.width())
     }
 
     /// 呼び出し側がプロセスを終了してよいか。強制終了でも、実行中の保存が終わるまでは
@@ -589,7 +597,7 @@ impl Workspace {
             EditorCommand::EnterCommand | EditorCommand::ExitCommand => true,
             EditorCommand::ExecuteExCommand(ExCommand::QuitAll { force }) => *force,
             EditorCommand::ExecuteExCommand(ExCommand::Quit { force }) => {
-                *force && self.tabs.len() == 1
+                *force && self.is_single_tab()
             }
             _ => false,
         }
@@ -630,6 +638,8 @@ impl Workspace {
             }
             EditorCommand::JumpBack => self.navigate_jumps(JumpDirection::Older),
             EditorCommand::JumpForward => self.navigate_jumps(JumpDirection::Newer),
+            EditorCommand::MoveToPane(direction) => self.move_to_pane(direction),
+            EditorCommand::NextPane => self.cycle_panes(),
             EditorCommand::ExecuteExCommand(ex) => {
                 self.command_composition = None;
                 self.execute_ex_command(ex);
@@ -673,6 +683,8 @@ impl Workspace {
             ExCommand::Quit { force } => self.quit_tab(force),
             ExCommand::QuitAll { force } => self.quit_all(force),
             ExCommand::CloseTab { force } => self.close_tab(force),
+            ExCommand::Split { axis, path } => self.split_pane(axis, path.as_deref()),
+            ExCommand::Only { force } => self.close_other_panes(force),
             ExCommand::WriteAndQuit { force, path } => self.write_and_close(path.as_deref(), force),
             ExCommand::WriteAllAndQuit { force } => self.write_all_and_quit(force),
             ExCommand::Reload { force } => self.reload(force),
@@ -694,10 +706,11 @@ impl Workspace {
         &self.documents[&self.view().document_id()]
     }
 
-    /// `document` を表示するタブのうち、並び順で最初のビュー。
+    /// `document` を表示するタブ。アクティブペインにあればそのタブ、なければ左上のペインから
+    /// 順に探す。
     fn view_of(&self, document: DocumentId) -> Option<ViewId> {
-        self.tabs
-            .iter()
+        self.panes_from_active()
+            .flat_map(|pane| &pane.tabs)
             .copied()
             .find(|view| self.views[view].document_id() == document)
     }
@@ -710,9 +723,8 @@ impl Workspace {
     }
 
     fn active_view_mut(&mut self) -> &mut EditorView {
-        self.views
-            .get_mut(&self.active_view)
-            .expect("the active view exists")
+        let view = self.active_view_id();
+        self.views.get_mut(&view).expect("the active view exists")
     }
 
     fn entry_mut(&mut self, document: DocumentId) -> &mut DocumentEntry {
@@ -722,10 +734,8 @@ impl Workspace {
     }
 
     fn editor(&mut self) -> Editor<'_> {
-        let view = self
-            .views
-            .get_mut(&self.active_view)
-            .expect("the active view exists");
+        let view = self.active_view_id();
+        let view = self.views.get_mut(&view).expect("the active view exists");
         let entry = self
             .documents
             .get_mut(&view.document_id())
@@ -744,28 +754,77 @@ impl Workspace {
         }
     }
 
-    /// 編集の後に、同じ文書を表示するすべてのビューの位置を文書内に収める。
+    /// 編集の後に、同じ文書を表示するすべてのビューの位置を文書内に収める。アクティブでない
+    /// ビューは、編集前と同じ文字と行を指すように移す（ADR-0021）。
     fn sync_views(&mut self, document: DocumentId) {
-        let Some(entry) = self.documents.get(&document) else {
+        let Some(entry) = self.documents.get_mut(&document) else {
             return;
         };
-        let buffer = entry.document.buffer();
-        for (&id, view) in &mut self.views {
-            if view.document_id() != document {
-                continue;
-            }
-            view.clamp_scroll(buffer.line_count());
-            // アクティブなビューのカーソルは、編集処理が決めた位置を使う。
-            if id == self.active_view {
-                continue;
-            }
-            view.clear_composition();
-            let selection = view.selection();
-            view.set_selection(Selection::new(
-                clamp_normal_cursor(buffer, selection.anchor),
-                clamp_normal_cursor(buffer, selection.head),
-            ));
+        let splices = entry.document.take_splices();
+        if splices.is_empty() {
+            return;
         }
+        let active = self.active_view_id();
+        for id in self.views_of(document) {
+            let buffer = self.documents[&document].document.buffer();
+            // アクティブなビューのカーソルは、編集処理が決めた位置を使う。
+            if id == active {
+                let line_count = buffer.line_count();
+                self.active_view_mut().clamp_scroll(line_count);
+                continue;
+            }
+            let place = |at| {
+                let at = splices.iter().fold(at, |at, splice| splice.offset(at));
+                clamp_normal_cursor(buffer, at)
+            };
+            let selection = self.views[&id].selection();
+            let selection = Selection::new(place(selection.anchor), place(selection.head));
+            self.follow_edit(id, selection, &splices);
+        }
+    }
+
+    /// アクティブでないビュー `id` のカーソルを `selection` へ移し、先頭に表示する行を `splices`
+    /// の行の増減に合わせる。
+    fn follow_edit(&mut self, id: ViewId, selection: Selection, splices: &[Splice]) {
+        let view = self.views.get_mut(&id).expect("the view exists");
+        let line_count = self.documents[&view.document_id()]
+            .document
+            .buffer()
+            .line_count();
+        view.clear_composition();
+        if view.selection() != selection {
+            view.set_goal_column(None);
+            view.set_selection(selection);
+        }
+        let old_top = view.scroll_top_line;
+        view.scroll_top_line = splices
+            .iter()
+            .fold(old_top, |top, splice| splice.top_line(top));
+        view.clamp_scroll(line_count);
+
+        // カーソルが表示範囲内の同じ位置に残る場合は、利用者が見た位置として扱う。戻ったときの
+        // 追従で、ホイールで読んでいた位置を動かさない。
+        let new_top = view.scroll_top_line;
+        let Some((line, column, width)) = view.seen_cursor else {
+            return;
+        };
+        let cursor = self.cursor_columns_of(id);
+        if (cursor.1, cursor.2) == (column, width)
+            && cursor.0 as isize - line as isize == new_top as isize - old_top as isize
+        {
+            self.views
+                .get_mut(&id)
+                .expect("the view exists")
+                .seen_cursor = Some(cursor);
+        }
+    }
+
+    fn views_of(&self, document: DocumentId) -> Vec<ViewId> {
+        self.views
+            .iter()
+            .filter(|(_, view)| view.document_id() == document)
+            .map(|(&id, _)| id)
+            .collect()
     }
 
     /// コマンドラインを閉じる。検索欄では、入力中の検索を取り消して開始前の位置へ戻る。
@@ -776,26 +835,18 @@ impl Workspace {
         self.vim.cancel_command_line();
     }
 
-    /// 開いている文書を、タブの順に重複なく並べる。
+    /// 開いている文書を、ペインとタブの順に重複なく並べる。
     fn document_ids(&self) -> Vec<DocumentId> {
         let mut ids = Vec::with_capacity(self.documents.len());
-        for view in &self.tabs {
-            let id = self.views[view].document_id();
-            if !ids.contains(&id) {
-                ids.push(id);
+        for pane in self.pane_tree.panes() {
+            for view in &self.panes[&pane].tabs {
+                let id = self.views[view].document_id();
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
             }
         }
         ids
-    }
-
-    /// `document` を表示するタブの、タブ一覧と同じ名前。1行の通知に収まるように、パスの
-    /// 全体ではなくこの名前を使う。
-    fn tab_title(&self, document: DocumentId) -> String {
-        self.tabs
-            .iter()
-            .zip(self.tab_titles())
-            .find(|(view, _)| self.views[view].document_id() == document)
-            .map_or_else(|| self.label(document), |(_, title)| title)
     }
 
     fn label(&self, document: DocumentId) -> String {

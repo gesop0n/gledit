@@ -439,9 +439,7 @@ impl LineMarks {
         }
         if let Some(edits) = history.edits_since(self.saved_node) {
             self.shown.clone_from(&self.saved);
-            for (edit, inverted) in edits {
-                shift_marks(&mut self.shown, edit, inverted);
-            }
+            shift_marks(&mut self.shown, edits);
         }
     }
 
@@ -454,36 +452,61 @@ impl LineMarks {
         }
     }
 
-    /// 本文に適用した `edit` に合わせて、印の行を動かす。`inverted` の場合は、`edit` を
-    /// 打ち消した。
-    pub(crate) fn follow_edit(&mut self, edit: &AppliedEdit, inverted: bool) {
-        shift_marks(&mut self.shown, edit, inverted);
+    /// 本文に順に適用した `edits` に合わせて、印の行を動かす。2つ目の値が `true` の編集は、
+    /// 打ち消す向きに適用した。
+    pub(crate) fn follow_edits<'a>(
+        &mut self,
+        edits: impl IntoIterator<Item = (&'a AppliedEdit, bool)>,
+    ) {
+        shift_marks(&mut self.shown, edits);
     }
 }
 
-/// `edit` の行の追加と削除に合わせて印の行を動かす。`inverted` の場合は、`edit` を打ち消す。
-fn shift_marks(marks: &mut BTreeMap<usize, DiffLineKind>, edit: &AppliedEdit, inverted: bool) {
-    let Some(LineShift {
+/// `edits` の行の追加と削除に合わせて、印の行を順に動かす。
+///
+/// 編集ごとに印を作り直すと、印の数と編集の数の積の時間がかかる。そのため、印を直前の編集の位置で
+/// 前後に分けて持ち、後ろの印は行の増減をまとめて記録する。前か後ろへ順に進む編集では、印と編集の
+/// 数の和に比例する時間で終わる。
+fn shift_marks<'a>(
+    marks: &mut BTreeMap<usize, DiffLineKind>,
+    edits: impl IntoIterator<Item = (&'a AppliedEdit, bool)>,
+) {
+    let mut shifts = edits
+        .into_iter()
+        .filter_map(|(edit, inverted)| edit.line_shift(inverted))
+        .peekable();
+    if marks.is_empty() || shifts.peek().is_none() {
+        return;
+    }
+    // どちらも末尾が直前の編集に最も近い。`below` の行は、`offset` を足すと現在の行になる。
+    let mut above: Vec<(usize, DiffLineKind)> = std::mem::take(marks).into_iter().collect();
+    let mut below: Vec<(isize, DiffLineKind)> = Vec::new();
+    let mut offset = 0;
+    for LineShift {
         first,
         removed,
         added,
-    }) = edit.line_shift(inverted)
-    else {
-        return;
-    };
-    if marks.is_empty() {
-        return;
-    }
-    *marks = std::mem::take(marks)
-        .into_iter()
-        .filter_map(|(line, kind)| {
-            if line >= first + removed {
-                Some((line - removed + added, kind))
-            } else {
-                (line < first + added).then_some((line, kind))
+    } in shifts
+    {
+        while let Some((line, kind)) = above.pop_if(|(line, _)| *line >= first) {
+            below.push((line as isize - offset, kind));
+        }
+        while let Some((line, kind)) =
+            below.pop_if(|(line, _)| ((*line + offset) as usize) < first + removed)
+        {
+            // 削除した行の印は、同じ行数を追加した範囲に収まれば残る。
+            let line = (line + offset) as usize;
+            if line < first + added {
+                above.push((line, kind));
             }
-        })
-        .collect();
+        }
+        offset += added as isize - removed as isize;
+    }
+    let below = below
+        .into_iter()
+        .rev()
+        .map(|(line, kind)| ((line + offset) as usize, kind));
+    *marks = above.into_iter().chain(below).collect();
 }
 
 #[cfg(test)]

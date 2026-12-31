@@ -1,10 +1,11 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::Workspace;
 use crate::vim::{KeyCode, KeyEvent, VimMode, VimOutcome};
-use crate::{ByteOffset, Point};
+use crate::{ByteOffset, DiffLineKind, Point, WorkspaceEffect, WorkspaceEvent};
 
 /// Feeds keys the way the GPUI adapter does: printable characters that Vim defers to the input
 /// method arrive as committed text. `\x1b` is Esc, `\n` Enter, `\t` Tab, `\x08` Backspace and
@@ -47,6 +48,35 @@ pub(super) fn run_effects(session: &mut Workspace) {
         for effect in effects {
             if let Some(event) = effect.run() {
                 session.handle_event(event);
+            }
+        }
+    }
+}
+
+/// 行の差分の取得にだけ `marks` を返して、要求がなくなるまで処理する。
+pub(super) fn run_with_line_marks(ws: &mut Workspace, marks: &BTreeMap<usize, DiffLineKind>) {
+    loop {
+        let effects = ws.take_effects();
+        if effects.is_empty() {
+            break;
+        }
+        for effect in effects {
+            let event = match effect {
+                WorkspaceEffect::LoadDocumentDiff {
+                    request,
+                    document,
+                    path,
+                    ..
+                } => Some(WorkspaceEvent::DocumentDiffLoaded {
+                    request,
+                    document,
+                    path,
+                    result: Ok(marks.clone()),
+                }),
+                effect => effect.run(),
+            };
+            if let Some(event) = event {
+                ws.handle_event(event);
             }
         }
     }

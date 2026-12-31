@@ -2,15 +2,17 @@
 //!
 //! `gofmt` がなくても実行できるように、整形結果は [`WorkspaceEvent`] として渡す。
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use super::Workspace;
-use super::editing_tests::{TempDir, open, press, type_keys};
+use super::editing_tests::{TempDir, open, press, run_with_line_marks, type_keys};
 use super::lifecycle_tests::{edit, open_all, point, read, status, text};
 use crate::effect::RequestId;
 use crate::{
-    DocumentId, DocumentRevision, Point, TaskSlot, VimMode, WorkspaceEffect, WorkspaceEvent,
-    formatter_input,
+    DiffLineKind, DocumentId, DocumentRevision, Point, TaskSlot, VimMode, WorkspaceEffect,
+    WorkspaceEvent, formatter_input,
 };
 
 #[derive(Clone, Copy)]
@@ -100,6 +102,76 @@ fn a_formatted_result_is_applied_as_one_undo_unit() {
     assert_eq!(text(&ws), "package main\nfunc main() {\nx:=1\n}");
     press(&mut ws, "\x12");
     assert_eq!(text(&ws), "package main\n\nfunc main() {\n\tx := 1\n}");
+}
+
+#[test]
+fn moved_added_and_removed_lines_are_applied_exactly_and_undone_at_once() {
+    // 整形前の本文、整形の結果、反映した本文。
+    let cases = [
+        // 行の並べ替え。
+        (
+            "import (\n\"os\"\n\"fmt\"\n)\n",
+            "import (\n\t\"fmt\"\n\t\"os\"\n)\n",
+            "import (\n\t\"fmt\"\n\t\"os\"\n)",
+        ),
+        // 空行の削除と追加、末尾への行の追加。
+        ("a\n\n\nb\nc\n", "a\nb\n\nc\nd\n", "a\nb\n\nc\nd"),
+        // CRLFのファイルは、改行コードを保つ。
+        ("x:=1\r\ny:=2\r\n", "x := 1\ny := 2\n", "x := 1\r\ny := 2"),
+    ];
+
+    for (content, formatted, expected) in cases {
+        let (_dir, _path, mut ws) = go_file(content);
+        let original = text(&ws);
+
+        format_as(&mut ws, formatted);
+        assert_eq!(text(&ws), expected, "{content:?}");
+
+        press(&mut ws, "u");
+        assert_eq!(text(&ws), original, "{content:?}");
+    }
+}
+
+#[test]
+fn line_marks_survive_formatting_that_splits_many_lines_and_its_undo_and_redo() {
+    // 行の差分の印が行ごとにある、未追跡のファイルに当たる。
+    for count in [3, 5_000] {
+        let content: String = (0..count)
+            .map(|n| format!("if a=={n} {{return}}\n"))
+            .collect();
+        let formatted: String = (0..count)
+            .map(|n| format!("if a == {n} {{\n\treturn\n}}\n"))
+            .collect();
+        let added: BTreeMap<usize, DiffLineKind> =
+            (0..count).map(|line| (line, DiffLineKind::Added)).collect();
+        let dir = TempDir::new();
+        let path = dir.file("main.go", &content);
+        let mut ws = Workspace::new();
+        ws.open_path(&path, None, None);
+        run_with_line_marks(&mut ws, &added);
+
+        let started = Instant::now();
+        format_as(&mut ws, &formatted);
+        assert_eq!(text(&ws), formatted.trim_end(), "{count}");
+        let marks = ws.document().line_diffs().clone();
+        let lines = ws.document().buffer().line_count();
+        assert!(marks.keys().all(|&line| line < lines), "{count}");
+
+        press(&mut ws, "u");
+        assert_eq!(text(&ws), content.trim_end(), "{count}");
+        assert_eq!(ws.document().line_diffs(), &added, "{count}");
+
+        press(&mut ws, "\x12");
+        assert_eq!(text(&ws), formatted.trim_end(), "{count}");
+        assert_eq!(ws.document().line_diffs(), &marks, "{count}");
+        // 編集の数の2乗の時間がかかると、devビルドではこの何倍もかかる。
+        assert!(started.elapsed() < Duration::from_secs(5), "{count}");
+
+        if count == 3 {
+            let moved: Vec<usize> = marks.into_keys().collect();
+            assert_eq!(moved, [0, 3, 6]);
+        }
+    }
 }
 
 #[test]

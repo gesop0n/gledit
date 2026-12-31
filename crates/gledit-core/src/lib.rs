@@ -18,6 +18,7 @@ pub mod jump;
 pub mod language;
 pub mod lsp;
 mod pair;
+pub mod pane;
 pub mod position;
 pub mod project;
 mod register;
@@ -66,6 +67,7 @@ pub use lsp::{
     FrameDecoder, JsonRpcError, JsonRpcId, JsonRpcMessage, LspCommand, LspEvent, LspServerId,
     LspServerKey, LspServerState, ServerGeneration, encode_frame,
 };
+pub use pane::{PaneDirection, PaneId, PaneRect, PaneTree, SplitAxis};
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
 pub use project::ProjectScope;
 pub use render::{
@@ -126,6 +128,11 @@ pub struct Document {
     line_marks: git::LineMarks,
     /// 移動履歴が指す行（ADR-0017）。
     anchors: anchor::LineAnchors,
+    /// 別のビューの位置へ、まだ反映していない置き換え（ADR-0021）。
+    splices: Vec<history::Splice>,
+    /// `splices` を記録する。取り出さない使い方では記録が増え続けるため、`Workspace` が管理する
+    /// 文書だけ有効にする。
+    track_splices: bool,
 }
 
 impl Document {
@@ -145,6 +152,8 @@ impl Document {
             syntax_tree: None,
             line_marks: git::LineMarks::default(),
             anchors: anchor::LineAnchors::default(),
+            splices: Vec::new(),
+            track_splices: false,
         }
     }
 
@@ -224,6 +233,27 @@ impl Document {
         self.revision = self.revision.next();
         self.syntax_tree = None;
         self.line_marks = git::LineMarks::default();
+        // 読み込み直した本文では、ビューの位置を行と列で戻す。
+        self.splices.clear();
+    }
+
+    /// 以後の置き換えを、別のビューへ反映するために記録する。
+    pub(crate) fn track_splices(&mut self) {
+        self.track_splices = true;
+    }
+
+    /// まだ別のビューへ反映していない置き換えを、適用した順に取り出す。
+    pub(crate) fn take_splices(&mut self) -> Vec<history::Splice> {
+        std::mem::take(&mut self.splices)
+    }
+
+    fn record_splice(&mut self, applied: &AppliedEdit, inverted: bool) {
+        if !self.track_splices {
+            return;
+        }
+        let line = self.buffer.byte_to_point(applied.range.start).line;
+        self.splices
+            .push(history::Splice::new(applied, line, inverted));
     }
 
     /// 本文の行（0始まり）ごとの `HEAD` との差分の印。保存済みの内容に対する差分で、未保存の
@@ -291,6 +321,35 @@ impl Document {
         selection_before: Selection,
         selection_after: Selection,
     ) -> AppliedEdit {
+        let applied = self.apply_without_marks(edit, selection_before, selection_after);
+        self.follow_line_marks(std::slice::from_ref(&applied));
+        applied
+    }
+
+    /// `edits` を順に [`Self::apply_edit`] と同じように適用する。
+    pub(crate) fn apply_edits(
+        &mut self,
+        edits: impl IntoIterator<Item = TextEdit>,
+        selection_before: Selection,
+        selection_after: Selection,
+    ) -> Vec<AppliedEdit> {
+        let applied: Vec<AppliedEdit> = edits
+            .into_iter()
+            .map(|edit| self.apply_without_marks(edit, selection_before, selection_after))
+            .collect();
+        self.follow_line_marks(&applied);
+        applied
+    }
+
+    /// [`Self::apply_edit`] から、行の差分の印を移す処理を除いたもの。呼び出し側は、適用した
+    /// 編集をまとめて [`Self::follow_line_marks`] に渡す。印は編集ごとに移すより、まとめて移す
+    /// 方が速い。
+    pub(crate) fn apply_without_marks(
+        &mut self,
+        edit: TextEdit,
+        selection_before: Selection,
+        selection_after: Selection,
+    ) -> AppliedEdit {
         let applied = self.replace_text(edit);
         if applied.old_text == applied.new_text {
             return applied;
@@ -298,11 +357,17 @@ impl Document {
         self.line_marks.rebase_before_edit(&self.history);
         self.anchors
             .rebase_before_edit(&self.history, self.saved_node);
-        self.line_marks.follow_edit(&applied, false);
+        self.record_splice(&applied, false);
         self.history
             .record_applied_edit(applied.clone(), selection_before, selection_after);
         self.revision = self.revision.next();
         applied
+    }
+
+    /// 適用した順に並ぶ `applied` に合わせて、行の差分の印を移す。
+    pub(crate) fn follow_line_marks(&mut self, applied: &[AppliedEdit]) {
+        self.line_marks
+            .follow_edits(applied.iter().map(|edit| (edit, false)));
     }
 
     /// Applies a batch of sequential edits as a single committed transaction.
@@ -317,11 +382,7 @@ impl Document {
             self.begin_transaction(selection_before);
         }
 
-        let mut applied_edits = Vec::new();
-        for edit in edits {
-            let applied = self.apply_edit(edit, selection_before, selection_after);
-            applied_edits.push(applied);
-        }
+        let applied_edits = self.apply_edits(edits, selection_before, selection_after);
 
         if !already_open {
             self.commit_transaction(selection_after);
@@ -335,9 +396,11 @@ impl Document {
         for edit in entry.edits.iter().rev() {
             let inverse = edit.inverse_edit();
             self.replace_text(inverse.clone());
-            self.line_marks.follow_edit(edit, true);
+            self.record_splice(edit, true);
             applied_edits.push(inverse);
         }
+        self.line_marks
+            .follow_edits(entry.edits.iter().rev().map(|edit| (edit, true)));
         self.line_marks.replay(&self.history);
         self.revision = self.revision.next();
         Some(UndoRedoOutcome {
@@ -353,9 +416,10 @@ impl Document {
         for edit in &entry.edits {
             let forward = edit.forward_edit();
             self.replace_text(forward.clone());
-            self.line_marks.follow_edit(edit, false);
+            self.record_splice(edit, false);
             applied_edits.push(forward);
         }
+        self.follow_line_marks(&entry.edits);
         self.line_marks.replay(&self.history);
         self.revision = self.revision.next();
         Some(UndoRedoOutcome {
@@ -899,6 +963,18 @@ mod tests {
         assert!(!doc.is_dirty());
         assert!(!doc.history().can_undo());
         assert_ne!(doc.current_history_node(), node);
+    }
+
+    #[test]
+    fn a_document_used_on_its_own_does_not_accumulate_view_updates() {
+        let mut doc = Document::from_text(DocumentId(1), "a");
+        let sel = Selection::cursor(ByteOffset(0));
+
+        doc.apply_edit(TextEdit::insert(ByteOffset(0), "b\n"), sel, sel);
+        doc.undo();
+        doc.redo();
+
+        assert!(doc.take_splices().is_empty());
     }
 
     #[test]

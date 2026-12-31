@@ -7,6 +7,7 @@ use super::{Workspace, absolute};
 use crate::effect::{LoadResult, RequestId, WorkspaceEffect};
 use crate::file_io::{FileFingerprint, FileFormat, FileIoError, FileMeta};
 use crate::jump::{JumpDirection, JumpEntry, TargetPosition};
+use crate::pane::PaneId;
 use crate::selection::Selection;
 use crate::vim::VimMode;
 use crate::{DocumentId, DocumentRevision, ViewId};
@@ -26,10 +27,19 @@ pub(super) struct PendingOpen {
     /// ファイルがなければ、新しいファイルとして開かずに知らせる。
     must_exist: bool,
     kind: OpenKind,
+    /// 要求したペイン。
+    pane: PaneId,
+    /// 分割したペインが、読み込みを待つ間だけ仮に表示しているビュー。
+    placeholder: Option<ViewId>,
 }
 
 impl PendingOpen {
-    fn new(request: RequestId, path: PathBuf, position: Option<TargetPosition>) -> Self {
+    fn new(
+        request: RequestId,
+        path: PathBuf,
+        position: Option<TargetPosition>,
+        pane: PaneId,
+    ) -> Self {
         Self {
             request,
             path,
@@ -39,6 +49,8 @@ impl PendingOpen {
             waiting: false,
             must_exist: false,
             kind: OpenKind::Normal,
+            pane,
+            placeholder: None,
         }
     }
 }
@@ -59,6 +71,7 @@ enum OpenKind {
 /// 再読み込みで行が増えていることがあるため、読み込み直した本文へ移り直す。
 #[derive(Debug)]
 pub(super) struct PendingGoto {
+    pane: PaneId,
     view: ViewId,
     position: TargetPosition,
     /// 移った直後の状態。利用者が移動や編集をしていれば、移り直さない。
@@ -135,7 +148,7 @@ impl Workspace {
         let request = self.alloc_request_id();
         self.pending_open = Some(PendingOpen {
             discard,
-            ..PendingOpen::new(request, path, position)
+            ..PendingOpen::new(request, path, position, self.active_pane)
         });
         self.request_load();
     }
@@ -151,9 +164,38 @@ impl Workspace {
         let request = self.alloc_request_id();
         self.pending_open = Some(PendingOpen {
             kind: OpenKind::History { entry, direction },
-            ..PendingOpen::new(request, path, Some(position))
+            ..PendingOpen::new(request, path, Some(position), self.active_pane)
         });
         self.request_load();
+    }
+
+    /// 分割したペインで `path` を開く。`placeholder` は、分割元と同じ文書を表示している仮の
+    /// ビュー。
+    pub(super) fn open_in_split(&mut self, path: &Path, placeholder: ViewId) {
+        let path = self.resolve_path(path);
+        let current = self.view().document_id();
+        let Some(document) = self.find_document(&path) else {
+            self.open_resolved(path, None, None);
+            if let Some(open) = &mut self.pending_open {
+                open.placeholder = Some(placeholder);
+            }
+            return;
+        };
+        self.pending_open = None;
+        if document != current {
+            let from = self.current_place();
+            let view = self.view_of(document).expect("a document has a view");
+            let view = self.copy_view(view);
+            self.replace_tab(self.active_pane, placeholder, view);
+            self.record_jump(from);
+        }
+        self.check_document(document);
+        self.show_disk_guidance();
+    }
+
+    /// 閉じる `pane` で要求した読み込みは、表示する先がなくなるため捨てる。
+    pub(super) fn drop_pending_open(&mut self, pane: PaneId) {
+        self.pending_open.take_if(|open| open.pane == pane);
     }
 
     /// 読み込みを待っている移動履歴の開き直しを取り消す。
@@ -198,7 +240,8 @@ impl Workspace {
         let entry = self.active_entry();
         let waiting = entry.check.is_some() || entry.pending_check || entry.reload.is_some();
         self.pending_goto = position.filter(|_| waiting).map(|position| PendingGoto {
-            view: self.active_view,
+            pane: self.active_pane,
+            view: self.active_view_id(),
             position,
             selection: self.view().selection(),
             revision: self.document().revision(),
@@ -214,7 +257,8 @@ impl Workspace {
                 .get(&goto.view)
                 .is_some_and(|view| view.document_id() == document)
         })?;
-        let untouched = goto.view == self.active_view
+        let untouched = goto.pane == self.active_pane
+            && goto.view == self.active_view_id()
             && self.view().selection() == goto.selection
             && self.document().revision() == goto.revision;
         untouched.then_some(goto)
@@ -273,8 +317,10 @@ impl Workspace {
             return;
         };
         // 切り替えると入力途中のキー列は破棄され、残りのキーが別の文書を操作する。ピッカーや
-        // Gitビューを開いている間も、背後の表示は切り替えない。
+        // Gitビューを開いている間も、背後の表示は切り替えない。要求したペインから移っていれば、
+        // そのペインの後ろのタブで開く。
         let take_focus = !open.interrupted
+            && open.pane == self.active_pane
             && self.overlay().is_none()
             && !self.is_git_view_open()
             && self.vim.mode() == VimMode::Normal
@@ -339,8 +385,8 @@ impl Workspace {
                 self.status_message = new_file;
             }
             let present = |ws: &mut Self| {
-                ws.present_new_document(&text, file);
-                ws.jump_to(ws.active_view, open.position);
+                ws.present_new_document(&text, file, open.placeholder);
+                ws.jump_to(ws.active_view_id(), open.position);
             };
             match open.kind {
                 OpenKind::History { entry, .. } => {
@@ -349,30 +395,61 @@ impl Workspace {
                 }
                 OpenKind::Normal => self.record_jump_by(present),
             }
+        } else if let Some(placeholder) = self.hidden_placeholder(&open) {
+            if new_file.is_some() {
+                self.status_message = new_file;
+            }
+            let view = self.insert_loaded(&text, file);
+            self.replace_tab(open.pane, placeholder, view);
+            self.jump_to(view, open.position);
         } else {
             let opened = new_file.unwrap_or_else(|| file.path.display().to_string());
-            let view = self.open_in_background(&text, file);
+            let view = self.insert_loaded(&text, file);
+            self.add_tab(open.pane, view);
             self.jump_to(view, open.position);
             self.status_message = Some(format!("{opened} opened in a background tab"));
         }
         self.refresh_git_view();
     }
 
+    /// 要求したペインが表示されておらず、置き換えられる仮のビューだけを持つ場合の、そのビュー。
+    /// 利用者はこのペインに開くことを指示したため、後ろのタブにせず置き換える。
+    fn hidden_placeholder(&self, open: &PendingOpen) -> Option<ViewId> {
+        self.replaceable_placeholder(open.pane, open.placeholder)
+            .filter(|_| open.pane != self.active_pane)
+    }
+
+    /// `pane` のタブが仮のビュー `placeholder` だけで、破棄しても内容を失わない場合の、その
+    /// ビュー。読み込みを待つ間に分割元のビューが閉じられることがあるため、置き換える直前に呼ぶ。
+    pub(super) fn replaceable_placeholder(
+        &self,
+        pane: PaneId,
+        placeholder: Option<ViewId>,
+    ) -> Option<ViewId> {
+        let tabs = self.pane_tabs(pane)?;
+        placeholder.filter(|&view| tabs == [view] && self.loss_by_closing(view).is_none())
+    }
+
     /// 読み込んだファイルを、すでに文書が開いていた場合の処理。
     fn show_already_open(&mut self, document: DocumentId, open: &PendingOpen, take_focus: bool) {
         let active = self.view().document_id() == document;
         if !take_focus {
-            if !active {
-                if let Some(view) = self.view_of(document) {
-                    self.jump_to(view, open.position);
-                }
-                let message = format!("{} is already open in another tab", self.label(document));
-                self.status_message = Some(message);
+            if !(active && open.pane == self.active_pane) {
+                self.add_to_pane_behind(document, open);
             }
             return;
         }
         let from = self.current_place();
-        self.show_document(document, open.position);
+        match self.replaceable_placeholder(open.pane, open.placeholder) {
+            Some(placeholder) if !active => {
+                self.leave_active_view();
+                let view = self.view_of(document).expect("a document has a view");
+                let view = self.copy_view(view);
+                self.replace_tab(open.pane, placeholder, view);
+                self.jump_to(view, open.position);
+            }
+            _ => self.show_document(document, open.position),
+        }
         let origin = self.record_jump(from);
         if active {
             match open.discard {
@@ -385,6 +462,33 @@ impl Workspace {
             }
         }
         self.hold_goto(open.position, origin);
+    }
+
+    /// 要求したペインの表示を切り替えずに、開いている `document` のタブを用意する。
+    fn add_to_pane_behind(&mut self, document: DocumentId, open: &PendingOpen) {
+        let Some(tabs) = self.pane_tabs(open.pane) else {
+            return;
+        };
+        let existing = tabs
+            .iter()
+            .copied()
+            .find(|view| self.views[view].document_id() == document);
+        let label = self.label(document);
+        let view = if let Some(view) = existing {
+            self.status_message = Some(format!("{label} is already open in another tab"));
+            view
+        } else {
+            let source = self.view_of(document).expect("a document has a view");
+            let view = self.copy_view(source);
+            if let Some(placeholder) = self.hidden_placeholder(open) {
+                self.replace_tab(open.pane, placeholder, view);
+            } else {
+                self.add_tab(open.pane, view);
+                self.status_message = Some(format!("{label} opened in a background tab"));
+            }
+            view
+        };
+        self.jump_to(view, open.position);
     }
 
     pub(super) fn resolve_path(&self, path: &Path) -> PathBuf {

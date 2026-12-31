@@ -103,7 +103,7 @@ pub(crate) enum JumpDirection {
     Newer,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Slot {
     /// 件を追加や削除で位置がずれても指せる番号。
     id: u64,
@@ -111,7 +111,7 @@ struct Slot {
 }
 
 /// 1つのペインの移動履歴。
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct JumpList {
     /// 古い順。
     slots: Vec<Slot>,

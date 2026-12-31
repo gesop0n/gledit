@@ -579,7 +579,7 @@ impl Workspace {
             return;
         }
         let items = self
-            .tabs
+            .tabs()
             .iter()
             .map(|&view| {
                 let entry = &self.documents[&self.views[&view].document_id()];
@@ -590,7 +590,7 @@ impl Workspace {
                 (label, Target::Tab(view))
             })
             .collect();
-        let active = Target::Tab(self.active_view);
+        let active = Target::Tab(self.active_view_id());
         if let Some(picker) = &mut self.picker {
             picker.replace_items(items, Some(active));
         }

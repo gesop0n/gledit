@@ -983,3 +983,27 @@ fn the_source_of_a_copy_is_not_compared_with_the_copy() {
         )]
     );
 }
+
+#[test]
+fn the_git_view_covers_all_panes_and_opens_files_in_the_active_one() {
+    let repo = Repo::new(" M a.txt\0");
+    let mut ws = repo.workspace();
+    repo.keys(&mut ws, ":vsp\n");
+    let panes = ws.pane_tree().panes();
+    let active = ws.active_pane();
+
+    repo.keys(&mut ws, " gq");
+    assert_eq!(ws.active_focus(), EDITOR);
+    assert_eq!(ws.active_pane(), active);
+    assert_eq!(ws.pane_tree().panes(), panes);
+
+    repo.keys(&mut ws, " g\n");
+
+    assert_eq!(ws.active_focus(), EDITOR);
+    assert_eq!(ws.active_pane(), active);
+    assert_eq!(active_title(&ws), "a.txt");
+    assert_eq!(
+        ws.pane_tab_summaries(panes[1]).unwrap()[0].title,
+        "[No Name]"
+    );
+}
