@@ -33,3 +33,5 @@ Gleditの設計判断を記録するディレクトリである。
 | [0018](./0018-user-config-and-language-settings.md) | XDG準拠のTOMLユーザー設定・フォールバック警告・言語設定の統一解決を採用する | 採用 | 2026-12-31 |
 | [0019](./0019-project-grep-picker.md) | ignore走査と純Rustスマートケース照合による非同期プロジェクトGrepピッカーを採用する | 採用 | 2026-12-31 |
 | [0020](./0020-lsp-process-and-jsonrpc-transport.md) | 純同期LSP状態機械とUI常駐プロセス管理による双方向JSON-RPC基盤を採用する | 採用 | 2026-12-31 |
+| [0021](./0021-pane-tree-and-split-lifecycle.md) | 二分木PaneTree・ペイン単位のタブと移動履歴・3段階終了操作を採用する | 採用 | 2027-01-01 |
+| [0022](./0022-lsp-document-sync-and-reconnection.md) | サーバー能力に応じたインクリメンタルLSP文書同期・デバウンス送信・Ready時再同期を採用する | 採用 | 2027-01-01 |
