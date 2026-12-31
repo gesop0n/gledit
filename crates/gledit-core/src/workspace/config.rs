@@ -156,7 +156,7 @@ impl Workspace {
             let view = self.views.get_mut(&id).expect("the view exists");
             // 縦の移動で保つ表示列がずれ、行の幅も変わる。
             view.set_goal_column(None);
-            view.seen_revision = None;
+            view.clamped_for = None;
             if shown.contains(&id) {
                 view.seen_cursor = None;
             } else if view.seen_cursor == Some(cursor) {
@@ -206,7 +206,7 @@ impl Workspace {
     /// 表示に戻ったときに反映する。
     pub fn refit_views(&mut self) {
         for view in self.views.values_mut() {
-            view.seen_revision = None;
+            view.clamped_for = None;
         }
         for id in std::mem::take(&mut self.settings.shown_cursors) {
             if let Some(view) = self.views.get_mut(&id) {

@@ -508,11 +508,13 @@ pub struct EditorView {
     /// 利用者が最後に見たカーソルの `(行, 表示列, 表示列数)`。現在の位置と違う場合と `None` の
     /// 場合は、次の追従でカーソルを表示範囲に入れる。
     seen_cursor: Option<(usize, usize, usize)>,
-    /// 最後に追従したときの表示範囲の `(行数, 表示列数)`。追従していない場合は `None`。
+    /// 最後に追従したときの表示範囲の `(行数, 表示列数)`。追従していない場合と、表示していない
+    /// 間にホイールで動かした場合は `None`。
     seen_viewport: Option<(usize, usize)>,
-    /// 横スクロール位置が内容の幅に収まることを確かめた時点の、文書のバージョン。まだ確かめて
-    /// いない場合と、表示の寸法が変わった場合は `None`。
-    seen_revision: Option<DocumentRevision>,
+    /// 横スクロール位置が内容の幅に収まることを確かめた時点の、文書のバージョンと表示範囲の
+    /// `(行数, 表示列数)`。まだ確かめていない場合と、タブ幅か文字の大きさが変わった場合は
+    /// `None`。
+    clamped_for: Option<(DocumentRevision, usize, usize)>,
 }
 
 impl EditorView {
@@ -527,7 +529,7 @@ impl EditorView {
             scroll_left_column: DisplayColumn::ZERO,
             seen_cursor: None,
             seen_viewport: None,
-            seen_revision: None,
+            clamped_for: None,
         }
     }
 

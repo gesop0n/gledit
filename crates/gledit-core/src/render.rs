@@ -95,6 +95,7 @@ pub struct CursorDraw {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisibleLine {
     pub line_index: usize,
+    /// キー入力を受け取るビューの、カーソルのある行。
     pub is_current_line: bool,
     /// IMEの変換中の文字列を差し込み、タブを展開した行。
     pub display: DisplayLine,

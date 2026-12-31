@@ -71,6 +71,8 @@ struct Origin {
     scroll_top_line: usize,
     scroll_left_column: DisplayColumn,
     seen_cursor: Option<(usize, usize, usize)>,
+    /// 検索中に表示範囲が縮んだことを、戻した後の追従で判定するために残す。
+    seen_viewport: Option<(usize, usize)>,
 }
 
 #[derive(Debug)]
@@ -143,6 +145,7 @@ impl Workspace {
             scroll_top_line: view.scroll_top_line,
             scroll_left_column: view.scroll_left_column,
             seen_cursor: view.seen_cursor,
+            seen_viewport: view.seen_viewport,
         };
         self.search.input = Some(SearchInput {
             direction,
@@ -554,6 +557,7 @@ impl Workspace {
         view.clamp_scroll(buffer.line_count());
         view.scroll_left_column = origin.scroll_left_column;
         view.seen_cursor = origin.seen_cursor;
+        view.seen_viewport = origin.seen_viewport;
     }
 
     /// 保存の失敗の表示は、後から届く検索の結果で置き換えない。

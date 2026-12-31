@@ -43,6 +43,23 @@ fn active(ws: &Workspace) -> Vec<(usize, Range<usize>)> {
 }
 
 #[test]
+fn cancelling_a_search_shows_the_cursor_in_a_window_that_shrank_while_searching() {
+    let text = (1..=60).map(|n| format!("line {n}\n")).collect::<String>();
+    let mut ws = session(&text, "25G");
+    ws.follow_cursor(30, 80);
+    press(&mut ws, "/");
+    ws.follow_cursor(30, 80);
+    ws.follow_cursor(10, 80);
+
+    press(&mut ws, "\x1b");
+    ws.follow_cursor(10, 80);
+
+    assert_eq!(cursor(&ws), (24, 0));
+    let top = ws.view().scroll_top_line();
+    assert!((top..top + 10).contains(&24), "{top}");
+}
+
+#[test]
 fn typing_a_search_previews_the_next_match_and_enter_keeps_it_highlighted() {
     let mut ws = session("ab abc\nabd abc", "");
 

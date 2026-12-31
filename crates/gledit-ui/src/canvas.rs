@@ -1,4 +1,4 @@
-//! 本文とガターの描画（ADR-0012）。
+//! ペインごとの本文、ガター、タブ一覧の描画（ADR-0012、ADR-0023）。
 
 use std::ops::Range;
 
@@ -7,32 +7,162 @@ use gledit_core::{
     VisibleLine,
 };
 use gpui::{
-    App, Bounds, ContentMask, Element, ElementId, ElementInputHandler, Entity, GlobalElementId,
-    Hsla, LayoutId, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextRun,
-    UnderlineStyle, Window, fill, point, px, size, underline_y_offset,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, ElementInputHandler,
+    Entity, GlobalElementId, Hsla, IntoElement, LayoutId, PaintQuad, Pixels, Point, ShapedLine,
+    SharedString, Style, Styled, TextRun, UnderlineStyle, Window, fill, point, px, size,
+    underline_y_offset,
 };
 
 use crate::GleditAppView;
 use crate::layout::{
-    DELETED_MARKER_WIDTH_PX, DIFF_STRIP_WIDTH_PX, EditorLayout, GUTTER_PADDING_RIGHT_PX,
+    DELETED_MARKER_WIDTH_PX, DIFF_STRIP_WIDTH_PX, EditorLayout, GUTTER_PADDING_RIGHT_PX, PaneArea,
     RenderedLine, TEXT_PADDING_LEFT_PX, gutter_width,
 };
+use crate::pane_layout::{PaneFrame, TAB_BAR_HEIGHT_PX, below_tab_bar, pane_frames};
 use crate::theme::Theme;
+
+/// アクティブペインのタブ一覧の上端に引く線の太さ。
+pub const ACCENT_HEIGHT_PX: f32 = 2.0;
 
 pub struct EditorCanvasElement {
     pub view: Entity<GleditAppView>,
 }
 
-/// 塗る順に分けた、1フレーム分の描画内容。
+/// 1フレーム分の描画内容。
 #[derive(Default)]
 pub struct CanvasPrepaint {
-    lines: Vec<RenderedLine>,
+    panes: Vec<PanePrepaint>,
+}
+
+/// 1つのペインの、塗る順に分けた描画内容。
+struct PanePrepaint {
+    area: PaneArea,
+    dividers: Vec<Bounds<Pixels>>,
     diff_markers: Vec<PaintQuad>,
     line_numbers: Vec<(Point<Pixels>, ShapedLine)>,
     backgrounds: Vec<PaintQuad>,
     glyphs: Vec<(Point<Pixels>, ShapedLine)>,
     underlines: Vec<(Point<Pixels>, Pixels, UnderlineStyle)>,
     cursor: Option<PaintQuad>,
+    tab_bar: Option<AnyElement>,
+    /// アクティブペインを示す線。分割していない場合は引かない。
+    accent: Option<Bounds<Pixels>>,
+}
+
+impl GleditAppView {
+    /// `frame` のペインの描画内容を作る。
+    fn prepaint_pane(
+        &self,
+        frame: PaneFrame,
+        focused: bool,
+        window: &Window,
+    ) -> Option<PanePrepaint> {
+        let workspace = &self.workspace;
+        let layout = &self.layout;
+        let theme = &self.theme;
+        let view_id = workspace.pane_active_view(frame.pane)?;
+        let editor_view = workspace.view_by_id(view_id)?;
+        let document = workspace.document_by_id(editor_view.document_id())?;
+        let line_count = document.buffer().line_count();
+        let scroll_top = editor_view
+            .scroll_top_line()
+            .min(line_count.saturating_sub(1));
+        let scroll_left = editor_view.scroll_left_column().0;
+
+        let shows_tab_bar = self.shows_tab_bar(frame.pane);
+        let viewport = below_tab_bar(frame.bounds, shows_tab_bar);
+        let row_count = layout.visible_line_capacity(viewport.size.height) + 1;
+        let body = layout.body_bounds(viewport, line_count);
+        let text_x = layout.text_origin_x(body.left(), scroll_left);
+        // 左の余白に出る列と、右端で欠ける列も描画する。ウィンドウを広げた直後も右端まで
+        // 描画するため、前のフレームではなく今の幅から求める。
+        let padding_columns = (TEXT_PADDING_LEFT_PX / layout.cell_width).ceil() as usize;
+        let body_columns = (f32::from(body.size.width) / layout.cell_width).ceil() as usize;
+        let columns =
+            scroll_left.saturating_sub(padding_columns + 1)..scroll_left + body_columns + 1;
+        let painter = LinePainter {
+            layout,
+            theme,
+            body,
+            columns,
+        };
+        let number_right = viewport.left() + px(gutter_width(line_count, layout.cell_width))
+            - px(GUTTER_PADDING_RIGHT_PX);
+
+        let tab_bar = shows_tab_bar
+            .then(|| workspace.pane_tab_summaries(frame.pane))
+            .flatten()
+            .map(|tabs| {
+                self.tab_bar(tabs)
+                    .w(frame.bounds.size.width)
+                    .into_any_element()
+            });
+        let accent = (frame.pane == workspace.active_pane()
+            && workspace.pane_tree().panes().len() > 1)
+            .then(|| {
+                Bounds::new(
+                    frame.bounds.origin,
+                    size(frame.bounds.size.width, px(ACCENT_HEIGHT_PX)),
+                )
+            });
+
+        let mut prepaint = PanePrepaint {
+            area: PaneArea {
+                pane: frame.pane,
+                bounds: frame.bounds,
+                viewport,
+                body,
+                lines: Vec::new(),
+            },
+            dividers: frame.dividers,
+            diff_markers: Vec::new(),
+            line_numbers: Vec::new(),
+            backgrounds: Vec::new(),
+            glyphs: Vec::new(),
+            underlines: Vec::new(),
+            cursor: None,
+            tab_bar,
+            accent,
+        };
+        for (row, mut line) in workspace
+            .visible_lines_for_view(view_id, scroll_top..scroll_top.saturating_add(row_count))
+            .into_iter()
+            .enumerate()
+        {
+            // フォーカスがない間はカーソルを描かないため、下の文字の色も変えない。
+            if !focused {
+                line.cursor = None;
+            }
+            let origin = point(text_x, viewport.top() + layout.line_height() * row);
+
+            if let Some(kind) = line.line_diff {
+                prepaint
+                    .diff_markers
+                    .push(painter.diff_marker(kind, point(viewport.left(), origin.y)));
+            }
+
+            let number_color = theme.color(if line.is_current_line {
+                ThemeColor::ActiveLineNumber
+            } else {
+                ThemeColor::GutterForeground
+            });
+            let number = painter.shape(
+                (line.line_index + 1).to_string(),
+                Hsla::from(number_color),
+                window,
+            );
+            let number_origin = point(number_right - number.width, origin.y);
+
+            painter.push_line(&line, origin, &number, &mut prepaint, window);
+            prepaint.line_numbers.push((number_origin, number));
+            prepaint.area.lines.push(RenderedLine {
+                line_index: line.line_index,
+                text_origin: origin,
+                display: line.display,
+            });
+        }
+        Some(prepaint)
+    }
 }
 
 impl Element for EditorCanvasElement {
@@ -69,75 +199,28 @@ impl Element for EditorCanvasElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        // 分割やウィンドウの大きさの変更の直後も、このフレームからカーソルを表示範囲に入れる。
+        self.view.update(cx, |view, _| {
+            view.layout.editor_area = Some(bounds);
+            view.sync_scroll();
+        });
         let view = self.view.read(cx);
-        // フォーカスがない間はカーソルを描かないため、下の文字の色も変えない。
         let focused = view.focus_handle.is_focused(window);
-        let workspace = &view.workspace;
-        let layout = &view.layout;
-        let theme = &view.theme;
-        let line_count = workspace.document().buffer().line_count();
-        let scroll_top = workspace
-            .view()
-            .scroll_top_line()
-            .min(line_count.saturating_sub(1));
-        let scroll_left = workspace.view().scroll_left_column().0;
-        let row_count = layout.visible_line_capacity(bounds.size.height) + 1;
-
-        let body = layout.body_bounds(bounds, line_count);
-        let text_x = layout.text_origin_x(body.left(), scroll_left);
-        // 左の余白に出る列と、右端で欠ける列も描画する。ウィンドウを広げた直後も右端まで
-        // 描画するため、前のフレームではなく今の幅から求める。
-        let padding_columns = (TEXT_PADDING_LEFT_PX / layout.cell_width).ceil() as usize;
-        let body_columns = (f32::from(body.size.width) / layout.cell_width).ceil() as usize;
-        let columns =
-            scroll_left.saturating_sub(padding_columns + 1)..scroll_left + body_columns + 1;
-        let painter = LinePainter {
-            layout,
-            theme,
-            body,
-            columns,
-        };
-        let number_right = bounds.left() + px(gutter_width(line_count, layout.cell_width))
-            - px(GUTTER_PADDING_RIGHT_PX);
-
-        let mut prepaint = CanvasPrepaint::default();
-        for (row, mut line) in workspace
-            .visible_lines(scroll_top..scroll_top.saturating_add(row_count))
+        let mut panes: Vec<PanePrepaint> = pane_frames(bounds, view.workspace.pane_tree())
             .into_iter()
-            .enumerate()
-        {
-            if !focused {
-                line.cursor = None;
+            .filter_map(|frame| view.prepaint_pane(frame, focused, window))
+            .collect();
+        // 要素の配置はビューを借りたままではできないため、描画内容を作った後で行う。
+        for pane in &mut panes {
+            if let Some(tab_bar) = &mut pane.tab_bar {
+                let available = size(
+                    AvailableSpace::Definite(pane.area.bounds.size.width),
+                    AvailableSpace::Definite(px(TAB_BAR_HEIGHT_PX)),
+                );
+                tab_bar.prepaint_as_root(pane.area.bounds.origin, available, window, cx);
             }
-            let origin = point(text_x, bounds.top() + layout.line_height() * row);
-
-            if let Some(kind) = line.line_diff {
-                prepaint
-                    .diff_markers
-                    .push(painter.diff_marker(kind, point(bounds.left(), origin.y)));
-            }
-
-            let number_color = theme.color(if line.is_current_line {
-                ThemeColor::ActiveLineNumber
-            } else {
-                ThemeColor::GutterForeground
-            });
-            let number = painter.shape(
-                (line.line_index + 1).to_string(),
-                Hsla::from(number_color),
-                window,
-            );
-            let number_origin = point(number_right - number.width, origin.y);
-
-            painter.push_line(&line, origin, &number, &mut prepaint, window);
-            prepaint.line_numbers.push((number_origin, number));
-            prepaint.lines.push(RenderedLine {
-                line_index: line.line_index,
-                text_origin: origin,
-                display: line.display,
-            });
         }
-        prepaint
+        CanvasPrepaint { panes }
     }
 
     fn paint(
@@ -156,51 +239,70 @@ impl Element for EditorCanvasElement {
             ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
-        let (body, line_height, gutter_background) = {
+        let (line_height, gutter_background, divider_color, accent_color) = {
             let view = self.view.read(cx);
-            let line_count = view.workspace.document().buffer().line_count();
             (
-                view.layout.body_bounds(bounds, line_count),
                 view.layout.line_height(),
                 view.theme.color(ThemeColor::GutterBackground),
+                view.theme.color(ThemeColor::PanelBorder),
+                view.theme.color(ThemeColor::CursorBar),
             )
         };
 
-        // 本文の背景はルートの要素が塗る。重ねて塗ると、透過する色が濃くなる。
-        window.paint_quad(fill(
-            Bounds::new(
-                bounds.origin,
-                size(body.left() - bounds.left(), bounds.size.height),
-            ),
-            gutter_background,
-        ));
-        for quad in prepaint.diff_markers.drain(..) {
-            window.paint_quad(quad);
-        }
-        for (origin, number) in &prepaint.line_numbers {
-            paint_text(number, *origin, line_height, window, cx);
+        let mut areas = Vec::new();
+        for mut pane in prepaint.panes.drain(..) {
+            for divider in &pane.dividers {
+                window.paint_quad(fill(*divider, divider_color));
+            }
+            let mask = ContentMask {
+                bounds: pane.area.bounds,
+            };
+            window.with_content_mask(Some(mask), |window| {
+                let (viewport, body) = (pane.area.viewport, pane.area.body);
+                // 本文の背景はルートの要素が塗る。重ねて塗ると、透過する色が濃くなる。
+                window.paint_quad(fill(
+                    Bounds::new(
+                        viewport.origin,
+                        size(body.left() - viewport.left(), viewport.size.height),
+                    ),
+                    gutter_background,
+                ));
+                for quad in pane.diff_markers.drain(..) {
+                    window.paint_quad(quad);
+                }
+                for (origin, number) in &pane.line_numbers {
+                    paint_text(number, *origin, line_height, window, cx);
+                }
+
+                // 横スクロールした本文がガターに重ならないように、本文の領域で切り抜く。
+                window.with_content_mask(Some(ContentMask { bounds: body }), |window| {
+                    for quad in pane.backgrounds.drain(..) {
+                        window.paint_quad(quad);
+                    }
+                    for (origin, glyphs) in &pane.glyphs {
+                        paint_text(glyphs, *origin, line_height, window, cx);
+                    }
+                    for (origin, width, style) in &pane.underlines {
+                        window.paint_underline(*origin, *width, style);
+                    }
+                    if let Some(cursor) = pane.cursor.take() {
+                        window.paint_quad(cursor);
+                    }
+                });
+
+                if let Some(tab_bar) = &mut pane.tab_bar {
+                    tab_bar.paint(window, cx);
+                }
+                if let Some(accent) = pane.accent {
+                    window.paint_quad(fill(accent, accent_color));
+                }
+            });
+            areas.push(pane.area);
         }
 
-        // 横スクロールした本文がガターに重ならないように、本文の領域で切り抜く。
-        window.with_content_mask(Some(ContentMask { bounds: body }), |window| {
-            for quad in prepaint.backgrounds.drain(..) {
-                window.paint_quad(quad);
-            }
-            for (origin, glyphs) in &prepaint.glyphs {
-                paint_text(glyphs, *origin, line_height, window, cx);
-            }
-            for (origin, width, style) in &prepaint.underlines {
-                window.paint_underline(*origin, *width, style);
-            }
-            if let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(cursor);
-            }
-        });
-
-        let rendered_lines = std::mem::take(&mut prepaint.lines);
         self.view.update(cx, |view, _| {
             view.layout.last_viewport_bounds = Some(bounds);
-            view.layout.visible_lines = rendered_lines;
+            view.layout.set_panes(areas);
             // Commandモードではステータスバーが、ピッカーを開いている間はピッカーが、
             // この要素の後に描画して設定し直す。
             view.layout.command_line = None;
@@ -271,7 +373,7 @@ impl LinePainter<'_> {
         line: &VisibleLine,
         origin: Point<Pixels>,
         metrics: &ShapedLine,
-        prepaint: &mut CanvasPrepaint,
+        prepaint: &mut PanePrepaint,
         window: &Window,
     ) {
         let line_height = self.layout.line_height();

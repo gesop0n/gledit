@@ -134,13 +134,14 @@ impl Workspace {
         let source = self.active_pane;
         let original = self.active_view_id();
         let view = self.copy_view(original);
-        // 追従済みの状態も引き継ぎ、ホイールで読んでいた位置を追従で失わないようにする。ファイルを
+        // 追従済みの状態も引き継ぎ、ホイールで読んでいた位置を追従で失わないようにする。表示範囲
+        // の大きさも引き継ぐため、分割で狭くなった範囲の外へ出るカーソルには追従する。ファイルを
         // 開くときの複製には引き継がず、カーソルの位置を表示する。
-        let seen_cursor = self.views[&original].seen_cursor;
-        self.views
-            .get_mut(&view)
-            .expect("the view exists")
-            .seen_cursor = seen_cursor;
+        let source_view = &self.views[&original];
+        let (seen_cursor, seen_viewport) = (source_view.seen_cursor, source_view.seen_viewport);
+        let copied = self.views.get_mut(&view).expect("the view exists");
+        copied.seen_cursor = seen_cursor;
+        copied.seen_viewport = seen_viewport;
         // Vimと同じく、分割元の移動履歴を引き継ぐ。
         let jumps = self.panes[&source].jumps.clone();
         let pane = PaneId(self.next_pane_id);

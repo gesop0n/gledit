@@ -10,6 +10,7 @@ mod git_view;
 mod layout;
 mod lsp;
 mod open_request;
+mod pane_layout;
 mod picker;
 mod theme;
 
@@ -20,30 +21,30 @@ use std::time::Duration;
 
 use gledit_core::{
     CommandLineKind, CursorStyle, DEFAULT_FONT_FAMILY, KeyCode, KeyEvent, KeyModifiers,
-    LaunchTarget, LspEvent, Overlay, ProjectScope, RequestId, SearchDirection, TaskSlot,
-    TextStyleKind, ThemeColor, ThemeConfig, VimMode, VimOutcome, Workspace, WorkspaceEffect,
-    WorkspaceEvent, formatter_input, parse_launch_args,
+    LaunchTarget, LspEvent, Overlay, PaneId, ProjectScope, RequestId, SearchDirection, TabSummary,
+    TaskSlot, TextStyleKind, ThemeColor, ThemeConfig, VimMode, VimOutcome, Workspace,
+    WorkspaceEffect, WorkspaceEvent, formatter_input, parse_launch_args,
 };
 use gpui::{
-    AnyElement, App, AsyncApp, Bounds, Canvas, ClipboardItem, Context, Entity, EntityInputHandler,
-    FocusHandle, Focusable, Font, Hsla, KeyBinding, KeyDownEvent, Pixels, QuitMode, ScrollEvent,
-    ShapedLine, SharedString, Subscription, Task, TextRun, UTF16Selection, UnderlineStyle, Window,
-    WindowBounds, WindowHandle, WindowOptions, actions, canvas, div, fill, point, prelude::*, px,
-    size,
+    AnyElement, App, AsyncApp, Bounds, Canvas, ClipboardItem, Context, Div, Entity,
+    EntityInputHandler, FocusHandle, Focusable, Font, Hsla, KeyBinding, KeyDownEvent, Pixels,
+    QuitMode, ScrollEvent, ShapedLine, SharedString, Subscription, Task, TextRun, UTF16Selection,
+    UnderlineStyle, Window, WindowBounds, WindowHandle, WindowOptions, actions, canvas, div, fill,
+    point, prelude::*, px, size,
 };
 use gpui_platform::application;
 
 use crate::canvas::EditorCanvasElement;
 use crate::git_view::{GitViewElement, GitViewLayout};
-use crate::layout::{EditorLayout, InputLine};
+use crate::layout::{Capacity, DEFAULT_CAPACITY, EditorLayout, InputLine};
 use crate::lsp::LspHost;
 use crate::open_request::OpenRequest;
+use crate::pane_layout::{TAB_BAR_HEIGHT_PX, below_tab_bar, pane_frames};
 use crate::theme::Theme;
 
 // OS-level application shortcuts only (ADR-0006). All Vim grammar lives in `gledit-core`.
 actions!(gledit, [Quit, Save, CopySelection, Paste, OpenFilePicker]);
 
-const TAB_BAR_HEIGHT_PX: f32 = 24.0;
 const COMMAND_FONT_SIZE_PX: f32 = 12.0;
 const COMMAND_LINE_HEIGHT_PX: f32 = 18.0;
 /// 検索欄への入力が続く間は、絞り込みや文書内検索を始めないための待ち時間（ADR-0009）。
@@ -358,40 +359,46 @@ impl GleditAppView {
         cx.notify();
     }
 
-    /// タブが2つ以上あるときに表示するタブ一覧。
-    fn tab_bar(&self) -> Option<impl IntoElement + use<>> {
-        let tabs = self.workspace.tab_summaries();
-        (tabs.len() > 1).then(|| {
-            div()
-                .flex()
-                .h(px(TAB_BAR_HEIGHT_PX))
-                .overflow_hidden()
-                .bg(self.theme.color(ThemeColor::StatusBackground))
-                .text_xs()
-                .children(tabs.into_iter().map(|tab| {
-                    let dirty_flag = if tab.dirty { " [+]" } else { "" };
-                    let disk_flag = disk_flag(tab.external_conflict, tab.deleted);
-                    let fg = if tab.active {
-                        ThemeColor::Text
-                    } else {
-                        ThemeColor::GutterForeground
-                    };
-                    div()
-                        .flex()
-                        .items_center()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .px_3()
-                        // 非アクティブなタブはタブ一覧の背景のままにする。重ねて塗ると、透過する色が
-                        // 濃くなる。
-                        .when(tab.active, |this| {
-                            this.bg(self.theme.color(ThemeColor::Background))
-                        })
-                        .text_color(self.theme.color(fg))
-                        .child(format!("{}{dirty_flag}{disk_flag}", tab.title))
-                }))
-        })
+    /// 画面を分割しているか、`pane` のタブが2つ以上あるときに、ペインの上部にタブ一覧を
+    /// 表示する。
+    fn shows_tab_bar(&self, pane: PaneId) -> bool {
+        self.workspace.pane_tree().panes().len() > 1
+            || self
+                .workspace
+                .pane_tabs(pane)
+                .is_some_and(|tabs| tabs.len() > 1)
+    }
+
+    fn tab_bar(&self, tabs: Vec<TabSummary>) -> Div {
+        div()
+            .flex()
+            .h(px(TAB_BAR_HEIGHT_PX))
+            .overflow_hidden()
+            .bg(self.theme.color(ThemeColor::StatusBackground))
+            .text_xs()
+            .children(tabs.into_iter().map(|tab| {
+                let dirty_flag = if tab.dirty { " [+]" } else { "" };
+                let disk_flag = disk_flag(tab.external_conflict, tab.deleted);
+                let fg = if tab.active {
+                    ThemeColor::Text
+                } else {
+                    ThemeColor::GutterForeground
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .px_3()
+                    // 非アクティブなタブはタブ一覧の背景のままにする。重ねて塗ると、透過する色が
+                    // 濃くなる。
+                    .when(tab.active, |this| {
+                        this.bg(self.theme.color(ThemeColor::Background))
+                    })
+                    .text_color(self.theme.color(fg))
+                    .child(format!("{}{dirty_flag}{disk_flag}", tab.title))
+            }))
     }
 
     fn confirm_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -523,43 +530,97 @@ impl GleditAppView {
         if self.workspace.overlay().is_some() {
             return;
         }
+        // Gitビューは全画面のため、ペインを選ぶのは本文を表示している場合だけ。
+        let target = if self.workspace.git_view().is_some() {
+            None
+        } else {
+            let Some(pane) = self.layout.pane_at(event.position) else {
+                return;
+            };
+            Some(pane)
+        };
         // Mouse wheel scrolls the viewport for reading without moving the Vim cursor (ADR-0006).
         let delta = event.delta.pixel_delta(self.layout.line_height());
         let (x, y): (f32, f32) = (delta.x.into(), delta.y.into());
         // トラックパッドの縦の操作に混じる横の移動で本文がずれないように、大きい方の軸だけを使う。
         let (lines, columns) = if x.abs() > y.abs() {
-            (0, self.layout.consume_scroll_x_px(-x))
+            (0, self.layout.consume_scroll_x_px(target, -x))
         } else {
-            (self.layout.consume_scroll_px(-y), 0)
+            (self.layout.consume_scroll_px(target, -y), 0)
         };
         if lines == 0 && columns == 0 {
             return;
         }
-        if self.workspace.git_view().is_some() {
-            self.scroll_git_view(event.position.x, lines, columns);
-        } else if columns != 0 {
-            // 下端で一部だけ見える行の長さも、右端の上限に含める。
-            let viewport_lines = self.layout.viewport_line_capacity() + 1;
-            let viewport_columns = self.viewport_column_capacity();
-            self.workspace
-                .scroll_horizontally_by(columns, viewport_lines, viewport_columns);
-        } else {
-            self.workspace.scroll_by_lines(lines);
+        match target {
+            Some(pane) => self.scroll_pane(pane, lines, columns),
+            None => self.scroll_git_view(event.position.x, lines, columns),
         }
         cx.notify();
     }
 
-    /// ガターの幅は文書の行数で変わるため、表示列数はアクティブな文書から求める。
-    fn viewport_column_capacity(&self) -> usize {
-        self.layout
-            .viewport_column_capacity(self.workspace.document().buffer().line_count())
+    /// `pane` が表示しているビューを、フォーカスとカーソルを変えずにスクロールする。
+    fn scroll_pane(&mut self, pane: PaneId, lines: isize, columns: isize) {
+        let Some(view) = self.workspace.pane_active_view(pane) else {
+            return;
+        };
+        if columns != 0 {
+            let capacity = self.pane_capacity(pane);
+            // 下端で一部だけ見える行の長さも、右端の上限に含める。
+            self.workspace.scroll_view_by_columns(
+                view,
+                columns,
+                capacity.drawn_lines,
+                capacity.columns,
+            );
+        } else {
+            self.workspace.scroll_view_by_lines(view, lines);
+        }
     }
 
-    /// 操作の後にカーソルを追従する。位置を保つかはコアが判断する。
+    /// `pane` の本文に収まる行数と表示列数。描画したフレームではなく現在の配置から求めるため、
+    /// 分割した直後も分割後の大きさになる。
+    fn pane_capacity(&self, pane: PaneId) -> Capacity {
+        let Some(area) = self.layout.editor_area else {
+            return DEFAULT_CAPACITY;
+        };
+        let frame = pane_frames(area, self.workspace.pane_tree())
+            .into_iter()
+            .find(|frame| frame.pane == pane);
+        let document = self
+            .workspace
+            .pane_active_view(pane)
+            .and_then(|view| self.workspace.view_by_id(view))
+            .and_then(|view| self.workspace.document_by_id(view.document_id()));
+        let (Some(frame), Some(document)) = (frame, document) else {
+            return DEFAULT_CAPACITY;
+        };
+        let viewport = below_tab_bar(frame.bounds, self.shows_tab_bar(pane));
+        // ガターの幅は文書の行数で変わる。
+        self.layout
+            .capacity(viewport, document.buffer().line_count())
+    }
+
+    /// 操作の後にアクティブペインのカーソルを追従し、ほかのペインの横スクロール位置を内容の
+    /// 幅に収める。位置を保つかはコアが判断する。
     fn sync_scroll(&mut self) {
-        let columns = self.viewport_column_capacity();
-        self.workspace
-            .follow_cursor(self.layout.viewport_line_capacity(), columns);
+        let active = self.workspace.active_pane();
+        let capacity = self.pane_capacity(active);
+        self.workspace.follow_cursor_with_drawn_lines(
+            capacity.lines,
+            capacity.drawn_lines,
+            capacity.columns,
+        );
+        // 非アクティブペインが表示する行の長さも、同じ文書の編集や再読み込みで変わる。
+        for pane in self.workspace.pane_tree().panes() {
+            if pane == active {
+                continue;
+            }
+            if let Some(view) = self.workspace.pane_active_view(pane) {
+                let capacity = self.pane_capacity(pane);
+                self.workspace
+                    .clamp_view_scroll_left(view, capacity.drawn_lines, capacity.columns);
+            }
+        }
     }
 }
 
@@ -747,6 +808,9 @@ impl Render for GleditAppView {
         } else {
             single_line(location)
         };
+        // 本文を表示している間は、ペインごとのタブ一覧を本文の要素が描画する。
+        let git_tab_bar = (git_focus.is_some() && self.workspace.tabs().len() > 1)
+            .then(|| self.tab_bar(self.workspace.tab_summaries()));
         let content = if git_focus.is_some() {
             GitViewElement { view: cx.entity() }.into_any_element()
         } else {
@@ -769,7 +833,7 @@ impl Render for GleditAppView {
             .on_action(cx.listener(Self::on_open_file_picker))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(Self::on_scroll))
-            .children(self.tab_bar())
+            .children(git_tab_bar)
             .child(
                 div()
                     .relative()

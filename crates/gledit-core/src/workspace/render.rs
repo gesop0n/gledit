@@ -181,9 +181,9 @@ impl Workspace {
     /// `lines` のうち、`view` の文書にある行の描画データ。フォーカスは変えない。閉じたビューでは
     /// 空になる。
     ///
-    /// アクティブでないビューには、IMEの変換中の文字列、カーソル、Visualモードの選択範囲、対応
-    /// 括弧の強調、カーソル位置の検索の一致を含めない。構文と行の差分の印に加えて、検索した文書を
-    /// 表示していれば検索の一致を含む。
+    /// アクティブでないビューには、IMEの変換中の文字列、カーソル、現在行の強調、Visualモードの
+    /// 選択範囲、対応括弧の強調、カーソル位置の検索の一致を含めない。構文と行の差分の印に加えて、
+    /// 検索した文書を表示していれば検索の一致を含む。
     pub fn visible_lines_for_view(&self, view: ViewId, lines: Range<usize>) -> Vec<VisibleLine> {
         let Some(target) = self.render_target(view) else {
             return Vec::new();
@@ -272,7 +272,7 @@ impl Workspace {
         };
         (lines.start..lines.end.min(buffer.line_count()))
             .map(|line| {
-                let is_current_line = line == cursor_line;
+                let is_current_line = target.active && line == cursor_line;
                 self.visible_line(
                     target,
                     line,
@@ -354,17 +354,15 @@ impl Workspace {
             .collect();
         let style_spans = normalize_style_spans(len, &syntax, composed.preedit(), &diagnostics);
 
-        let cursor = (target.active
-            && is_current_line
-            && self.active_focus() == Focus::Pane(PaneFocus::Editor))
-        .then(|| {
-            cursor_in(
-                buffer,
-                target.view.selection().head,
-                &composed,
-                self.vim.mode(),
-            )
-        });
+        let cursor = (is_current_line && self.active_focus() == Focus::Pane(PaneFocus::Editor))
+            .then(|| {
+                cursor_in(
+                    buffer,
+                    target.view.selection().head,
+                    &composed,
+                    self.vim.mode(),
+                )
+            });
 
         VisibleLine {
             line_index: line,
@@ -375,15 +373,6 @@ impl Workspace {
             style_spans,
             cursor,
         }
-    }
-
-    pub(super) fn composed_line(&self, line: usize) -> ComposedLine {
-        ComposedLine::new(
-            self.document().buffer(),
-            line,
-            self.view().composition(),
-            self.tab_width(),
-        )
     }
 
     /// アクティブなビューのカーソルの `(行, 左端の表示列, 表示列数)`。

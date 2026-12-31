@@ -98,6 +98,7 @@ use lsp::LspState;
 use open::{ExternalOpens, PendingGoto, PendingOpen};
 use panes::Pane;
 use picker::Picker;
+use render::ComposedLine;
 use search::SearchState;
 use syntax::ParseRequest;
 
@@ -488,8 +489,7 @@ impl Workspace {
 
     /// Scrolls the viewport without moving the cursor (ADR-0006).
     pub fn scroll_by_lines(&mut self, delta: isize) {
-        let line_count = self.document().buffer().line_count();
-        self.active_view_mut().scroll_by_lines(delta, line_count);
+        self.scroll_view_by_lines(self.active_view_id(), delta);
     }
 
     /// カーソルを動かさずに本文を横へスクロールする（ADR-0006）。右へは、表示中の
@@ -501,41 +501,126 @@ impl Workspace {
         viewport_lines: usize,
         viewport_columns: usize,
     ) {
+        self.scroll_view_by_columns(
+            self.active_view_id(),
+            delta_columns,
+            viewport_lines,
+            viewport_columns,
+        );
+    }
+
+    /// `view` の表示位置だけを縦へスクロールする。フォーカスとカーソルは変えない（ADR-0006、
+    /// ADR-0023）。閉じたビューでは何もしない。
+    pub fn scroll_view_by_lines(&mut self, view: ViewId, delta: isize) {
+        let Some(document) = self.views.get(&view).map(EditorView::document_id) else {
+            return;
+        };
+        let line_count = self.documents[&document].document.buffer().line_count();
+        self.scroll_view(view, |view| view.scroll_by_lines(delta, line_count));
+    }
+
+    /// [`Self::scroll_horizontally_by`] を `view` に適用する。`viewport_lines` と
+    /// `viewport_columns` は、`view` を表示する領域の大きさ。閉じたビューでは何もしない。
+    pub fn scroll_view_by_columns(
+        &mut self,
+        view: ViewId,
+        delta_columns: isize,
+        viewport_lines: usize,
+        viewport_columns: usize,
+    ) {
+        if !self.views.contains_key(&view) {
+            return;
+        }
         let content_width = if delta_columns > 0 {
-            self.visible_width(viewport_lines)
+            self.visible_width(view, viewport_lines)
         } else {
             0
         };
-        self.active_view_mut()
-            .scroll_by_columns(delta_columns, content_width, viewport_columns);
+        self.scroll_view(view, |view| {
+            view.scroll_by_columns(delta_columns, content_width, viewport_columns);
+        });
     }
 
-    /// 操作や処理結果を反映するたびに呼ぶ。次の場合に、カーソル（変換中は変換中の文字列内の
-    /// カーソル）が `viewport_lines` 行と `viewport_columns` 表示列の表示範囲に入るように
-    /// スクロールする。それ以外では、ホイールで読んでいる位置とタブごとの位置を保つ。
+    /// `view` の内容か表示する領域の大きさが最後に確かめた後に変わっていれば、横スクロール位置を
+    /// 表示する行の幅に収める。カーソルは追従せず、フォーカスも変えない（ADR-0023）。
+    /// `viewport_lines` は下端で一部だけ見える行を含む行数、`viewport_columns` は本文に収まる
+    /// 表示列数。閉じたビューでは何もしない。
+    pub fn clamp_view_scroll_left(
+        &mut self,
+        view: ViewId,
+        viewport_lines: usize,
+        viewport_columns: usize,
+    ) {
+        let Some(shown) = self.views.get_mut(&view) else {
+            return;
+        };
+        let document = &self.documents[&shown.document_id()].document;
+        let checked = (document.revision(), viewport_lines, viewport_columns);
+        if shown.clamped_for.replace(checked) == Some(checked) {
+            return;
+        }
+        // ほかのビューの編集で行が減ると、先頭の行が文書の外に残る。
+        shown.clamp_scroll(document.buffer().line_count());
+        if shown.scroll_left_column() == DisplayColumn::ZERO {
+            return;
+        }
+        let content_width = self.visible_width(view, viewport_lines);
+        self.views
+            .get_mut(&view)
+            .expect("the view exists")
+            .clamp_scroll_left(content_width, viewport_columns);
+    }
+
+    fn scroll_view(&mut self, id: ViewId, scroll: impl FnOnce(&mut EditorView)) {
+        let active = id == self.active_view_id();
+        let view = self.views.get_mut(&id).expect("the view exists");
+        let before = (view.scroll_top_line, view.scroll_left_column);
+        scroll(view);
+        // 表示していないビューで読む位置を選んだ後は、移った先の表示範囲が狭くても、カーソルが
+        // 見えていた位置とみなしてスクロールし直さない。
+        if !active && before != (view.scroll_top_line, view.scroll_left_column) {
+            view.seen_viewport = None;
+        }
+    }
+
+    /// 操作や処理結果を反映するたび、および表示範囲の大きさが変わるたびに呼ぶ。次の場合に、
+    /// カーソル（変換中は変換中の文字列内のカーソル）が `viewport_lines` 行と
+    /// `viewport_columns` 表示列の表示範囲に入るようにスクロールする。それ以外では、ホイールで
+    /// 読んでいる位置とタブごとの位置を保つ。
     ///
     /// - 表示中のビューで、移動や編集の操作をした。
     /// - 行を指定して移動した、またはファイルを開いた。
     /// - このビューで最後に追従した後や離れた後に、カーソルの行か表示列が変わった。
+    /// - 表示範囲が縮み、縮む前の範囲にはカーソルが入っていた（ADR-0023）。
     pub fn follow_cursor(&mut self, viewport_lines: usize, viewport_columns: usize) {
+        self.follow_cursor_with_drawn_lines(viewport_lines, viewport_lines, viewport_columns);
+    }
+
+    /// [`Self::follow_cursor`] のうち、横スクロール位置を、下端で一部だけ見える行を含む
+    /// `drawn_lines` 行の幅に収めるもの。[`Self::clamp_view_scroll_left`] に同じ行数と列数を
+    /// 渡すと、フォーカスを移しただけでは横スクロール位置が変わらない。
+    pub fn follow_cursor_with_drawn_lines(
+        &mut self,
+        viewport_lines: usize,
+        drawn_lines: usize,
+        viewport_columns: usize,
+    ) {
         let cursor = self.cursor_columns();
         let (line, column, width) = cursor;
-        let revision = self.document().revision();
         let line_count = self.document().buffer().line_count();
         let view = self.active_view_mut();
-        let follows = view.seen_cursor.replace(cursor) != Some(cursor);
+        let shrunk = view
+            .seen_viewport
+            .is_some_and(|(lines, columns)| viewport_lines < lines || viewport_columns < columns)
+            && view.shows(cursor);
+        let follows = view.seen_cursor.replace(cursor) != Some(cursor) || shrunk;
         view.seen_viewport = Some((viewport_lines, viewport_columns));
-        let recheck = view.seen_revision.replace(revision) != Some(revision);
         if follows {
             view.ensure_line_visible(line, viewport_lines, line_count);
         }
-        // 編集、再読み込み、タブ幅や文字の大きさの変更で内容の幅が合わなくなった場合は、表示する
-        // 行の幅に収める。
-        if recheck && view.scroll_left_column() > DisplayColumn::ZERO {
-            let content_width = self.visible_width(viewport_lines);
-            self.active_view_mut()
-                .clamp_scroll_left(content_width, viewport_columns);
-        }
+        // 編集、再読み込み、表示範囲の大きさ、タブ幅、文字の大きさの変更で内容の幅が合わなく
+        // なった場合は、表示する行の幅に収める。
+        self.clamp_view_scroll_left(self.active_view_id(), drawn_lines, viewport_columns);
         if follows {
             self.active_view_mut().ensure_columns_visible(
                 DisplayColumn(column),
@@ -545,16 +630,21 @@ impl Workspace {
         }
     }
 
-    /// 表示中の行のうち、最も長い行の表示列数。大きな文書でも操作が止まらないように、ほかの行は
-    /// 数えない。
-    fn visible_width(&self, viewport_lines: usize) -> usize {
-        let top = self.view().scroll_top_line();
-        let end = top
-            .saturating_add(viewport_lines)
-            .min(self.document().buffer().line_count());
+    /// `view` が表示する行のうち、最も長い行の表示列数。大きな文書でも操作が止まらないように、
+    /// ほかの行は数えない。
+    fn visible_width(&self, view: ViewId, viewport_lines: usize) -> usize {
+        let view = &self.views[&view];
+        let entry = &self.documents[&view.document_id()];
+        let buffer = entry.document.buffer();
+        let top = view.scroll_top_line();
+        let end = top.saturating_add(viewport_lines).min(buffer.line_count());
         // 変換中の文字列は文書の外にあるため、差し込んだ行を数える。
         (top..end)
-            .map(|line| self.composed_line(line).display.width())
+            .map(|line| {
+                ComposedLine::new(buffer, line, view.composition(), entry.indent.width())
+                    .display
+                    .width()
+            })
             .max()
             .unwrap_or(0)
     }

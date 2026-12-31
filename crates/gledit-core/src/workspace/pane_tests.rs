@@ -184,6 +184,173 @@ fn a_new_split_keeps_the_wheel_position_of_the_view_it_copies() {
     }
 }
 
+/// `view` の `(先頭の行, 左端の表示列)`。
+fn scroll_of(ws: &Workspace, view: ViewId) -> (usize, usize) {
+    let view = ws.view_by_id(view).unwrap();
+    (view.scroll_top_line(), view.scroll_left_column().0)
+}
+
+/// 200文字の行が60行ある文書で、25行目の61文字目にカーソルを置き、30行と100列の範囲に追従する。
+fn cursor_in_a_wide_pane() -> Workspace {
+    let mut ws = Workspace::from_text(&format!("{}\n", "x".repeat(200)).repeat(60));
+    press(&mut ws, "25G60l");
+    ws.follow_cursor(30, 100);
+    assert_eq!(scroll_of(&ws, ws.active_view_id()), (0, 0));
+    ws
+}
+
+/// 1行目が200文字で、`rest` が続く文書を左右に分割し、分割元の非アクティブなビューを
+/// 150列目まで横へ送る。表示範囲は、どちらのペインも10行と40列。
+fn split_with_a_long_first_line(rest: &str) -> (Workspace, ViewId) {
+    let (mut ws, inactive) = split_in_two(&format!("{}\n{rest}", "a".repeat(200)));
+    // UIと同じように、分割した直後の表示範囲で両方のビューを確かめる。
+    ws.follow_cursor(10, 40);
+    ws.clamp_view_scroll_left(inactive, 10, 40);
+    ws.scroll_view_by_columns(inactive, 150, 10, 40);
+    assert_eq!(scroll_of(&ws, inactive), (0, 150));
+    (ws, inactive)
+}
+
+#[test]
+fn deleting_the_longest_line_pulls_back_the_horizontal_scroll_of_an_inactive_pane() {
+    let rest = format!("{}\n", "b".repeat(60)).repeat(5);
+    let (mut ws, inactive) = split_with_a_long_first_line(&rest);
+    press(&mut ws, "dd");
+    ws.follow_cursor(10, 40);
+    let selection = ws.view_by_id(inactive).unwrap().selection();
+    let focus = ws.active_pane();
+
+    ws.clamp_view_scroll_left(inactive, 10, 40);
+
+    // 残った60文字の行の末尾が、表示範囲の右端に来る位置まで戻る。
+    let (_, left) = scroll_of(&ws, inactive);
+    assert!((1..60).contains(&left), "{left}");
+    ws.scroll_view_by_columns(inactive, 1000, 10, 40);
+    assert_eq!(scroll_of(&ws, inactive), (0, left));
+    assert_eq!(ws.view_by_id(inactive).unwrap().selection(), selection);
+    assert_eq!(ws.active_pane(), focus);
+}
+
+#[test]
+fn an_inactive_pane_keeps_its_horizontal_scroll_while_the_text_is_unchanged() {
+    let (mut ws, inactive) = split_with_a_long_first_line(&"short\n".repeat(30));
+    ws.scroll_view_by_lines(inactive, 5);
+
+    ws.clamp_view_scroll_left(inactive, 10, 40);
+
+    assert_eq!(scroll_of(&ws, inactive), (5, 150));
+}
+
+#[test]
+fn shrinking_an_inactive_pane_pulls_back_its_horizontal_scroll_when_the_long_line_leaves() {
+    // 15行目だけが長い。
+    let short = "short\n".repeat(14);
+    let (mut ws, inactive) = split_in_two(&format!("{short}{}\n{short}", "a".repeat(200)));
+    ws.follow_cursor(30, 40);
+    ws.clamp_view_scroll_left(inactive, 30, 40);
+    ws.scroll_view_by_columns(inactive, 150, 30, 40);
+    assert_eq!(scroll_of(&ws, inactive), (0, 150));
+
+    ws.clamp_view_scroll_left(inactive, 10, 40);
+
+    assert_eq!(scroll_of(&ws, inactive), (0, 0));
+}
+
+#[test]
+fn focusing_a_pane_keeps_a_horizontal_scroll_made_for_a_partly_visible_line() {
+    // 10行が欠けずに収まり、11行目が一部だけ見える表示範囲。11行目だけが長い。
+    let text = format!("{}{}", "short\n".repeat(10), "a".repeat(200));
+    let mut ws = Workspace::from_text(&text);
+    let inactive = ws.active_view_id();
+    ws.follow_cursor_with_drawn_lines(10, 11, 40);
+    press(&mut ws, ":vsp\n");
+    ws.follow_cursor_with_drawn_lines(10, 11, 40);
+    ws.clamp_view_scroll_left(inactive, 11, 40);
+    ws.scroll_view_by_columns(inactive, 150, 11, 40);
+
+    window(&mut ws, 'l');
+    assert_eq!(ws.active_view_id(), inactive);
+    ws.follow_cursor_with_drawn_lines(10, 11, 40);
+
+    assert_eq!(scroll_of(&ws, inactive), (0, 150));
+}
+
+#[test]
+fn scrolling_a_view_of_an_inactive_pane_moves_only_its_scroll_position() {
+    let dir = TempDir::new();
+    let long = dir.file("long.txt", &vec!["x".repeat(100); 60].join("\n"));
+    let short = dir.file("short.txt", "short");
+    let mut ws = open(&long, None, None);
+    let inactive = ws.active_view_id();
+    press(&mut ws, &format!(":vsp {}\n", short.display()));
+    let active = ws.active_view_id();
+    let focus = ws.active_pane();
+    let selection = ws.view_by_id(inactive).unwrap().selection();
+
+    ws.scroll_view_by_lines(inactive, 10);
+    assert_eq!(scroll_of(&ws, inactive), (10, 0));
+    // 右端は、アクティブな文書ではなく、動かすビューが表示する行の長さで決まる。
+    ws.scroll_view_by_columns(inactive, 1000, 10, 20);
+    assert_eq!(scroll_of(&ws, inactive), (10, 100 + 1 + 5 - 20));
+    ws.scroll_view_by_lines(inactive, 1000);
+    assert_eq!(scroll_of(&ws, inactive).0, 59);
+    ws.scroll_view_by_lines(inactive, -1000);
+    ws.scroll_view_by_columns(inactive, -1000, 10, 20);
+    assert_eq!(scroll_of(&ws, inactive), (0, 0));
+
+    assert_eq!(ws.view_by_id(inactive).unwrap().selection(), selection);
+    assert_eq!(scroll_of(&ws, active), (0, 0));
+    assert_eq!(ws.active_pane(), focus);
+    assert_eq!(ws.active_view_id(), active);
+
+    window(&mut ws, 'l');
+    press(&mut ws, ":q\n");
+    ws.scroll_view_by_lines(inactive, 1);
+    ws.scroll_view_by_columns(inactive, 1, 10, 20);
+    assert_eq!(ws.active_view_id(), active);
+}
+
+#[test]
+fn a_pane_narrowed_by_a_split_scrolls_to_keep_the_cursor_visible() {
+    let mut ws = cursor_in_a_wide_pane();
+    let original = ws.active_view_id();
+
+    press(&mut ws, ":vsp\n");
+    ws.follow_cursor(30, 40);
+    assert_eq!(scroll_of(&ws, ws.active_view_id()), (0, 60 + 1 + 5 - 40));
+
+    press(&mut ws, ":sp\n");
+    ws.follow_cursor(10, 40);
+    assert_eq!(
+        scroll_of(&ws, ws.active_view_id()),
+        (24 + 1 - 10, 60 + 1 + 5 - 40)
+    );
+
+    // 分割元は、移ったときの狭い範囲に合わせる。
+    window(&mut ws, 'l');
+    assert_eq!(ws.active_view_id(), original);
+    ws.follow_cursor(10, 40);
+    assert_eq!(scroll_of(&ws, original), (24 + 1 - 10, 60 + 1 + 5 - 40));
+}
+
+#[test]
+fn narrowing_a_pane_keeps_a_position_that_was_read_away_from_the_cursor() {
+    let mut ws = cursor_in_a_wide_pane();
+    ws.scroll_by_lines(40);
+    ws.follow_cursor(10, 40);
+    assert_eq!(scroll_of(&ws, ws.active_view_id()), (40, 0));
+
+    // 分割元をホイールで動かした後は、カーソルが広い範囲の中でも、狭い範囲の外でも動かさない。
+    let mut ws = cursor_in_a_wide_pane();
+    let original = ws.active_view_id();
+    press(&mut ws, ":sp\n");
+    ws.follow_cursor(10, 100);
+    ws.scroll_view_by_lines(original, 10);
+    window(&mut ws, 'j');
+    ws.follow_cursor(10, 100);
+    assert_eq!(scroll_of(&ws, original), (10, 0));
+}
+
 #[test]
 fn ctrl_w_moves_by_the_position_on_screen_and_cycles_through_the_panes() {
     let mut ws = Workspace::from_text("abc");
@@ -893,6 +1060,8 @@ fn another_pane_can_be_drawn_without_moving_the_focus() {
     );
     assert!(!backgrounds(&lines[2]).contains(&BackgroundKind::MatchingBracket));
     assert!(lines.iter().all(|line| line.cursor.is_none()));
+    assert!(lines.iter().all(|line| !line.is_current_line));
+    assert!(!backgrounds(&lines[2]).contains(&BackgroundKind::CurrentLine));
     assert_eq!(ws.active_pane(), focus);
     assert_eq!(text(&ws), "other");
 

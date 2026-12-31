@@ -234,7 +234,7 @@ impl Element for GitViewElement {
         );
         self.view.update(cx, |view, _| {
             view.layout.last_viewport_bounds = Some(bounds);
-            view.layout.visible_lines.clear();
+            view.layout.set_panes(Vec::new());
             view.layout.command_line = None;
             view.layout.picker_query = None;
             view.git_layout.divider_x = divider_x;
