@@ -10,7 +10,7 @@ description: >-
 
 ## テスト境界の決め方
 
-- テストは `gledit-core` の公開API境界（`EditorSession`、`Document`、`TextBuffer`、`VimState`、`file_io`、`cli` 等）に置く。
+- テストは `gledit-core` の公開API境界に置く。
 - 内部ヘルパー関数やprivateフィールドを直接検証しない。
 - `gledit-ui` のGPUI描画やイベント結線に対して、過剰なモックを使った単体テストは作らない。検証したいロジックがある場合は `gledit-core` へ切り出してテストする。
 

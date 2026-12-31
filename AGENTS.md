@@ -23,7 +23,7 @@
 
 ## テストの方針
 
-- 内部実装ではなく、`gledit-core` の公開API境界（`EditorSession`、`Document`、`TextBuffer`、`VimState`、`file_io`、`cli` 等）から観察できる振る舞いをテストする。
+- 内部実装ではなく、`gledit-core` の公開API境界から観察できる振る舞いをテストする。
 - リファクタリングだけで壊れる内部状態の検証や、Rustの型システムが保証する自明なテストは書かない。
 - テストを設計・追加するときは `write-tests` スキルを使い、既存テストを棚卸し・削除するときは `prune-tests` スキルを使う。
 
