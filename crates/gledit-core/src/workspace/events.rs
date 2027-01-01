@@ -14,6 +14,14 @@ impl Workspace {
                 // タブやディスクの状態は変わらない。
                 return;
             }
+            WorkspaceEvent::HistoryLoaded { request, result } => {
+                self.on_history_loaded(request, result);
+                return;
+            }
+            WorkspaceEvent::HistorySaved { request, result } => {
+                self.on_history_saved(request, result);
+                return;
+            }
             WorkspaceEvent::LspRootResolved {
                 request,
                 document,
@@ -120,6 +128,7 @@ impl Workspace {
             } => {
                 self.on_file_loaded(request, canonical_path, result);
                 self.keep_startup_config_notice();
+                self.keep_history_notice();
             }
             WorkspaceEvent::FileReloaded {
                 request,

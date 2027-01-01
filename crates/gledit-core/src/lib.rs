@@ -17,6 +17,7 @@ mod fuzzy;
 pub mod git;
 mod grep;
 pub mod history;
+mod history_io;
 pub mod indent;
 pub mod jump;
 pub mod language;
@@ -43,11 +44,14 @@ use history::FormatChange;
 
 pub use buffer::{TextBuffer, TextSnapshot};
 pub use cli::{LaunchTarget, parse_launch_args};
+pub use command_history::{
+    HistoryChanges, HistoryData, SearchHistoryEntry, SearchKind, SearchMode,
+};
 pub use composition::Composition;
 pub use config::{
-    CommandOverride, Config, ConfigLoadOutcome, DEFAULT_FONT_FAMILY, EditorConfig, IndentKind,
-    IndentOverride, LanguageConfig, LspSpec, ThemeColor, ThemeConfig, ThemePreset, config_path,
-    parse_config,
+    CommandOverride, Config, ConfigLoadOutcome, DEFAULT_FONT_FAMILY, EditorConfig, HistoryConfig,
+    IndentKind, IndentOverride, LanguageConfig, LspSpec, ThemeColor, ThemeConfig, ThemePreset,
+    config_path, parse_config,
 };
 pub use display::{DisplayCell, DisplayLine, PopupLine, PopupLineKind, fit_end, fit_path};
 pub use effect::{
@@ -74,6 +78,7 @@ pub use git::{
 };
 pub use grep::{GREP_HIT_LIMIT, GrepHit, GrepOverlay, GrepResult};
 pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};
+pub use history_io::{HistoryError, history_path};
 pub use indent::IndentStyle;
 pub use jump::TargetPosition;
 pub use language::{

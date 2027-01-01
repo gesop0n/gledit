@@ -38,7 +38,7 @@ impl GleditAppView {
         if self.workspace.should_quit() {
             // 停止を待つ間に、このキーが文字として入力されないようにする。
             cx.stop_propagation();
-            self.quit(cx);
+            self.quit(window, cx);
             return;
         }
 

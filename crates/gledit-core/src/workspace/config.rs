@@ -165,6 +165,7 @@ impl Workspace {
             }
         }
 
+        self.set_history_persistent(config.history.enabled);
         self.settings.shown_cursors = shown;
         self.settings.config = config;
         self.settings.revision += 1;

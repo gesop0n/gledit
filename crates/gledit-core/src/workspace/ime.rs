@@ -8,6 +8,7 @@ use std::ops::Range;
 
 use super::{Focus, Workspace};
 use crate::buffer::TextBuffer;
+use crate::command_history::SearchMode;
 use crate::composition::Composition;
 use crate::position::ByteOffset;
 use crate::selection::Selection;
@@ -48,6 +49,12 @@ impl Workspace {
         let command_line = TextBuffer::from_text(self.vim.command_buffer());
         let text = VirtualText::new(&command_line, self.command_composition.as_ref());
         text.text_for_utf16_range(0..text.utf16_len()).0
+    }
+
+    /// 検索欄に入力中の検索の条件。`/` / `?` を開くと固定文字列のスマートケースになり、履歴から
+    /// 呼び出すと、その項目の条件になる。確定すると、この条件で履歴に記録する。
+    pub fn search_mode(&self) -> SearchMode {
+        self.search_mode
     }
 
     /// 1行の入力欄（検索欄、コマンドライン）の内容。本文では `None`。

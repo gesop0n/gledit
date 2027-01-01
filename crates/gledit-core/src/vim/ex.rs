@@ -69,6 +69,8 @@ pub enum ExCommand {
     LspRestart,
     /// `:reload-config`。
     ReloadConfig,
+    /// `:clear-history`。コマンドと検索の履歴を消去する（ADR-0050）。
+    ClearHistory,
     /// `:s` / `:%s`。構文が誤っている場合は、その理由。
     Substitute(Result<SubstituteCommand, SubstituteError>),
     Unknown(String),
@@ -123,6 +125,7 @@ pub(super) fn parse_ex_command(raw: &str) -> ExCommand {
         ("fmt" | "format", None) => ExCommand::Format,
         ("reload-config", None) => ExCommand::ReloadConfig,
         ("lsp-restart", None) => ExCommand::LspRestart,
+        ("clear-history", None) => ExCommand::ClearHistory,
         (name, None) if name.len() >= 3 && "nohlsearch".starts_with(name) => ExCommand::NoHighlight,
         _ => ExCommand::Unknown(command.to_string()),
     }

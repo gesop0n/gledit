@@ -35,7 +35,7 @@ fn older_keys_walk_back_through_history_and_newer_keys_return_to_the_draft() {
 }
 
 /// `prompt` でコマンドラインを開き、古い項目へ `steps` 回移った内容を順に返して閉じる。
-fn walk_back(ws: &mut Workspace, prompt: &str, steps: usize) -> Vec<String> {
+pub(super) fn walk_back(ws: &mut Workspace, prompt: &str, steps: usize) -> Vec<String> {
     press(ws, prompt);
     let lines = (0..steps).map(|_| send(ws, UP)).collect();
     press(ws, "\x1b");

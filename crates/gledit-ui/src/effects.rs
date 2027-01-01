@@ -12,6 +12,7 @@ use gpui::{ClipboardItem, Context, Task, Window};
 use crate::command_env::{CommandEnv, CommandEnvSource, ShellGuard};
 use crate::command_queue::{CommandQueue, runs_command};
 use crate::formatter::{FormatterGuard, FormatterProcess};
+use crate::history_save::report_history_failure;
 use crate::lsp::LspHost;
 use crate::{GleditAppView, config_file, formatter, git};
 
@@ -85,6 +86,9 @@ impl GleditAppView {
             }
             // 送る順を保つため、ここですぐに実行する。
             WorkspaceEffect::Lsp(command) => self.execute_lsp(command),
+            effect @ WorkspaceEffect::SaveHistory { .. } => {
+                self.spawn_history_save(effect, window, cx)
+            }
             effect => self.spawn_effect(effect, window, cx),
         }
         false
@@ -187,8 +191,8 @@ impl GleditAppView {
                 this.workspace.handle_event(WorkspaceEvent::Lsp(event));
             }
         });
-        if self.closing && !self.workspace.has_running_language_servers() {
-            cx.quit();
+        if self.closing {
+            self.finish_quit_if_ready(cx);
         }
     }
 
@@ -237,7 +241,12 @@ impl GleditAppView {
         }
     }
 
-    fn apply_event(&mut self, event: WorkspaceEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn apply_event(
+        &mut self,
+        event: WorkspaceEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // 言語サーバーへ送るだけで表示は変わらない。IMEの変換を妨げないように、テキスト入力の
         // 通知もしない。
         if matches!(
@@ -247,24 +256,36 @@ impl GleditAppView {
             self.apply_background(window, cx, |this| this.workspace.handle_event(event));
             return;
         }
-        // サイドバーの一覧か、Gitビューを閉じている間のステータスバーだけが変わる。本文でのIMEの
-        // 変換を妨げないように、テキスト入力の通知はしない。
+        // サイドバーの一覧、履歴の読み書き、Gitビューを閉じている間のステータスバーは、本文を
+        // 変えない。本文でのIMEの変換を妨げないように、テキスト入力の通知はしない。
         let background_only = match event {
-            WorkspaceEvent::DirectoryLoaded { .. } => true,
+            WorkspaceEvent::DirectoryLoaded { .. }
+            | WorkspaceEvent::HistoryLoaded { .. }
+            | WorkspaceEvent::HistorySaved { .. } => true,
             WorkspaceEvent::GitStatusLoaded { .. } => self.workspace.git_view().is_none(),
             _ => false,
         };
         if background_only {
+            if self.closing {
+                report_history_failure(&event);
+            }
             self.workspace.handle_event(event);
             self.dispatch_effects(window, cx);
             cx.notify();
+            if self.closing {
+                // 失敗した場合も、終了の前の保存は終えたものとして、終了のフックで保存し直さない。
+                if !self.workspace.is_saving_history() {
+                    self.history_saving.settled = true;
+                }
+                self.finish_quit_if_ready(cx);
+            }
             return;
         }
         self.workspace.handle_event(event);
         self.sync_appearance(window);
         self.dispatch_effects(window, cx);
         if self.workspace.should_quit() {
-            self.quit(cx);
+            self.quit(window, cx);
             return;
         }
         self.sync_scroll();

@@ -379,7 +379,7 @@ fn resolve_target_path(path: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::other("too many levels of symbolic links"))
 }
 
-fn unique_temp_path(parent: &Path) -> PathBuf {
+pub(crate) fn unique_temp_path(parent: &Path) -> PathBuf {
     let pid = std::process::id();
     let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     parent.join(format!(".gledit-tmp-{pid}-{seq}"))
@@ -387,10 +387,21 @@ fn unique_temp_path(parent: &Path) -> PathBuf {
 
 /// Creates a temporary file that did not exist before, trying another name on collision. Only the
 /// returned path belongs to the caller and may be removed.
-fn create_temp_file(mut next_path: impl FnMut() -> PathBuf) -> std::io::Result<(File, PathBuf)> {
+fn create_temp_file(next_path: impl FnMut() -> PathBuf) -> std::io::Result<(File, PathBuf)> {
+    create_temp_file_by(next_path, |path| {
+        OpenOptions::new().write(true).create_new(true).open(path)
+    })
+}
+
+/// [`create_temp_file`] の作り方を `create` に差し替える。`create` は、ファイルが既にある場合に
+/// [`std::io::ErrorKind::AlreadyExists`] を返す。
+pub(crate) fn create_temp_file_by(
+    mut next_path: impl FnMut() -> PathBuf,
+    mut create: impl FnMut(&Path) -> std::io::Result<File>,
+) -> std::io::Result<(File, PathBuf)> {
     for _ in 0..MAX_TEMP_FILE_ATTEMPTS {
         let path = next_path();
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        match create(&path) {
             Ok(file) => return Ok((file, path)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err),

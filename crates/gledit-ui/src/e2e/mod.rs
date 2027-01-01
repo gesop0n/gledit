@@ -9,6 +9,7 @@ mod config;
 mod editor;
 mod git;
 mod harness;
+mod history;
 mod lsp;
 mod open;
 mod panes;
@@ -34,6 +35,7 @@ pub fn run_all() {
         picker::DIAGNOSTICS_SCENARIOS,
         git::HUNK_SCENARIOS,
         substitute::SCENARIOS,
+        history::SCENARIOS,
     ];
 
     for (name, case) in groups.into_iter().flatten() {

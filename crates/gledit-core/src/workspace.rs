@@ -14,6 +14,7 @@ mod focus;
 mod format;
 mod format_diff;
 mod git;
+mod history_store;
 mod ime;
 mod jump;
 mod lifecycle;
@@ -69,6 +70,8 @@ mod git_tests;
 #[cfg(test)]
 mod grep_tests;
 #[cfg(test)]
+mod history_persistence_tests;
+#[cfg(test)]
 mod history_tests;
 #[cfg(test)]
 mod hover_tests;
@@ -120,7 +123,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::command_history::{CommandHistory, HistoryStep};
+use crate::command_history::{CommandHistory, HistoryStep, SearchMode};
 use crate::composition::Composition;
 use crate::config::Config;
 use crate::editor::{Editor, clamp_normal_cursor};
@@ -146,6 +149,7 @@ use config::Settings;
 use file_tree::FileTreeState;
 use files::{ActiveSave, DiskStatus, PendingReload, SaveKind, SaveRequest, SaveTarget};
 use git::{GitState, PendingRevert};
+use history_store::HistoryStore;
 use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
 use lsp::LspState;
 use lsp_request::PendingLspRequest;
@@ -312,8 +316,12 @@ pub struct Workspace {
     settings: Settings,
     /// IME preedit of the command line. The document's preedit lives on [`EditorView`].
     command_composition: Option<Composition>,
-    /// Exコマンドと検索の履歴。起動している間だけ保持する（ADR-0046）。
+    /// Exコマンドと検索の履歴（ADR-0046）。
     history: CommandHistory,
+    /// 履歴ファイルの読み書き（ADR-0050）。
+    history_store: HistoryStore,
+    /// 検索欄に入力中の検索の条件。履歴から呼び出すと、その項目の条件になる。
+    search_mode: SearchMode,
     pane_focus: PaneFocus,
     picker: Option<Picker>,
     git: GitState,
@@ -386,6 +394,8 @@ impl Workspace {
             settings,
             command_composition: None,
             history: CommandHistory::default(),
+            history_store: HistoryStore::default(),
+            search_mode: SearchMode::default(),
             pane_focus: PaneFocus::default(),
             picker: None,
             git: GitState::default(),
@@ -873,7 +883,8 @@ impl Workspace {
         match outcome {
             VimOutcome::Command(_) => {
                 if let Some(line) = submitted {
-                    self.history.record(self.vim.command_line_kind(), &line);
+                    self.history
+                        .record(self.vim.command_line_kind(), &line, self.search_mode);
                 }
             }
             VimOutcome::Pending if key.code == KeyCode::Backspace => self.history.stop_browsing(),
@@ -893,8 +904,9 @@ impl Workspace {
         let current = self.vim.command_buffer();
         let end = current.len();
         let kind = self.vim.command_line_kind();
-        if let Some(line) = self.history.recall(kind, step, current) {
+        if let Some((line, mode)) = self.history.recall(kind, step, current, self.search_mode) {
             self.vim.replace_command_text(0..end, &line);
+            self.search_mode = mode;
         }
     }
 
@@ -952,6 +964,7 @@ impl Workspace {
             EditorCommand::EnterSearch { direction, count } => {
                 self.command_composition = None;
                 self.history.stop_browsing();
+                self.search_mode = SearchMode::default();
                 self.begin_search(direction, count);
             }
             EditorCommand::ConfirmSearch { direction, pattern } => {
@@ -1070,6 +1083,7 @@ impl Workspace {
             ExCommand::NoHighlight => self.clear_search_highlight(),
             ExCommand::Format => self.format_document(),
             ExCommand::ReloadConfig => self.reload_config(),
+            ExCommand::ClearHistory => self.clear_history(),
             ExCommand::LspRestart => self.restart_language_server(),
             ExCommand::Substitute(parsed) => self.run_substitute(parsed, visual_lines),
             ExCommand::Unknown(cmd) => {
@@ -1253,6 +1267,7 @@ impl Workspace {
     fn clear_status(&mut self) {
         // 利用者が操作した後は、起動時の設定の警告を出し直さない。
         self.settings.keep_notice = false;
+        self.history_store.forget_notice();
         self.status_message = None;
         self.showing_save_error = false;
         self.disk_status = None;

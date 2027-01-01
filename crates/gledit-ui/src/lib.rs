@@ -12,6 +12,7 @@ mod effects;
 mod formatter;
 mod git;
 mod git_view;
+mod history_save;
 mod icons;
 mod input;
 mod layout;
@@ -35,7 +36,7 @@ use std::time::Duration;
 use gledit_core::{
     CommandLineKind, CursorStyle, DEFAULT_FONT_FAMILY, DocumentId, LaunchTarget, PaneId, RequestId,
     SearchDirection, TaskSlot, TextStyleKind, ThemeColor, ThemeConfig, Workspace, WorkspaceEffect,
-    parse_launch_args,
+    history_path, parse_launch_args,
 };
 use gpui::{
     AnyElement, App, AsyncApp, Bounds, Canvas, ContentMask, Context, Entity, FocusHandle,
@@ -53,6 +54,7 @@ use crate::formatter::FormatterGuard;
 #[cfg(feature = "e2e")]
 use crate::effects::{LSP_EVENT_YIELD, LSP_REQUEST_TIMEOUT, LSP_SYNC_DEBOUNCE};
 use crate::git_view::{GitViewElement, GitViewLayout};
+use crate::history_save::{HistorySaving, report_history_timeout};
 use crate::layout::{
     Capacity, DEFAULT_CAPACITY, EditorLayout, INPUT_CURSOR_WIDTH, InputLine, input_scroll,
 };
@@ -77,8 +79,10 @@ actions!(
 
 const COMMAND_FONT_SIZE_PX: f32 = 12.0;
 const COMMAND_LINE_HEIGHT_PX: f32 = 18.0;
-/// 終了を要求してから、言語サーバーの停止を待つ時間の上限。
+/// 終了を要求してから、言語サーバーの停止と履歴の保存を待つ時間の上限。
 const QUIT_TIMEOUT: Duration = Duration::from_secs(1);
+/// 終了を要求してから、履歴の保存を待つ時間の上限（ADR-0050）。[`QUIT_TIMEOUT`] 以下にする。
+const HISTORY_SAVE_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct GleditAppView {
     focus_handle: FocusHandle,
@@ -98,8 +102,9 @@ struct GleditAppView {
     external: ExternalCommands,
     /// 表示中の選択ダイアログと、選んだ対象の確認。
     open_dialog: Option<Task<()>>,
-    /// 終了を要求し、言語サーバーの停止を待っている。
+    /// 終了を要求し、言語サーバーの停止か履歴の保存を待っている。
     closing: bool,
+    history_saving: HistorySaving,
     _quit_sub: Subscription,
     _activation_sub: Subscription,
 }
@@ -135,17 +140,24 @@ impl GleditAppView {
         window.on_window_should_close(cx, move |window, cx| {
             view.update(cx, |this, cx| {
                 // 停止を待つ間は終了を確認済みのため、もう一度閉じると待たずに閉じる。
-                this.closing || (this.confirm_close(window, cx) && !this.defer_quit(cx))
+                if this.closing {
+                    // 閉じるとビューが破棄されて終了のフックが呼ばれないため、先に保存を終える。
+                    this.finish_history_save(cx);
+                    return true;
+                }
+                this.confirm_close(window, cx) && !this.defer_quit(window, cx)
             })
             .unwrap_or(true)
         });
         // 停止を待たずに終了する場合は、残っているプロセスを強制終了する。
-        let quit_sub = cx.on_app_quit(|this, _| {
+        let quit_sub = cx.on_app_quit(|this, cx| {
             this.external.abandon();
             this.formatters.clear();
             if let Some(lsp) = &mut this.lsp {
                 lsp.host.kill_all();
             }
+            // Dockの「終了」などは終了の前の待機を通らないため、ここでも保存を終える。
+            this.finish_history_save(cx);
             async {}
         });
         let lsp = language_servers.then(|| LspConnection::new(window, cx));
@@ -165,6 +177,7 @@ impl GleditAppView {
             external,
             open_dialog: None,
             closing: false,
+            history_saving: HistorySaving::default(),
             _quit_sub: quit_sub,
             _activation_sub: activation_sub,
         };
@@ -172,6 +185,7 @@ impl GleditAppView {
         // 起動前の内容を、起動後の削除より後のコピーとして扱わないように、ここで一度読む。
         view.sync_clipboard(cx);
         view.workspace.load_startup_git_status();
+        view.workspace.load_history();
         // 起動引数で指定したファイルを読み込む。
         view.dispatch_effects(window, cx);
         view.sync_scroll();
@@ -219,16 +233,17 @@ impl GleditAppView {
         }
     }
 
-    /// 終了する。言語サーバーが動いていれば、停止を待ってから終了する。
-    fn quit(&mut self, cx: &mut Context<Self>) {
-        if !self.closing && !self.defer_quit(cx) {
+    /// 終了する。言語サーバーの停止と履歴の保存を待つ必要があれば、終えてから終了する。
+    fn quit(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.closing && !self.defer_quit(window, cx) {
             cx.quit();
         }
     }
 
-    /// 言語サーバーへ終了を指示する。停止を待つ必要があれば `true` を返し、停止を終えるか
-    /// [`QUIT_TIMEOUT`] が過ぎるとアプリを終了する。UIスレッドは止めない。
-    fn defer_quit(&mut self, cx: &mut Context<Self>) -> bool {
+    /// 言語サーバーへ終了を指示し、履歴の保存を始める。停止か保存を待つ必要があれば `true` を
+    /// 返し、両方を終えるか [`QUIT_TIMEOUT`] が過ぎるとアプリを終了する。履歴の保存は
+    /// [`HISTORY_SAVE_TIMEOUT`] より長く待たない。UIスレッドは止めない。
+    fn defer_quit(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         if self.lsp.is_some() {
             for command in self.workspace.shutdown_language_servers() {
                 if self.external.is_waiting() {
@@ -240,7 +255,9 @@ impl GleditAppView {
         }
         self.external.abandon();
         self.formatters.clear();
-        if self.lsp.is_none() || !self.workspace.has_running_language_servers() {
+        self.workspace.save_history();
+        self.dispatch_effects(window, cx);
+        if !self.waits_for_language_servers() && !self.workspace.is_saving_history() {
             return false;
         }
         self.closing = true;
@@ -250,12 +267,43 @@ impl GleditAppView {
             cx.update(|cx| cx.quit());
         })
         .detach();
+        if self.workspace.is_saving_history() {
+            self.history_deadline();
+            let timeout = cx.background_executor().timer(HISTORY_SAVE_TIMEOUT);
+            cx.spawn(async move |this, cx| {
+                timeout.await;
+                // 終了した後は反映先がないため、エラーは無視する。
+                let _ = this.update(cx, |this, cx| this.give_up_history_save(cx));
+            })
+            .detach();
+        }
         cx.notify();
         true
     }
 
-    /// 言語サーバーの停止を待つ間の画面。入力で内容が変わらないように、入力を受け付ける要素を
-    /// 置かない。
+    fn waits_for_language_servers(&self) -> bool {
+        self.lsp.is_some() && self.workspace.has_running_language_servers()
+    }
+
+    /// 履歴の保存が期限までに終わらない場合は、待つのをやめる。
+    fn give_up_history_save(&mut self, cx: &mut Context<Self>) {
+        if !self.history_saving.settled && self.workspace.is_saving_history() {
+            report_history_timeout();
+            self.history_saving.settled = true;
+            self.finish_quit_if_ready(cx);
+        }
+    }
+
+    /// 終了の前に待つ処理がなくなっていれば終了する。
+    fn finish_quit_if_ready(&self, cx: &mut Context<Self>) {
+        let saving = !self.history_saving.settled && self.workspace.is_saving_history();
+        if !saving && !self.waits_for_language_servers() {
+            cx.quit();
+        }
+    }
+
+    /// 言語サーバーの停止と履歴の保存を待つ間の画面。入力で内容が変わらないように、入力を
+    /// 受け付ける要素を置かない。
     fn closing_view(&self) -> AnyElement {
         div()
             .flex()
@@ -280,7 +328,7 @@ impl GleditAppView {
 
     fn on_quit(&mut self, _: &Quit, window: &mut Window, cx: &mut Context<Self>) {
         if self.confirm_close(window, cx) {
-            self.quit(cx);
+            self.quit(window, cx);
         }
     }
 
@@ -729,6 +777,7 @@ pub fn run() {
     }
     // 既定の見た目で一度描画しないように、ウィンドウを開く前に読み込む。
     config_file::load_at_startup(&mut workspace, config_file::path_from_env());
+    workspace.set_history_path(history_path(|name| std::env::var_os(name)));
 
     // Each process has one window (ADR-0007), so closing it ends the process. macOS keeps an app
     // running without windows unless it is told otherwise.

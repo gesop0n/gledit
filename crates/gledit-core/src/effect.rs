@@ -13,6 +13,7 @@ use std::sync::atomic::AtomicBool;
 use tree_sitter::Tree;
 
 use crate::buffer::TextSnapshot;
+use crate::command_history::{HistoryChanges, HistoryData};
 use crate::file_io::{
     ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, check_external_change,
     load_utf8_file, normalize_path, save_file_atomic,
@@ -25,6 +26,7 @@ use crate::git::{
     DocumentDiff, DocumentHunk, FileDiff, GitDiffKind, GitStatus, HunkRestoration, HunkRevertError,
 };
 use crate::grep::{GrepOverlay, GrepResult, grep_project};
+use crate::history_io::{HistoryError, load_history, save_history};
 use crate::language::{LanguageDefinition, LanguageId};
 use crate::lsp::{LspCommand, LspEvent};
 use crate::position::ByteOffset;
@@ -221,6 +223,22 @@ pub enum WorkspaceEffect {
         request: RequestId,
         path: PathBuf,
     },
+    /// 履歴ファイル `path` を読み込み、[`WorkspaceEvent::HistoryLoaded`] で返す（ADR-0050）。
+    /// `cancel` が `true` になると中止する。
+    LoadHistory {
+        request: RequestId,
+        path: PathBuf,
+        cancel: Arc<AtomicBool>,
+    },
+    /// 履歴ファイル `path` の最新の内容へ `changes` を適用して保存し、
+    /// [`WorkspaceEvent::HistorySaved`] で返す。呼び出し側は、最後まで実行する。`cancel` が `true`
+    /// になると、書き込まずに中止する。
+    SaveHistory {
+        request: RequestId,
+        path: PathBuf,
+        changes: HistoryChanges,
+        cancel: Arc<AtomicBool>,
+    },
     /// 絶対パス `path` のLSPプロジェクトルートを、[`ProjectScope::lsp_root`](crate::ProjectScope::lsp_root)
     /// の規則で解決し、[`WorkspaceEvent::LspRootResolved`] で返す（ADR-0017、ADR-0020）。
     ResolveLspRoot {
@@ -316,6 +334,14 @@ pub enum WorkspaceEvent {
     ConfigLoaded {
         request: RequestId,
         result: ConfigFileResult,
+    },
+    HistoryLoaded {
+        request: RequestId,
+        result: Result<HistoryData, HistoryError>,
+    },
+    HistorySaved {
+        request: RequestId,
+        result: Result<(), HistoryError>,
     },
     LspRootResolved {
         request: RequestId,
@@ -458,13 +484,15 @@ impl WorkspaceEffect {
             | Self::ScheduleLspRequestTimeout { request, .. }
             | Self::ReadDirectory { request, .. }
             | Self::FileOperation { request, .. }
-            | Self::LoadConfig { request, .. } => Some(*request),
+            | Self::LoadConfig { request, .. }
+            | Self::LoadHistory { request, .. }
+            | Self::SaveHistory { request, .. } => Some(*request),
             Self::WriteClipboard(_) | Self::Lsp(_) => None,
         }
     }
 
-    /// 置き換えの単位。保存（保存前の整形を含む）とファイル操作は最後まで実行する必要があるため
-    /// `None` を返す。
+    /// 置き換えの単位。保存（保存前の整形を含む）、ファイル操作、履歴の読み書きは最後まで
+    /// 実行する必要があるため `None` を返す。
     pub fn slot(&self) -> Option<TaskSlot> {
         match self {
             Self::ListFiles { .. } => Some(TaskSlot::FileIndex),
@@ -495,6 +523,8 @@ impl WorkspaceEffect {
             Self::SaveFile { .. }
             | Self::FormatDocument { for_save: true, .. }
             | Self::FileOperation { .. }
+            | Self::LoadHistory { .. }
+            | Self::SaveHistory { .. }
             | Self::WriteClipboard(_)
             | Self::Lsp(_) => None,
         }
@@ -518,6 +548,23 @@ impl WorkspaceEffect {
             | Self::LoadGitDiff { .. }
             | Self::LoadDocumentDiff { .. }
             | Self::LoadHunkRevert { .. } => return None,
+            Self::LoadHistory {
+                request,
+                path,
+                cancel,
+            } => WorkspaceEvent::HistoryLoaded {
+                request,
+                result: load_history(&path, &cancel),
+            },
+            Self::SaveHistory {
+                request,
+                path,
+                changes,
+                cancel,
+            } => WorkspaceEvent::HistorySaved {
+                request,
+                result: save_history(&path, &changes, &cancel),
+            },
             Self::ScheduleLspSync { request, document } => {
                 WorkspaceEvent::LspSyncDue { request, document }
             }

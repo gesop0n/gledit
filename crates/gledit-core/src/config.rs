@@ -30,8 +30,22 @@ const INDENT_WIDTH_RANGE: RangeInclusive<usize> = 1..=16;
 pub struct Config {
     pub editor: EditorConfig,
     pub theme: ThemeConfig,
+    pub history: HistoryConfig,
     /// 言語キーごとの上書き。
     pub languages: BTreeMap<String, LanguageConfig>,
+}
+
+/// `[history]`（ADR-0050）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryConfig {
+    /// `false` なら、履歴ファイルを読み書きしない。
+    pub enabled: bool,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 /// `[editor]`。
@@ -461,13 +475,27 @@ impl Validator {
         let editor = self.editor(editor);
         let theme = self.table(&mut root, "", "theme");
         let theme = self.theme(theme);
+        let history = self.table(&mut root, "", "history");
+        let history = self.history(history);
         let languages = self.table(&mut root, "", "languages");
         let languages = self.languages(languages);
         self.unknown_keys("", &root);
         Config {
             editor,
             theme,
+            history,
             languages,
+        }
+    }
+
+    fn history(&mut self, mut table: toml::Table) -> HistoryConfig {
+        const PATH: &str = "history";
+        let enabled = self.field(&mut table, PATH, "enabled", "true or false", |value| {
+            value.as_bool()
+        });
+        self.unknown_keys(PATH, &table);
+        HistoryConfig {
+            enabled: enabled.unwrap_or(HistoryConfig::default().enabled),
         }
     }
 

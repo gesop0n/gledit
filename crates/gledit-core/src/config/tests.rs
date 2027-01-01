@@ -583,3 +583,20 @@ fn a_non_boolean_format_on_save_is_reported_and_ignored() {
         ]
     );
 }
+
+#[test]
+fn history_persistence_can_be_disabled() {
+    assert!(valid("").history.enabled);
+    assert!(!valid("[history]\nenabled = false").history.enabled);
+
+    let (config, warnings) = loaded("[history]\nenabled = \"no\"\nlimit = 5");
+
+    assert!(config.history.enabled);
+    assert_eq!(
+        warnings,
+        [
+            "history.enabled must be true or false",
+            "unknown key history.limit"
+        ]
+    );
+}

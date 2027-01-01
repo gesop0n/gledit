@@ -1668,6 +1668,7 @@ version = "0.1.0"
 dependencies = [
  "crop",
  "ignore",
+ "libc",
  "nucleo-matcher",
  "serde",
  "serde_json",
