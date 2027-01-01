@@ -52,3 +52,6 @@ Gleditの設計判断を記録するディレクトリである。
 | [0037](./0037-editor-hunk-navigation-and-preview.md) | 本文でのGitハンク移動（]c / [c）とハンクプレビュー（<Space>hp）を採用する | 採用 | 2027-01-01 |
 | [0038](./0038-substitute-confirm-apply-and-undo.md) | 固定文字列置換（:s / :%s）の確認操作・一括適用・1回Undo統合を採用する | 採用 | 2027-01-01 |
 | [0039](./0039-adr-doc-lint-tool.md) | 独立Rustクレート（tools/doc-lint）によるADR構造・文章検証を採用する | 採用 | 2027-01-01 |
+| [0040](./0040-ui-design-system-chrome-and-motion.md) | UIデザイン基盤・テーマ色継承・クローム刷新と非ブロッキングモーションを採用する | 採用 | 2027-01-01 |
+| [0041](./0041-popup-and-picker-semantic-styling.md) | ポップアップの意味種別モデルとピッカーの視覚統一を採用する | 採用 | 2027-01-01 |
+| [0042](./0042-sidebar-material-icons-and-git-view-styling.md) | サイドバーのMaterial内蔵SVGアイコン・インデントガイドとGitビュー視覚統一を採用する | 採用 | 2027-01-01 |
