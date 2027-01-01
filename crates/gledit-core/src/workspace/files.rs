@@ -465,8 +465,12 @@ impl Workspace {
                 // タブやディスクの状態は変わらない。
                 return;
             }
-            // 置換の適用を接続するまで、Workspaceは照合を要求しない。
-            WorkspaceEvent::SubstituteMatchesFound { .. } => return,
+            WorkspaceEvent::SubstituteMatchesFound {
+                request,
+                document,
+                revision,
+                result,
+            } => self.on_substitute_matches_found(request, document, revision, result),
             WorkspaceEvent::SyntaxParsed {
                 request,
                 document,
@@ -584,6 +588,8 @@ impl Workspace {
                 }
             }
         }
+        // 再読み込みや整形で本文が変わった場合は、置換の確認をすぐに終える。
+        self.discard_stale_substitution();
         // 読み込みや保存で、タブの追加・削除や名前の変更が起こる。
         self.refresh_buffer_picker();
         self.refresh_disk_status();
@@ -608,10 +614,13 @@ impl Workspace {
             Err(err) => {
                 let deleted = matches!(&err, FileIoError::Io(err) if err.kind() == ErrorKind::NotFound)
                     && entry.file.as_ref().is_some_and(|file| file.existed_on_disk);
-                if deleted {
-                    entry.disk = DiskState::Deleted;
-                } else if reload.after_check {
-                    entry.disk = DiskState::Conflict;
+                if deleted || reload.after_check {
+                    entry.disk = if deleted {
+                        DiskState::Deleted
+                    } else {
+                        DiskState::Conflict
+                    };
+                    self.cancel_substitute_for(document);
                 }
                 self.cancel_goto(document);
                 let message = format!("Reload failed: {err}");
@@ -646,6 +655,7 @@ impl Workspace {
             .is_none_or(|own| own.fingerprint.content_hash != file.fingerprint.content_hash);
         if disk_changed {
             entry.disk = DiskState::Conflict;
+            self.cancel_substitute_for(document);
             self.report_disk_state(document);
         } else {
             self.report(document, "Reload canceled because the buffer was edited");
@@ -749,8 +759,10 @@ impl Workspace {
                 entry.disk = DiskState::InSync;
             }
             Ok(ExternalChange::ContentChanged(_)) => {
-                if entry.document.is_dirty() {
-                    entry.disk = DiskState::Conflict;
+                let dirty = entry.document.is_dirty();
+                self.cancel_substitute_for(document);
+                if dirty {
+                    self.entry_mut(document).disk = DiskState::Conflict;
                     self.report_disk_state(document);
                 } else {
                     self.request_reload(document, false, true);
@@ -759,6 +771,7 @@ impl Workspace {
             Ok(ExternalChange::Missing) => {
                 if entry.file.as_ref().is_some_and(|file| file.existed_on_disk) {
                     entry.disk = DiskState::Deleted;
+                    self.cancel_substitute_for(document);
                     self.report_disk_state(document);
                 } else {
                     // このバッファがまだ作っていないファイルは、なくなれば食い違いもない。
@@ -1029,6 +1042,7 @@ impl Workspace {
         } else {
             DiskState::Conflict
         };
+        self.cancel_substitute_for(document);
         if let Some(message) = self.save_aborted_message(document) {
             self.report_save_error(document, message);
             self.track_disk_status(DiskStatusKind::SaveAborted(document));

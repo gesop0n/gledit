@@ -20,6 +20,7 @@ mod popup;
 mod theme;
 mod tree_view;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
@@ -28,9 +29,9 @@ use std::time::Duration;
 use gledit_core::{
     CommandLineKind, CursorStyle, DEFAULT_FONT_FAMILY, DiagnosticCounts, KeyCode, KeyEvent,
     KeyModifiers, LaunchTarget, LspCommand, LspEvent, Overlay, PaneId, ProjectScope, RequestId,
-    SearchDirection, TabSummary, TaskSlot, TextStyleKind, ThemeColor, ThemeConfig, VimMode,
-    VimOutcome, Workspace, WorkspaceEffect, WorkspaceEvent, fit_end, formatter_input,
-    parse_launch_args,
+    SearchDirection, SubstitutePrompt, TabSummary, TaskSlot, TextStyleKind, ThemeColor,
+    ThemeConfig, VimMode, VimOutcome, Workspace, WorkspaceEffect, WorkspaceEvent, fit_end,
+    formatter_input, parse_launch_args,
 };
 use gpui::{
     AnyElement, App, AsyncApp, Bounds, Canvas, ClipboardItem, ContentMask, Context, Div, Entity,
@@ -975,9 +976,21 @@ impl Render for GleditAppView {
                 .into_any_element()
         };
         self.layout.status_path = None;
-        // 入力欄、削除確認、保存の失敗などのメッセージは、ブランチ名より優先して中央の幅を
-        // すべて使う（ADR-0031）。
+        let substitute = self.workspace.substitute_prompt().map(|prompt| {
+            let SubstitutePrompt {
+                replacement,
+                current,
+                total,
+            } = prompt;
+            (
+                replacement.to_string(),
+                format!("'? (y/n/a/q) [{current}/{total}]"),
+            )
+        });
+        // 入力欄、削除や置換の確認、保存の失敗などのメッセージは、ブランチ名より優先して中央の
+        // 幅をすべて使う（ADR-0031）。
         let center_first = mode == VimMode::Command
+            || substitute.is_some()
             || confirm_delete.is_some()
             || self.workspace.status_message().is_some();
         self.layout.status_branch = self
@@ -997,6 +1010,11 @@ impl Render for GleditAppView {
             input_line_element(cx.entity(), InputField::CommandLine)
                 .flex_1()
                 .mr_3()
+                .into_any_element()
+        } else if let Some((replacement, answers)) = substitute {
+            // 削除の確認と同じく、非同期の通知より優先する。狭い幅では置換後の文字列を省略して、
+            // 答えのキーと番号を残す。
+            fitted_path_element(cx.entity(), "Replace with '", replacement, answers)
                 .into_any_element()
         } else if let Some(path) = confirm_delete {
             // 非同期の通知が届いても、次のキーが確認への返答であることを示し続ける。
@@ -1260,8 +1278,9 @@ fn fitted_path_element(
     view: Entity<GleditAppView>,
     prefix: &'static str,
     path: String,
-    suffix: &'static str,
+    suffix: impl Into<Cow<'static, str>>,
 ) -> Canvas<ShapedLine> {
+    let suffix = suffix.into();
     canvas(
         move |bounds, window, _cx| {
             let style = window.text_style();
@@ -1272,7 +1291,7 @@ fn fitted_path_element(
                     .text_system()
                     .shape_line(SharedString::from(text), font_size, &[run], None)
             };
-            let text = fit_framed(prefix, &path, suffix, |text| {
+            let text = fit_framed(prefix, &path, &suffix, |text| {
                 shape(text.to_string()).width() <= bounds.size.width
             });
             shape(text)

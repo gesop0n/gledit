@@ -101,7 +101,7 @@ pub use workspace::{
     DiagnosticCounts, FILE_LIMIT, FILE_TREE_DEFAULT_WIDTH, FILE_TREE_INDENT,
     FILE_TREE_MARKER_COLUMNS, FILE_TREE_MIN_WIDTH, FILE_TREE_PADDING, FILE_TREE_WIDTH_STEP,
     FileTreeView, Focus, GitViewState, LocationPickerKind, Overlay, PaneFocus, PickerDiagnostic,
-    PickerRow, PickerState, PopupKind, ReadOnlyPopup, TabSummary, Workspace,
+    PickerRow, PickerState, PopupKind, ReadOnlyPopup, SubstitutePrompt, TabSummary, Workspace,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

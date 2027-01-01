@@ -40,10 +40,13 @@ pub enum LocationPickerKind {
     Implementations,
 }
 
-/// 実際にキー入力とIMEを受け取る対象。`Overlay`、コマンドライン、ペインの順に優先する。
+/// 実際にキー入力とIMEを受け取る対象。`Overlay`、置換の確認、コマンドライン、ペインの順に
+/// 優先する。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
     Overlay(Overlay),
+    /// `:s` の `c` フラグの確認（ADR-0038）。
+    ConfirmSubstitute,
     CommandLine,
     Pane(PaneFocus),
 }
@@ -52,6 +55,8 @@ impl Workspace {
     pub fn active_focus(&self) -> Focus {
         if let Some(overlay) = self.overlay() {
             Focus::Overlay(overlay)
+        } else if self.is_confirming_substitute() {
+            Focus::ConfirmSubstitute
         } else if self.vim.mode() == VimMode::Command {
             Focus::CommandLine
         } else {
@@ -64,6 +69,7 @@ impl Workspace {
     pub fn accepts_text_input(&self) -> bool {
         match self.active_focus() {
             Focus::Overlay(_) => !self.is_picker_accepting(),
+            Focus::ConfirmSubstitute => false,
             Focus::CommandLine => true,
             Focus::Pane(PaneFocus::Editor) => self.vim.accepts_text_input(),
             Focus::Pane(PaneFocus::GitChanges | PaneFocus::DiffView | PaneFocus::FileTree) => false,

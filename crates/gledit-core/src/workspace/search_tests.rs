@@ -13,7 +13,7 @@ fn session(text: &str, keys: &str) -> Workspace {
     ws
 }
 
-fn cursor(ws: &Workspace) -> (usize, usize) {
+pub(super) fn cursor(ws: &Workspace) -> (usize, usize) {
     let point = ws
         .document()
         .buffer()
@@ -34,11 +34,11 @@ fn highlighted(ws: &Workspace, kind: BackgroundKind) -> Vec<(usize, Range<usize>
         .collect()
 }
 
-fn matches(ws: &Workspace) -> Vec<(usize, Range<usize>)> {
+pub(super) fn matches(ws: &Workspace) -> Vec<(usize, Range<usize>)> {
     highlighted(ws, BackgroundKind::SearchMatch)
 }
 
-fn active(ws: &Workspace) -> Vec<(usize, Range<usize>)> {
+pub(super) fn active(ws: &Workspace) -> Vec<(usize, Range<usize>)> {
     highlighted(ws, BackgroundKind::ActiveSearchMatch)
 }
 

@@ -76,6 +76,7 @@ impl Workspace {
     pub(super) fn leave_active_view(&mut self) {
         self.interrupt_pending_open();
         self.pending_goto = None;
+        self.cancel_substitute_confirmation();
         // ピッカーの検索欄の未確定文字は、表示の切り替えでは破棄しない。
         self.active_view_mut().clear_composition();
         self.cancel_command_line();

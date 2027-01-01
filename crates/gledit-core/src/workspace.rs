@@ -25,6 +25,7 @@ mod picker;
 mod popup;
 mod render;
 mod search;
+mod substitute;
 mod syntax;
 mod tabs;
 
@@ -89,6 +90,8 @@ mod scroll_tests;
 #[cfg(test)]
 mod search_tests;
 #[cfg(test)]
+mod substitute_tests;
+#[cfg(test)]
 mod syntax_tests;
 #[cfg(test)]
 mod tab_tests;
@@ -131,6 +134,7 @@ use picker::Picker;
 use popup::PopupState;
 use render::ComposedLine;
 use search::SearchState;
+use substitute::SubstituteState;
 use syntax::ParseRequest;
 
 pub use diagnostics::DiagnosticCounts;
@@ -142,6 +146,7 @@ pub use focus::{Focus, LocationPickerKind, Overlay, PaneFocus};
 pub use git::GitViewState;
 pub use picker::{FILE_LIMIT, PickerDiagnostic, PickerRow, PickerState};
 pub use popup::{PopupKind, ReadOnlyPopup};
+pub use substitute::SubstitutePrompt;
 
 /// タブ一覧の表示に使う情報。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -270,6 +275,7 @@ pub struct Workspace {
     vim: VimState,
     registers: Registers,
     search: SearchState,
+    substitute: SubstituteState,
     languages: Arc<LanguageRegistry>,
     settings: Settings,
     /// IME preedit of the command line. The document's preedit lives on [`EditorView`].
@@ -339,6 +345,7 @@ impl Workspace {
             vim: VimState::new(),
             registers: Registers::default(),
             search: SearchState::default(),
+            substitute: SubstituteState::default(),
             languages: LanguageRegistry::builtin(),
             settings,
             command_composition: None,
@@ -497,6 +504,8 @@ impl Workspace {
         self.sync_language_servers();
         // 診断の受け取りや破棄、本文や開いている文書の変化を、診断の一覧へ反映する。
         self.refresh_diagnostics_picker();
+        // ピッカーを開く操作や、保存の完了でタブを閉じる処理の後も、確認を残さない。
+        self.discard_stale_substitution();
         // キー以外の操作、読み込みの結果、サーバーの停止で条件が変わった場合も取り消す。
         self.cancel_stale_lsp_request();
         self.dismiss_stale_popup();
@@ -663,7 +672,10 @@ impl Workspace {
         drawn_lines: usize,
         viewport_columns: usize,
     ) {
-        let cursor = self.cursor_columns();
+        // 置換の確認中は、カーソルの代わりに確認中の一致を表示範囲に入れる。
+        let cursor = self
+            .substitute_candidate_columns()
+            .unwrap_or_else(|| self.cursor_columns());
         let (line, column, width) = cursor;
         let line_count = self.document().buffer().line_count();
         let view = self.active_view_mut();
@@ -707,7 +719,8 @@ impl Workspace {
             .unwrap_or(0)
     }
 
-    /// キー入力を、オーバーレイ、コマンドライン、ペインの順に優先して処理する（ADR-0010）。
+    /// キー入力を、オーバーレイ、置換の確認、コマンドライン、ペインの順に優先して処理する
+    /// （ADR-0010、ADR-0038）。
     ///
     /// 読み取り専用ポップアップはキーで閉じる。`Esc` は閉じるだけに使い、ほかのキーは閉じた後に
     /// そのまま処理する（ADR-0032）。
@@ -717,8 +730,12 @@ impl Workspace {
         if self.popup.take().is_some() && key.code == KeyCode::Escape {
             return VimOutcome::Consumed;
         }
+        self.discard_stale_substitution();
         if self.picker.is_some() {
             return self.handle_picker_key(key);
+        }
+        if self.is_confirming_substitute() {
+            return self.handle_substitute_key(key);
         }
         if self.vim.mode() != VimMode::Command {
             if self.is_git_view_open() {
@@ -781,13 +798,20 @@ impl Workspace {
     }
 
     fn execute_command(&mut self, cmd: EditorCommand) {
-        // 診断の一覧とハンクの操作は、保存の失敗の表示を残す場合があるため、各処理で消す。
-        if !matches!(
-            cmd,
-            EditorCommand::OpenDiagnosticsPicker
-                | EditorCommand::GoToHunk { .. }
-                | EditorCommand::PreviewHunk
-        ) {
+        // 診断の一覧、ハンクの操作、置換は、保存の失敗の表示を残す場合があるため、各処理で消す。
+        let keep_save_error = self.showing_save_error
+            && matches!(
+                cmd,
+                EditorCommand::ExecuteExCommand(ExCommand::Substitute(_))
+            );
+        if !keep_save_error
+            && !matches!(
+                cmd,
+                EditorCommand::OpenDiagnosticsPicker
+                    | EditorCommand::GoToHunk { .. }
+                    | EditorCommand::PreviewHunk
+            )
+        {
             self.clear_status();
         }
         // 結果を待っている移動は、後の操作を追い越さないように取り消す。
@@ -900,12 +924,7 @@ impl Workspace {
             ExCommand::Format => self.format_document(),
             ExCommand::ReloadConfig => self.reload_config(),
             ExCommand::LspRestart => self.restart_language_server(),
-            ExCommand::Substitute(Ok(_)) => {
-                self.status_message = Some("Substitute is not supported yet".to_string());
-            }
-            ExCommand::Substitute(Err(error)) => {
-                self.status_message = Some(error.to_string());
-            }
+            ExCommand::Substitute(parsed) => self.run_substitute(parsed),
             ExCommand::Unknown(cmd) => {
                 self.status_message = Some(format!("Unknown command: :{cmd}"));
             }

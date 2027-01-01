@@ -206,6 +206,7 @@ impl Workspace {
             && self.overlay().is_none()
             && self.pane_focus == PaneFocus::Editor
             && self.composition().is_none()
+            && !self.is_confirming_substitute()
     }
 
     /// 作業ディレクトリもファイルを開く要求もなく、空の無名バッファだけがあるか。操作の途中で

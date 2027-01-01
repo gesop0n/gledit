@@ -123,6 +123,27 @@ fn literal(pattern: &str) -> SearchQuery {
     }
 }
 
+/// 文書の順に並ぶ重ならない `ranges` のうち、`lines` の行に重なるもの。
+pub(super) fn ranges_in_lines<'a>(
+    buffer: &TextBuffer,
+    ranges: &'a [Range<ByteOffset>],
+    lines: &Range<usize>,
+) -> &'a [Range<ByteOffset>] {
+    let start = buffer
+        .line_start_byte(lines.start)
+        .unwrap_or(buffer.byte_len());
+    let end = lines
+        .end
+        .checked_sub(1)
+        .and_then(|line| buffer.line_end_byte(line))
+        .unwrap_or(buffer.byte_len());
+    let first = ranges.partition_point(|range| range.end <= start);
+    let last = ranges
+        .partition_point(|range| range.start <= end)
+        .max(first);
+    &ranges[first..last]
+}
+
 /// カーソル `head` から `direction` へ探すときの起点。前方では、カーソルの書記素の中から
 /// 始まる一致を飛ばす。
 fn search_from(buffer: &TextBuffer, head: ByteOffset, direction: SearchDirection) -> ByteOffset {
@@ -137,8 +158,18 @@ fn search_from(buffer: &TextBuffer, head: ByteOffset, direction: SearchDirection
 
 impl Workspace {
     pub(super) fn begin_search(&mut self, direction: SearchDirection, count: usize) {
+        self.search.input = Some(SearchInput {
+            direction,
+            count,
+            pattern: String::new(),
+            origin: self.current_origin(),
+            highlight_before: self.search.highlight,
+        });
+    }
+
+    fn current_origin(&self) -> Origin {
         let view = self.view();
-        let origin = Origin {
+        Origin {
             view: self.active_view_id(),
             selection: view.selection(),
             goal_column: view.goal_column(),
@@ -146,14 +177,23 @@ impl Workspace {
             scroll_left_column: view.scroll_left_column,
             seen_cursor: view.seen_cursor,
             seen_viewport: view.seen_viewport,
+        }
+    }
+
+    /// `edit` で表示中の本文を変更する。検索欄の入力中は、カーソルが候補の表示に使われている
+    /// ため、開始前の表示に戻してから変更し、変更後の表示を開始位置にして候補を探し直す。
+    pub(super) fn edit_under_search_input(&mut self, edit: impl FnOnce(&mut Self)) {
+        let Some(origin) = self.search.input.as_ref().map(|input| input.origin) else {
+            return edit(self);
         };
-        self.search.input = Some(SearchInput {
-            direction,
-            count,
-            pattern: String::new(),
-            origin,
-            highlight_before: self.search.highlight,
-        });
+        self.restore_origin(&origin);
+        edit(self);
+        let origin = self.current_origin();
+        if let Some(input) = &mut self.search.input {
+            input.origin = origin;
+            input.pattern.clear();
+        }
+        self.sync_search_input();
     }
 
     /// 検索欄の確定済みの文字列が変わっていれば、開始前の位置から最初の一致へ移動し直す。
@@ -378,20 +418,8 @@ impl Workspace {
         };
 
         let buffer = document.buffer();
-        let start = buffer
-            .line_start_byte(lines.start)
-            .unwrap_or(buffer.byte_len());
-        let end = lines
-            .end
-            .checked_sub(1)
-            .and_then(|line| buffer.line_end_byte(line))
-            .unwrap_or(buffer.byte_len());
         let ranges = results.matches.ranges();
-        let first = ranges.partition_point(|range| range.end <= start);
-        let last = ranges
-            .partition_point(|range| range.start <= end)
-            .max(first);
-        decorations.search_matches = ranges[first..last].to_vec();
+        decorations.search_matches = ranges_in_lines(buffer, ranges, lines).to_vec();
 
         if active {
             let head = view.selection().head;

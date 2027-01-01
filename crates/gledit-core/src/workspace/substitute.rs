@@ -1,0 +1,370 @@
+//! `:s` / `:%s` の照合の要求、`c` フラグの確認、一括適用（ADR-0038）。
+//!
+//! 照合は [`WorkspaceEffect::FindSubstituteMatches`] で呼び出し側に任せる。確認中は本文を
+//! 変更せず、答えがそろってから、置き換える一致を1回のUndoで戻せる編集にまとめて適用する。
+
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::search::ranges_in_lines;
+use super::{PaneFocus, Workspace};
+use crate::editor::clamp_normal_cursor;
+use crate::effect::{RequestId, WorkspaceEffect};
+use crate::history::TextEdit;
+use crate::position::ByteOffset;
+use crate::render::Decorations;
+use crate::selection::Selection;
+use crate::substitute::{
+    SUBSTITUTE_MATCH_LIMIT, SubstituteCommand, SubstituteError, SubstituteMatchResult,
+    SubstituteSpec,
+};
+use crate::vim::{KeyCode, KeyEvent, VimMode, VimOutcome};
+use crate::{DocumentId, DocumentRevision, EditorView, ViewId};
+
+/// `c` フラグの確認中に、利用者に尋ねる内容。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubstitutePrompt<'a> {
+    /// 置き換えた後の文字列。
+    pub replacement: &'a str,
+    /// 確認中の一致の番号（1始まり）。
+    pub current: usize,
+    pub total: usize,
+}
+
+/// 照合の結果の待ちと確認は、同時には存在しない。
+#[derive(Debug, Default)]
+pub(super) struct SubstituteState {
+    pending: Option<PendingSubstitute>,
+    confirmation: Option<Confirmation>,
+}
+
+/// 結果を待っている照合。破棄すると走査を打ち切らせる。
+#[derive(Debug)]
+struct PendingSubstitute {
+    request: RequestId,
+    view: ViewId,
+    document: DocumentId,
+    revision: DocumentRevision,
+    spec: SubstituteSpec,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for PendingSubstitute {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
+struct Confirmation {
+    view: ViewId,
+    document: DocumentId,
+    revision: DocumentRevision,
+    replacement: String,
+    /// 文書の順に並ぶ、すべての一致。1件以上ある。
+    matches: Vec<Range<ByteOffset>>,
+    /// 確認中の一致の添字。これより前は答えが決まっている。
+    current: usize,
+    /// 置き換えると答えた一致。
+    accepted: Vec<Range<ByteOffset>>,
+}
+
+impl Workspace {
+    /// `:s` / `:%s`。前の照合は打ち切る。
+    pub(super) fn run_substitute(&mut self, parsed: Result<SubstituteCommand, SubstituteError>) {
+        self.substitute = SubstituteState::default();
+        let buffer = self.document().buffer();
+        let current_line = buffer.byte_to_point(self.view().selection().head).line;
+        let line_count = buffer.line_count();
+        let resolved = parsed.and_then(|command| {
+            let lines = command.range.resolve(current_line, line_count)?;
+            Ok((command.spec, lines))
+        });
+        let (spec, lines) = match resolved {
+            Ok(resolved) => resolved,
+            Err(error) => return self.report_substitute(&error.to_string()),
+        };
+
+        let request = self.alloc_request_id();
+        let document = self.view().document_id();
+        let revision = self.document().revision();
+        let snapshot = self.document().snapshot();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.substitute.pending = Some(PendingSubstitute {
+            request,
+            view: self.active_view_id(),
+            document,
+            revision,
+            spec: spec.clone(),
+            cancel: cancel.clone(),
+        });
+        self.effects.push(WorkspaceEffect::FindSubstituteMatches {
+            request,
+            document,
+            revision,
+            snapshot,
+            spec,
+            lines,
+            limit: SUBSTITUTE_MATCH_LIMIT,
+            cancel,
+        });
+    }
+
+    pub(super) fn on_substitute_matches_found(
+        &mut self,
+        request: RequestId,
+        document: DocumentId,
+        revision: DocumentRevision,
+        result: SubstituteMatchResult,
+    ) {
+        let Some(pending) = self
+            .substitute
+            .pending
+            .take_if(|pending| pending.request == request)
+        else {
+            return;
+        };
+        // 一致の位置は照合した本文にだけ合う（ADR-0009）。カーソルと移動履歴は要求したビューの
+        // ものを使うため、同じ本文を表示する別のペインには適用しない。
+        if pending.view != self.active_view_id()
+            || document != self.view().document_id()
+            || revision != self.document().revision()
+        {
+            return;
+        }
+        let matches = match result {
+            SubstituteMatchResult::Canceled => return,
+            SubstituteMatchResult::TooMany { limit } => {
+                return self.report_substitute(&format!(
+                    "Too many matches (limit: {limit}); substitution aborted"
+                ));
+            }
+            SubstituteMatchResult::Matched { matches, .. } => matches,
+        };
+        if matches.is_empty() {
+            return self.report_substitute(&format!("Pattern not found: {}", pending.spec.pattern));
+        }
+        // 入力の途中で適用すると入力中の編集と1つのUndo単位になり、確認を始めると残りのキーが
+        // 答えになる。コマンドラインの入力は本文と別なので、確認しない置換は適用する。
+        let typing_command = self.vim.mode() == VimMode::Command
+            && self.overlay().is_none()
+            && self.pane_focus == PaneFocus::Editor;
+        if !(self.is_idle() || typing_command && !pending.spec.confirm) {
+            return self.report_substitute("Substitute canceled by another operation");
+        }
+        if pending.spec.confirm {
+            // 最初の一致がカーソルと同じ位置でも、ホイールで画面外にしていれば表示する。
+            self.active_view_mut().seen_cursor = None;
+            self.substitute.confirmation = Some(Confirmation {
+                view: self.active_view_id(),
+                document,
+                revision,
+                replacement: pending.spec.replacement.clone(),
+                matches,
+                current: 0,
+                accepted: Vec::new(),
+            });
+        } else {
+            self.edit_under_search_input(|ws| {
+                ws.apply_substitution(&matches, &pending.spec.replacement);
+            });
+        }
+    }
+
+    /// `c` フラグの確認中に尋ねる内容。確認中でなければ `None`。
+    pub fn substitute_prompt(&self) -> Option<SubstitutePrompt<'_>> {
+        self.substitute
+            .confirmation
+            .as_ref()
+            .map(|confirmation| SubstitutePrompt {
+                replacement: &confirmation.replacement,
+                current: confirmation.current + 1,
+                total: confirmation.matches.len(),
+            })
+    }
+
+    pub(super) fn is_confirming_substitute(&self) -> bool {
+        self.substitute.confirmation.is_some()
+    }
+
+    /// 確認中のキー入力。答えのキー以外は、本文に渡さずに捨てる。
+    pub(super) fn handle_substitute_key(&mut self, key: KeyEvent) -> VimOutcome {
+        if key.modifiers.meta {
+            return VimOutcome::Ignored;
+        }
+        let Some(confirmation) = &mut self.substitute.confirmation else {
+            return VimOutcome::Ignored;
+        };
+        let finished = match key.code {
+            KeyCode::Escape => true,
+            _ if key.modifiers.ctrl => return VimOutcome::Consumed,
+            KeyCode::Char(answer @ ('y' | 'n')) => {
+                if answer == 'y' {
+                    let accepted = confirmation.matches[confirmation.current].clone();
+                    confirmation.accepted.push(accepted);
+                }
+                confirmation.current += 1;
+                confirmation.current == confirmation.matches.len()
+            }
+            KeyCode::Char('a') => {
+                let rest = &confirmation.matches[confirmation.current..];
+                confirmation.accepted.extend_from_slice(rest);
+                true
+            }
+            KeyCode::Char('q') => true,
+            _ => return VimOutcome::Consumed,
+        };
+        if finished && let Some(confirmation) = self.substitute.confirmation.take() {
+            // 表示は確認中の一致へ移しているため、次の追従でカーソルへ戻す。
+            self.active_view_mut().seen_cursor = None;
+            self.apply_substitution(&confirmation.accepted, &confirmation.replacement);
+        }
+        VimOutcome::Consumed
+    }
+
+    /// 文書の順に並ぶ `matches` を `replacement` に置き換え、1回のUndoで戻せる編集にする。
+    fn apply_substitution(&mut self, matches: &[Range<ByteOffset>], replacement: &str) {
+        let Some((last, earlier)) = matches.split_last() else {
+            return self.report_substitute("0 substitutions");
+        };
+        let document = self.view().document_id();
+        let buffer = self.document().buffer();
+        let line_of = |range: &Range<ByteOffset>| buffer.byte_to_point(range.start).line;
+        let lines = matches.chunk_by(|a, b| line_of(a) == line_of(b)).count();
+        // 最後の一致の先頭は、それより前の置き換えで増減した長さだけずれる。
+        let removed: usize = earlier
+            .iter()
+            .map(|range| range.end.0 - range.start.0)
+            .sum();
+        let head = ByteOffset(last.start.0 + earlier.len() * replacement.len() - removed);
+
+        let from = self.current_place();
+        let revision = self.document().revision();
+        let selection = self.view().selection();
+        let text = &mut self.entry_mut(document).document;
+        text.begin_transaction(selection);
+        // 後ろから適用すると、残りの一致の位置がずれない。
+        text.apply_edits(
+            matches
+                .iter()
+                .rev()
+                .map(|range| TextEdit::new(range.clone(), replacement)),
+            selection,
+            selection,
+        );
+        let cursor = Selection::cursor(clamp_normal_cursor(text.buffer(), head));
+        text.commit_transaction(cursor);
+
+        let view = self.active_view_mut();
+        view.set_selection(cursor);
+        view.set_goal_column(None);
+        view.seen_cursor = None;
+        self.sync_views(document);
+        if self.document().revision() != revision {
+            self.cancel_history_open();
+            self.interrupt_external_open();
+        }
+        self.record_jump(from);
+
+        let count = matches.len();
+        let substitutions = if count == 1 {
+            "substitution"
+        } else {
+            "substitutions"
+        };
+        let unit = if lines == 1 { "line" } else { "lines" };
+        self.report_substitute(&format!("{count} {substitutions} on {lines} {unit}"));
+    }
+
+    /// 本文か表示が変わった照合と確認を破棄する。答えた分も適用しない。
+    pub(super) fn discard_stale_substitution(&mut self) {
+        let documents = &self.documents;
+        self.substitute.pending.take_if(|pending| {
+            documents
+                .get(&pending.document)
+                .is_none_or(|entry| entry.document.revision() != pending.revision)
+        });
+        let stale = self
+            .substitute
+            .confirmation
+            .as_ref()
+            .is_some_and(|confirmation| {
+                confirmation.view != self.active_view_id()
+                    || confirmation.revision != self.document().revision()
+                    || self.overlay().is_some()
+                    || self.pane_focus != PaneFocus::Editor
+            });
+        if stale {
+            self.cancel_substitute_confirmation();
+        }
+    }
+
+    /// 照合と確認を中止する。
+    pub(super) fn cancel_substitute(&mut self) {
+        self.substitute.pending = None;
+        self.cancel_substitute_confirmation();
+    }
+
+    /// `document` の照合と確認を中止する。外部の変更や削除に気付いた場合は、本文が変わる前でも、
+    /// 通知を確認の表示で隠さず、置き換えもしない。
+    pub(super) fn cancel_substitute_for(&mut self, document: DocumentId) {
+        self.substitute
+            .pending
+            .take_if(|pending| pending.document == document);
+        let confirming = self.substitute.confirmation.as_ref();
+        if confirming.is_some_and(|confirmation| confirmation.document == document) {
+            self.cancel_substitute_confirmation();
+        }
+    }
+
+    pub(super) fn cancel_substitute_confirmation(&mut self) {
+        let Some(confirmation) = self.substitute.confirmation.take() else {
+            return;
+        };
+        // 表示は確認中の一致へ移しているため、次の追従でカーソルへ戻す。
+        if let Some(view) = self.views.get_mut(&confirmation.view) {
+            view.seen_cursor = None;
+        }
+    }
+
+    /// `view` の可視行に重なる、答えが決まっていない一致。確認中の文書を表示していなければ
+    /// `None`。確認中の一致は、`active` のビューでだけ区別する。
+    pub(super) fn substitute_decorations(
+        &self,
+        view: &EditorView,
+        active: bool,
+        lines: &Range<usize>,
+    ) -> Option<Decorations> {
+        let confirmation = self
+            .substitute
+            .confirmation
+            .as_ref()
+            .filter(|confirmation| confirmation.document == view.document_id())?;
+        let buffer = self.documents[&confirmation.document].document.buffer();
+        let candidate = &confirmation.matches[confirmation.current];
+        let first = confirmation.current + usize::from(active);
+        Some(Decorations {
+            search_matches: ranges_in_lines(buffer, &confirmation.matches[first..], lines).to_vec(),
+            active_search_match: active.then(|| candidate.clone()),
+            ..Decorations::default()
+        })
+    }
+
+    /// 確認中の一致の `(行, 左端の表示列, 表示列数)`。カーソルの代わりに表示範囲へ入れる。
+    pub(super) fn substitute_candidate_columns(&self) -> Option<(usize, usize, usize)> {
+        let confirmation = self.substitute.confirmation.as_ref()?;
+        let candidate = &confirmation.matches[confirmation.current];
+        let buffer = self.document().buffer();
+        let tab_width = self.tab_width();
+        let column = |at| buffer.byte_to_display_column(at, tab_width).0;
+        let start = column(candidate.start);
+        let width = column(candidate.end).saturating_sub(start).max(1);
+        Some((buffer.byte_to_point(candidate.start).line, start, width))
+    }
+
+    /// 保存の失敗の表示は、置換の結果で置き換えない。
+    fn report_substitute(&mut self, message: &str) {
+        self.report_unless_save_failed(self.view().document_id(), message);
+    }
+}

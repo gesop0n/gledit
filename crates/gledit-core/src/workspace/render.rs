@@ -203,7 +203,10 @@ impl Workspace {
         let Some(target) = self.render_target(view) else {
             return Vec::new();
         };
-        let mut decorations = self.search_decorations(target.view, target.active, &lines);
+        // 置換の確認中は、置き換える候補と区別できるように検索の強調を重ねない。
+        let mut decorations = self
+            .substitute_decorations(target.view, target.active, &lines)
+            .unwrap_or_else(|| self.search_decorations(target.view, target.active, &lines));
         decorations.line_diffs = target
             .entry
             .document

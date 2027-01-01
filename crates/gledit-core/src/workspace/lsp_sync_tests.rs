@@ -20,8 +20,8 @@ use crate::{
 };
 
 /// UIの代わりに外部処理を実行する。送信の待ち時間と整形は、テストが時期を決める。
-struct Session {
-    ws: Workspace,
+pub(super) struct Session {
+    pub(super) ws: Workspace,
     root: PathBuf,
     /// 待ち時間が過ぎていない [`WorkspaceEffect::ScheduleLspSync`]。
     timers: Vec<(RequestId, DocumentId)>,
@@ -48,7 +48,10 @@ impl Session {
 
     /// `files` を順に開き、`sync` を `textDocumentSync` とするサーバーの準備を終える。返す指示は
     /// 準備を終えたときのもの。
-    fn ready(sync: Option<Value>, files: &[(&str, &str)]) -> (Self, TempDir, Vec<LspCommand>) {
+    pub(super) fn ready(
+        sync: Option<Value>,
+        files: &[(&str, &str)],
+    ) -> (Self, TempDir, Vec<LspCommand>) {
         let dir = TempDir::new();
         let mut session = Self::new(&dir.0);
         for (name, text) in files {
@@ -108,7 +111,7 @@ impl Session {
     }
 
     /// 1キーずつ外部処理を実行しながら入力する。
-    fn press(&mut self, keys: &str) -> Vec<LspCommand> {
+    pub(super) fn press(&mut self, keys: &str) -> Vec<LspCommand> {
         let mut commands = Vec::new();
         for ch in keys.chars() {
             type_keys(&mut self.ws, &ch.to_string());
@@ -118,7 +121,7 @@ impl Session {
     }
 
     /// 待っているすべての送信の待ち時間を、要求した順に過ぎさせる。
-    fn elapse(&mut self) -> Vec<LspCommand> {
+    pub(super) fn elapse(&mut self) -> Vec<LspCommand> {
         let mut commands = Vec::new();
         for (request, document) in std::mem::take(&mut self.timers) {
             self.ws
@@ -148,7 +151,7 @@ impl Session {
         self.drive()
     }
 
-    fn message(&mut self, message: JsonRpcMessage) -> Vec<LspCommand> {
+    pub(super) fn message(&mut self, message: JsonRpcMessage) -> Vec<LspCommand> {
         let server = self.server();
         self.event(LspEvent::Message {
             server: server.server,
@@ -181,17 +184,17 @@ impl Session {
         })
     }
 
-    fn text(&self) -> String {
+    pub(super) fn text(&self) -> String {
         let buffer = self.ws.document().buffer();
         buffer.slice_to_string(ByteOffset::ZERO..buffer.byte_len())
     }
 
-    fn uri(&self) -> String {
+    pub(super) fn uri(&self) -> String {
         file_uri(&self.ws.file().expect("a named buffer").canonical_path)
     }
 }
 
-fn incremental() -> Value {
+pub(super) fn incremental() -> Value {
     json!({"openClose": true, "change": 2, "save": {"includeText": true}})
 }
 
@@ -228,7 +231,7 @@ fn only(commands: &[LspCommand], method: &str) -> Value {
 
 /// 通知を受け取って、開いている文書のバージョンと本文を持つサーバー。
 #[derive(Default)]
-struct Server {
+pub(super) struct Server {
     documents: BTreeMap<String, (i64, String)>,
     /// `didSave` を受け取った時点の本文。
     saved: Vec<String>,
@@ -236,7 +239,7 @@ struct Server {
 
 impl Server {
     #[track_caller]
-    fn receive(&mut self, commands: &[LspCommand]) {
+    pub(super) fn receive(&mut self, commands: &[LspCommand]) {
         for (method, params) in notifications(commands) {
             let document = &params["textDocument"];
             let uri = document["uri"].as_str().expect("uri").to_string();
@@ -273,7 +276,7 @@ impl Server {
     }
 
     #[track_caller]
-    fn text(&self, uri: &str) -> &str {
+    pub(super) fn text(&self, uri: &str) -> &str {
         &self.documents[uri].1
     }
 }

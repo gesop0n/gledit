@@ -286,7 +286,7 @@ impl EditorLayout {
         let input_line = match workspace.active_focus() {
             Focus::Overlay(_) => Some(&self.picker_query),
             Focus::CommandLine => Some(&self.command_line),
-            Focus::Pane(_) => None,
+            Focus::ConfirmSubstitute | Focus::Pane(_) => None,
         };
         if let Some(input_line) = input_line {
             let input = input_line.as_ref()?;
