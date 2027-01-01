@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gledit_core::{
-    BackgroundKind, ByteOffset, DiffLineKind, DiffRowKind, DisplayColumn, LspServerState, Overlay,
-    PaneFocus, PaneId, TextStyleKind, ThemeColor, TokenKind, VimMode, Workspace, file_uri,
+    BackgroundKind, ByteOffset, DiffLineKind, DiffRowKind, DisplayColumn, LocationPickerKind,
+    LspServerState, Overlay, PaneFocus, PaneId, TextStyleKind, ThemeColor, TokenKind, VimMode,
+    Workspace, file_uri,
 };
 use gpui::{
     Action, App, AppContext as _, Bounds, ClipboardItem, Entity, EntityInputHandler,
@@ -687,7 +688,7 @@ fn rendered(view: &GleditAppView, line: usize) -> &RenderedLine {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 34] = [
+    let cases: [(&str, fn()); 35] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -760,6 +761,10 @@ pub fn run_all() {
             e2e_language_server_runs_with_the_app,
         ),
         ("e2e_go_to_definition", e2e_go_to_definition),
+        (
+            "e2e_lsp_references_type_definition_implementation",
+            e2e_lsp_references_type_definition_implementation,
+        ),
         ("e2e_lsp_diagnostics", e2e_lsp_diagnostics),
         (
             "e2e_commands_wait_for_the_command_environment",
@@ -1796,7 +1801,7 @@ fn e2e_go_to_definition() {
     std::fs::write(&definition, both).expect("write the definitions");
     gd(&mut harness);
     wait_until(&mut harness, &|harness| {
-        overlay(harness) == Some(Overlay::DefinitionPicker)
+        overlay(harness) == Some(Overlay::LocationPicker(LocationPickerKind::Definitions))
     });
     harness.capture("32_definition_picker");
     // 応答で開いた検索欄へ、IMEを経由して入力できる。
@@ -1812,6 +1817,187 @@ fn e2e_go_to_definition() {
     harness.cx.advance_clock(crate::LSP_REQUEST_TIMEOUT);
     harness.settle();
     assert_eq!(harness.status(), "LSP: definition timed out");
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// `gr` / `gy` / `gI` の応答が、移動と位置の候補の一覧の描画に反映される。
+fn e2e_lsp_references_type_definition_implementation() {
+    let temp = std::env::temp_dir().join(format!("gledit_e2e_locations_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).expect("create temp project");
+    let temp = temp.canonicalize().expect("canonical temp project");
+    std::fs::write(
+        temp.join("main.go"),
+        "package main\n\ntype Greeter interface{ Greet() }\n\nfunc use(g Greeter) { g.Greet() }\n",
+    )
+    .expect("write main.go");
+    std::fs::write(
+        temp.join("english.go"),
+        "package main\n\ntype English struct{}\n\nfunc (English) Greet() {}\n",
+    )
+    .expect("write english.go");
+    let mock = temp.join("mock_server.sh");
+    let log = temp.join("received.log");
+    std::fs::write(&mock, include_str!("lsp/mock_server.sh")).expect("write the mock server");
+    let location = |name: &str, line: usize, character: usize| {
+        let position = format!(r#"{{"line":{line},"character":{character}}}"#);
+        format!(
+            r#"{{"uri":"{}","range":{{"start":{position},"end":{position}}}}}"#,
+            file_uri(&temp.join(name))
+        )
+    };
+    let answer = |method: &str, locations: &[String]| {
+        std::fs::write(
+            temp.join(format!("received.log.{method}")),
+            format!("[{}]", locations.join(",")),
+        )
+        .expect("write the locations");
+    };
+
+    let mut workspace = Workspace::new_in_directory(&temp);
+    workspace.load_startup_config(Ok(Some(format!(
+        "[languages.go]\nlsp = {{ program = 'sh', args = ['{}', '{}'] }}\n",
+        mock.display(),
+        log.display()
+    ))));
+    // `g.Greet()` の `Greet` にカーソルを置く。
+    workspace.open_path(&temp.join("main.go"), Some(5), Some(25));
+    let mut harness = E2eHarness::launch(workspace, true, 640.0, 300.0, None);
+    harness.cx.allow_parking();
+    let call = harness.cursor();
+    let wait_until = |harness: &mut E2eHarness, done: &dyn Fn(&E2eHarness) -> bool| {
+        for _ in 0..1000 {
+            if done(harness) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            harness.cx.advance_clock(crate::LSP_EVENT_YIELD);
+            harness.settle();
+        }
+        panic!("the language server did not answer: {}", harness.status());
+    };
+    let active_file = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            let file = view.workspace.file().expect("a file is open");
+            file.path
+                .file_name()
+                .expect("file name")
+                .to_string_lossy()
+                .into_owned()
+        })
+    };
+    let overlay = |harness: &E2eHarness| {
+        harness
+            .cx
+            .read_entity(&harness.view, |view, _| view.workspace.overlay())
+    };
+    let picker_state = |harness: &E2eHarness| {
+        harness
+            .cx
+            .read_entity(&harness.view, |view, _| view.workspace.picker())
+            .expect("the list is open")
+    };
+    let press = |harness: &mut E2eHarness, key: &str, modifiers: Modifiers| {
+        let typed = if modifiers.shift {
+            key.to_uppercase()
+        } else {
+            key.to_string()
+        };
+        harness.press_key("g", Some("g"), Modifiers::none());
+        harness.press_key(key, Some(&typed), modifiers);
+    };
+    let open_list = |harness: &mut E2eHarness, key: &str, kind: LocationPickerKind| {
+        let modifiers = if key == "i" {
+            Modifiers::shift()
+        } else {
+            Modifiers::none()
+        };
+        press(harness, key, modifiers);
+        wait_until(harness, &|harness| {
+            overlay(harness) == Some(Overlay::LocationPicker(kind))
+        });
+    };
+    wait_until(&mut harness, &|harness| {
+        harness.status() == "sh: mock warning"
+    });
+
+    answer("references", &[location("english.go", 4, 15)]);
+    open_list(&mut harness, "r", LocationPickerKind::References);
+    assert_eq!(harness.cursor(), call);
+    harness.press_key("enter", None, Modifiers::none());
+    assert_eq!(overlay(&harness), None);
+    assert_eq!(active_file(&harness), "english.go");
+    assert_eq!(harness.cursor(), (4, 15));
+    harness.press_key("o", None, Modifiers::control());
+    assert_eq!(active_file(&harness), "main.go");
+    assert_eq!(harness.cursor(), call);
+
+    let both = [
+        location("main.go", 2, 24),
+        location("main.go", 4, 24),
+        location("english.go", 4, 15),
+    ];
+    answer("references", &both);
+    open_list(&mut harness, "r", LocationPickerKind::References);
+    harness.capture("55_references_picker");
+    harness.type_text("english");
+    harness.press_key("enter", None, Modifiers::none());
+    assert_eq!(active_file(&harness), "english.go");
+    assert_eq!(harness.cursor(), (4, 15));
+    harness.press_key("o", None, Modifiers::control());
+    assert_eq!(harness.cursor(), call);
+
+    answer("typeDefinition", &[location("main.go", 2, 5)]);
+    press(&mut harness, "y", Modifiers::none());
+    wait_until(&mut harness, &|harness| harness.cursor() == (2, 5));
+    assert_eq!(overlay(&harness), None);
+    harness.press_key("o", None, Modifiers::control());
+    assert_eq!(harness.cursor(), call);
+
+    answer(
+        "implementation",
+        &[location("english.go", 4, 15), location("main.go", 2, 24)],
+    );
+    open_list(&mut harness, "i", LocationPickerKind::Implementations);
+    harness.capture("56_implementations_picker");
+    harness.press_key("escape", None, Modifiers::none());
+    assert_eq!(overlay(&harness), None);
+    assert_eq!(harness.cursor(), call);
+
+    answer(
+        "typeDefinition",
+        &[location("main.go", 2, 5), location("english.go", 2, 5)],
+    );
+    open_list(&mut harness, "y", LocationPickerKind::TypeDefinitions);
+    harness.capture("57_type_definitions_picker");
+    harness.press_key("escape", None, Modifiers::none());
+
+    let many: Vec<String> = (0..2_001)
+        .map(|line| location("main.go", line, 0))
+        .collect();
+    answer("references", &many);
+    open_list(&mut harness, "r", LocationPickerKind::References);
+    let state = picker_state(&harness);
+    assert_eq!((state.total, state.truncated), (2_000, true));
+    harness.capture("58_truncated_references_picker");
+    harness.type_text("go:2000");
+    assert_eq!(picker_state(&harness).matched, 1);
+    harness.capture("59_truncated_references_filtered");
+    harness.press_key("escape", None, Modifiers::none());
+
+    let received = std::fs::read_to_string(&log).expect("read the received messages");
+    let references: Vec<&str> = received
+        .lines()
+        .filter(|line| line.contains(r#""method":"textDocument/references""#))
+        .collect();
+    assert!(!references.is_empty(), "{received}");
+    assert!(
+        references
+            .iter()
+            .all(|line| line.contains(r#""context":{"includeDeclaration":true}"#)),
+        "{references:?}"
+    );
 
     let _ = std::fs::remove_dir_all(&temp);
 }

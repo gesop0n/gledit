@@ -5,8 +5,8 @@
 
 use serde_json::{Value, json};
 
-use super::Workspace;
 use super::lsp::LSP_NOT_READY;
+use super::{LocationPickerKind, Workspace};
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::lsp::{JsonRpcError, LspRequestKind, LspServerId, ServerGeneration, single_line};
 use crate::pane::PaneId;
@@ -63,10 +63,14 @@ impl Workspace {
         self.flush_lsp_changes(origin.document);
         let (line, character) = self.document().buffer().byte_to_line_utf16(origin.head);
         let request = self.alloc_request_id();
-        let params = json!({
+        let mut params = json!({
             "textDocument": {"uri": uri},
             "position": {"line": line, "character": character},
         });
+        if kind == LspRequestKind::References {
+            // 宣言と利用箇所を、同じ一覧で見比べる（ADR-0030）。
+            params["context"] = json!({"includeDeclaration": true});
+        }
         self.lsp
             .manager
             .request(server.id, server.generation, kind.method(), params, request);
@@ -133,14 +137,15 @@ impl Workspace {
                 ));
             }
         };
-        match kind {
-            LspRequestKind::Definition => self.apply_definition(&result),
-            // この4種別の要求を発行する処理はまだないため、反映する内容もない。
-            LspRequestKind::References
-            | LspRequestKind::TypeDefinition
-            | LspRequestKind::Implementation
-            | LspRequestKind::Hover => {}
-        }
+        let list = match kind {
+            LspRequestKind::Definition => LocationPickerKind::Definitions,
+            LspRequestKind::References => LocationPickerKind::References,
+            LspRequestKind::TypeDefinition => LocationPickerKind::TypeDefinitions,
+            LspRequestKind::Implementation => LocationPickerKind::Implementations,
+            // ホバーの要求を発行する処理はまだないため、反映する内容もない。
+            LspRequestKind::Hover => return,
+        };
+        self.apply_locations(kind, list, &result);
     }
 
     pub(super) fn on_lsp_request_timed_out(&mut self, request: RequestId) {

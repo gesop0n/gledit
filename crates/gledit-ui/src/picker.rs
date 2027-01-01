@@ -1,9 +1,9 @@
-//! ファイル名検索、タブ一覧、プロジェクトGrep、定義の候補のオーバーレイの描画（ADR-0010、ADR-0011、
-//! ADR-0019、ADR-0024）。
+//! ファイル名検索、タブ一覧、プロジェクトGrep、位置の候補のオーバーレイの描画（ADR-0010、ADR-0011、
+//! ADR-0019、ADR-0024、ADR-0030）。
 
 use std::ops::Range;
 
-use gledit_core::{Overlay, PickerRow, PickerState, ThemeColor, fit_path};
+use gledit_core::{LocationPickerKind, Overlay, PickerRow, PickerState, ThemeColor, fit_path};
 use gpui::{
     Entity, FontWeight, HighlightStyle, Hsla, IntoElement, ParentElement, Styled, StyledText,
     Window, div, prelude::*, px,
@@ -38,8 +38,8 @@ impl GleditAppView {
             .scroll_picker_to(state.selected.unwrap_or(0), capacity, state.matched);
         let top = self.layout.picker_scroll_top;
         let mut rows = self.workspace.picker_rows(top..top + capacity);
-        // 定義の候補は、末尾のファイル名と行番号がパネルに収まるようにする。
-        if overlay == Overlay::DefinitionPicker {
+        // 位置の候補は、末尾のファイル名と行番号がパネルに収まるようにする。
+        if matches!(overlay, Overlay::LocationPicker(_)) {
             let cell_width =
                 self.layout.cell_width * COMMAND_FONT_SIZE_PX / f32::from(self.layout.font_size);
             let columns = row_columns(f32::from(window.viewport_size().width), cell_width);
@@ -107,7 +107,12 @@ fn header(overlay: Overlay, state: &PickerState, theme: &Theme) -> impl IntoElem
         Overlay::FilePicker => "Files",
         Overlay::BufferPicker => "Tabs",
         Overlay::GrepPicker => "Grep",
-        Overlay::DefinitionPicker => "Definitions",
+        Overlay::LocationPicker(kind) => match kind {
+            LocationPickerKind::Definitions => "Definitions",
+            LocationPickerKind::References => "References",
+            LocationPickerKind::TypeDefinitions => "Type Definitions",
+            LocationPickerKind::Implementations => "Implementations",
+        },
     };
     let loading = if state.loading { "Loading…  " } else { "" };
     let truncated = if state.truncated { "Truncated  " } else { "" };
@@ -115,7 +120,13 @@ fn header(overlay: Overlay, state: &PickerState, theme: &Theme) -> impl IntoElem
         // Grepには絞り込み前の件数がない。
         Overlay::GrepPicker if state.filtering => "Searching…".to_string(),
         Overlay::GrepPicker => state.matched.to_string(),
-        Overlay::FilePicker | Overlay::BufferPicker | Overlay::DefinitionPicker => {
+        Overlay::LocationPicker(_) if state.truncated && state.matched == state.total => {
+            format!("{}+", state.total)
+        }
+        Overlay::LocationPicker(_) if state.truncated => {
+            format!("{}/{}+", state.matched, state.total)
+        }
+        Overlay::FilePicker | Overlay::BufferPicker | Overlay::LocationPicker(_) => {
             format!("{}/{}", state.matched, state.total)
         }
     };

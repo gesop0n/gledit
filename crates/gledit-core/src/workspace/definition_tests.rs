@@ -9,7 +9,7 @@ use super::editing_tests::{TempDir, type_keys};
 use super::lifecycle_tests::{point, status, text, titles};
 use super::lsp_tests::{Started, request_id, response, started, summary};
 use super::picker_tests::{labels, selected_label, write};
-use super::{Overlay, Workspace};
+use super::{LocationPickerKind, Overlay, Workspace};
 use crate::lsp::LspRequestKind;
 use crate::{
     JsonRpcError, JsonRpcId, JsonRpcMessage, KeyCode, KeyEvent, LspCommand, LspEvent, TaskSlot,
@@ -18,22 +18,22 @@ use crate::{
 
 /// 3行目の `helper` の呼び出しから、5行目の定義へ移る。どちらの行も、UTF-16の列とバイト位置が
 /// 異なる。
-const MAIN: &str =
+pub(super) const MAIN: &str =
     "package main\n\n// 😀\nfunc main() { /* 😀 */ helper() }\n\n/* 😀 */ func helper() {}\n";
 /// `helper` の呼び出しの、UTF-16の列とバイト位置。
-const CALL_UTF16: usize = 23;
-const CALL_BYTE: usize = 25;
+pub(super) const CALL_UTF16: usize = 23;
+pub(super) const CALL_BYTE: usize = 25;
 /// `helper` の定義の、UTF-16の列とバイト位置。
-const DEFINITION_UTF16: usize = 14;
-const DEFINITION_BYTE: usize = 16;
+pub(super) const DEFINITION_UTF16: usize = 14;
+pub(super) const DEFINITION_BYTE: usize = 16;
 
 /// UIの代わりに外部処理を実行する。応答と時間切れは、テストが時期を決める。
-struct Session {
-    ws: Workspace,
-    dir: TempDir,
-    root: PathBuf,
+pub(super) struct Session {
+    pub(super) ws: Workspace,
+    pub(super) dir: TempDir,
+    pub(super) root: PathBuf,
     server: Option<Started>,
-    sent: Vec<LspCommand>,
+    pub(super) sent: Vec<LspCommand>,
     /// 待ち時間が過ぎていない [`WorkspaceEffect::ScheduleLspRequestTimeout`]。
     timeouts: Vec<WorkspaceEffect>,
     /// `true` の間は、LSPプロジェクトルートの解決を終えない。
@@ -61,7 +61,7 @@ impl Session {
         session
     }
 
-    fn ready_with(files: &[(&str, &str)], capabilities: Value) -> Self {
+    pub(super) fn ready_with(files: &[(&str, &str)], capabilities: Value) -> Self {
         let mut session = Self::open(files);
         session.make_ready(capabilities);
         session
@@ -128,28 +128,28 @@ impl Session {
     }
 
     /// 1キーずつ外部処理を実行しながら入力する。
-    fn keys(&mut self, keys: &str) {
+    pub(super) fn keys(&mut self, keys: &str) {
         for ch in keys.chars() {
             type_keys(&mut self.ws, &ch.to_string());
             self.drive();
         }
     }
 
-    fn press_key(&mut self, key: KeyEvent) {
+    pub(super) fn press_key(&mut self, key: KeyEvent) {
         self.ws.handle_key(key);
         self.drive();
     }
 
-    fn ctrl(&mut self, ch: char) {
+    pub(super) fn ctrl(&mut self, ch: char) {
         self.press_key(KeyEvent::ctrl_char(ch));
     }
 
-    fn event(&mut self, event: LspEvent) {
+    pub(super) fn event(&mut self, event: LspEvent) {
         self.ws.handle_event(WorkspaceEvent::Lsp(event));
         self.drive();
     }
 
-    fn server(&self) -> Started {
+    pub(super) fn server(&self) -> Started {
         self.server.clone().expect("a server was started")
     }
 
@@ -189,6 +189,11 @@ impl Session {
 
     /// 送った定義の要求の、JSON-RPCの識別子とパラメータ。
     fn requests(&self) -> Vec<(i64, Value)> {
+        self.requests_of("textDocument/definition")
+    }
+
+    /// 送った `method` の要求の、JSON-RPCの識別子とパラメータ。
+    pub(super) fn requests_of(&self, method: &str) -> Vec<(i64, Value)> {
         self.sent
             .iter()
             .filter_map(|command| match command {
@@ -196,11 +201,11 @@ impl Session {
                     message:
                         JsonRpcMessage::Request {
                             id: JsonRpcId::Number(id),
-                            method,
+                            method: sent,
                             params: Some(params),
                         },
                     ..
-                } if method == "textDocument/definition" => Some((*id, params.clone())),
+                } if sent == method => Some((*id, params.clone())),
                 _ => None,
             })
             .collect()
@@ -209,19 +214,25 @@ impl Session {
     /// `gd` を入力して、送られた要求の識別子を返す。
     #[track_caller]
     fn gd(&mut self) -> i64 {
-        let before = self.requests().len();
-        self.keys("gd");
-        let requests = self.requests();
+        self.request("gd", "textDocument/definition")
+    }
+
+    /// `keys` を入力して、送られた `method` の要求の識別子を返す。
+    #[track_caller]
+    pub(super) fn request(&mut self, keys: &str, method: &str) -> i64 {
+        let before = self.requests_of(method).len();
+        self.keys(keys);
+        let requests = self.requests_of(method);
         assert_eq!(requests.len(), before + 1, "{:?}", self.ws.status_message());
         requests[before].0
     }
 
-    fn respond(&mut self, id: i64, result: Value) {
+    pub(super) fn respond(&mut self, id: i64, result: Value) {
         self.message(response(id, result));
     }
 
     /// サーバーから届いた応答。[`Self::respond`] と違い、外部処理は実行しない。
-    fn response_event(&self, id: i64, result: Value) -> LspEvent {
+    pub(super) fn response_event(&self, id: i64, result: Value) -> LspEvent {
         let server = self.server();
         LspEvent::Message {
             server: server.server,
@@ -231,7 +242,7 @@ impl Session {
     }
 
     /// 取り出しておいた外部処理を実行して、結果を反映する。
-    fn run(&mut self, effects: Vec<WorkspaceEffect>) {
+    pub(super) fn run(&mut self, effects: Vec<WorkspaceEffect>) {
         for effect in effects {
             if let Some(event) = effect.run() {
                 self.ws.handle_event(event);
@@ -240,7 +251,7 @@ impl Session {
         self.drive();
     }
 
-    fn respond_error(&mut self, id: i64, message: &str) {
+    pub(super) fn respond_error(&mut self, id: i64, message: &str) {
         self.message(JsonRpcMessage::Response {
             id: Some(JsonRpcId::Number(id)),
             result: Err(JsonRpcError {
@@ -251,7 +262,7 @@ impl Session {
         });
     }
 
-    fn time_out(&mut self, index: usize) {
+    pub(super) fn time_out(&mut self, index: usize) {
         let effect = self.timeouts.remove(index);
         assert_eq!(effect.slot(), Some(TaskSlot::LspRequestTimeout));
         let event = effect.run().expect("a timeout event");
@@ -259,11 +270,11 @@ impl Session {
         self.drive();
     }
 
-    fn uri(&self, name: &str) -> String {
+    pub(super) fn uri(&self, name: &str) -> String {
         file_uri(&self.root.join(name))
     }
 
-    fn location(&self, name: &str, line: usize, character: usize) -> Value {
+    pub(super) fn location(&self, name: &str, line: usize, character: usize) -> Value {
         json!({"uri": self.uri(name), "range": range(line, character)})
     }
 
@@ -273,7 +284,7 @@ impl Session {
     }
 
     /// 表示中のファイルと、カーソルの行と行内のバイト位置。
-    fn at(&self) -> (String, usize, usize) {
+    pub(super) fn at(&self) -> (String, usize, usize) {
         let path = &self.ws.file().expect("a named buffer").canonical_path;
         let name = path.strip_prefix(&self.root).unwrap_or(path);
         let point = point(&self.ws);
@@ -281,7 +292,7 @@ impl Session {
     }
 
     /// 応答を使わなかったことを確かめるための、表示の状態。
-    fn place(&self) -> (Option<Overlay>, Vec<String>, crate::ViewId, usize, VimMode) {
+    pub(super) fn place(&self) -> (Option<Overlay>, Vec<String>, crate::ViewId, usize, VimMode) {
         (
             self.ws.overlay(),
             titles(&self.ws),
@@ -292,14 +303,14 @@ impl Session {
     }
 }
 
-fn range(line: usize, character: usize) -> Value {
+pub(super) fn range(line: usize, character: usize) -> Value {
     json!({
         "start": {"line": line, "character": character},
         "end": {"line": line, "character": character + 1},
     })
 }
 
-fn main_go(line: usize, byte_col: usize) -> (String, usize, usize) {
+pub(super) fn main_go(line: usize, byte_col: usize) -> (String, usize, usize) {
     ("main.go".to_string(), line, byte_col)
 }
 
@@ -425,7 +436,10 @@ fn several_definitions_open_a_picker_that_filters_selects_and_jumps() {
     let id = session.gd();
     session.respond(id, result.clone());
 
-    assert_eq!(session.ws.overlay(), Some(Overlay::DefinitionPicker));
+    assert_eq!(
+        session.ws.overlay(),
+        Some(Overlay::LocationPicker(LocationPickerKind::Definitions))
+    );
     assert!(session.ws.accepts_text_input());
     assert_eq!(
         labels(&mut session.ws),

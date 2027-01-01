@@ -4,7 +4,6 @@
 //! [`Workspace::handle_event`] で受け取る（ADR-0009）。
 
 mod config;
-mod definition;
 mod diagnostics;
 mod directory;
 mod file_tree;
@@ -16,6 +15,7 @@ mod git;
 mod ime;
 mod jump;
 mod lifecycle;
+mod location;
 mod lsp;
 mod lsp_request;
 mod open;
@@ -58,6 +58,8 @@ mod indent_tests;
 mod jump_tests;
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod location_tests;
 #[cfg(test)]
 mod lsp_sync_tests;
 #[cfg(test)]
@@ -123,7 +125,7 @@ pub use file_tree::{
     FILE_TREE_DEFAULT_WIDTH, FILE_TREE_INDENT, FILE_TREE_MARKER_COLUMNS, FILE_TREE_MIN_WIDTH,
     FILE_TREE_PADDING, FILE_TREE_WIDTH_STEP, FileTreeView,
 };
-pub use focus::{Focus, Overlay, PaneFocus};
+pub use focus::{Focus, LocationPickerKind, Overlay, PaneFocus};
 pub use git::GitViewState;
 pub use picker::{FILE_LIMIT, PickerRow, PickerState};
 
@@ -784,6 +786,13 @@ impl Workspace {
             EditorCommand::MoveToPane(direction) => self.move_to_pane(direction),
             EditorCommand::NextPane => self.cycle_panes(),
             EditorCommand::GoToDefinition => self.request_at_cursor(LspRequestKind::Definition),
+            EditorCommand::GoToReferences => self.request_at_cursor(LspRequestKind::References),
+            EditorCommand::GoToTypeDefinition => {
+                self.request_at_cursor(LspRequestKind::TypeDefinition);
+            }
+            EditorCommand::GoToImplementation => {
+                self.request_at_cursor(LspRequestKind::Implementation);
+            }
             EditorCommand::GoToDiagnostic { forward } => self.jump_to_diagnostic(forward),
             EditorCommand::ExecuteExCommand(ex) => {
                 self.command_composition = None;

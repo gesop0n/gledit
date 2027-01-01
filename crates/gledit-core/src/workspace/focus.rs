@@ -25,8 +25,17 @@ pub enum Overlay {
     BufferPicker,
     /// プロジェクト内の全文検索（ADR-0019）。
     GrepPicker,
-    /// 定義ジャンプの候補の一覧（ADR-0024）。
-    DefinitionPicker,
+    /// 定義、参照、型定義、実装の候補の一覧（ADR-0024、ADR-0030）。
+    LocationPicker(LocationPickerKind),
+}
+
+/// 位置の候補の一覧が並べる候補の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocationPickerKind {
+    Definitions,
+    References,
+    TypeDefinitions,
+    Implementations,
 }
 
 /// 実際にキー入力とIMEを受け取る対象。`Overlay`、コマンドライン、ペインの順に優先する。

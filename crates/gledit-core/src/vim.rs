@@ -507,6 +507,12 @@ pub enum EditorCommand {
     NextPane,
     /// `gd`。カーソル位置のシンボルの定義へ移る（ADR-0024）。
     GoToDefinition,
+    /// `gr`。カーソル位置のシンボルを参照する箇所の一覧を開く（ADR-0030）。
+    GoToReferences,
+    /// `gy`。カーソル位置のシンボルの型定義へ移る（ADR-0030）。
+    GoToTypeDefinition,
+    /// `gI`。カーソル位置のシンボルの実装へ移る（ADR-0030）。
+    GoToImplementation,
     /// `]d`（`forward`）と `[d`。次か前の診断へ移る（ADR-0025）。
     GoToDiagnostic {
         forward: bool,
@@ -1301,9 +1307,18 @@ impl VimState {
                     VimOutcome::Pending
                 }
                 PendingPrefix::G if ch == 'g' => self.finish_motion(Motion::DocumentStart, visual),
-                PendingPrefix::G if ch == 'd' && !visual && self.pending.operator.is_none() => {
+                PendingPrefix::G
+                    if matches!(ch, 'd' | 'r' | 'y' | 'I')
+                        && !visual
+                        && self.pending.operator.is_none() =>
+                {
                     self.pending.clear();
-                    VimOutcome::Command(EditorCommand::GoToDefinition)
+                    VimOutcome::Command(match ch {
+                        'd' => EditorCommand::GoToDefinition,
+                        'r' => EditorCommand::GoToReferences,
+                        'y' => EditorCommand::GoToTypeDefinition,
+                        _ => EditorCommand::GoToImplementation,
+                    })
                 }
                 PendingPrefix::Bracket { forward } if ch == 'd' && !visual => {
                     self.pending.clear();

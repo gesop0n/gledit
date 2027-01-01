@@ -1,12 +1,12 @@
 //! 常駐する言語サーバーとの接続を管理する、純同期の状態機械（ADR-0020）と、文書同期の
-//! 通知（ADR-0022）、定義の応答の解釈（ADR-0024）、サーバーの対応機能（ADR-0028）。
+//! 通知（ADR-0022）、位置の応答の解釈（ADR-0024、ADR-0030）、サーバーの対応機能（ADR-0028）。
 //!
 //! このクレートはプロセスを起動しない。状態機械は [`LspCommand`] で起動、送信、停止を指示し、
 //! 呼び出し側がその結果を [`LspEvent`] として返す。
 
 mod capabilities;
-mod definition;
 mod diagnostics;
+mod location;
 mod rpc;
 mod sync;
 mod uri;
@@ -18,9 +18,9 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 pub(crate) use capabilities::{LspRequestKind, ServerCapabilities};
-pub(crate) use definition::{DefinitionTarget, parse_definitions};
 pub use diagnostics::{DiagnosticSeverity, DocumentDiagnostic, DocumentDiagnostics};
 pub(crate) use diagnostics::{PublishedDiagnostics, parse_publish_diagnostics};
+pub(crate) use location::{LocationTarget, Locations, parse_locations};
 pub use rpc::{FrameDecoder, JsonRpcError, JsonRpcId, JsonRpcMessage, encode_frame};
 pub(crate) use sync::{
     LspContentChange, PendingLspChanges, SyncKind, TextDocumentSync, language_id,
@@ -705,6 +705,8 @@ fn initialize_params(root: &Path) -> Value {
                 // 古い本文の診断を捨てられるように、`version` を付けるよう指定する。
                 "publishDiagnostics": {"versionSupport": true},
                 "definition": {"linkSupport": true},
+                "typeDefinition": {"linkSupport": true},
+                "implementation": {"linkSupport": true},
             },
         },
     })
