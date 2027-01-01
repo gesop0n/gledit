@@ -1,7 +1,7 @@
 //! 常駐する言語サーバーとの接続を管理する、純同期の状態機械（ADR-0020）と、文書同期の
 //! 通知（ADR-0022）、位置の応答の解釈（ADR-0024、ADR-0030）、サーバーの対応機能（ADR-0028）、
 //! ホバーの応答の解釈（ADR-0032）、ドキュメント内シンボルの応答の解釈（ADR-0045）、要求の
-//! 取り消し（ADR-0052）。
+//! 取り消し（ADR-0052）、ワークスペースシンボルの応答の解釈（ADR-0053）。
 //!
 //! このクレートはプロセスを起動しない。状態機械は [`LspCommand`] で起動、送信、停止を指示し、
 //! 呼び出し側がその結果を [`LspEvent`] として返す。
@@ -28,7 +28,9 @@ pub(crate) use diagnostics::{PublishedDiagnostics, parse_publish_diagnostics};
 pub(crate) use hover::parse_hover;
 pub(crate) use location::{LocationTarget, Locations, parse_locations};
 pub use rpc::{FrameDecoder, JsonRpcError, JsonRpcId, JsonRpcMessage, encode_frame};
-pub(crate) use symbols::{DocumentSymbols, Symbol, parse_document_symbols};
+pub(crate) use symbols::{
+    DocumentSymbols, WorkspaceSymbols, parse_document_symbols, parse_workspace_symbols,
+};
 pub(crate) use sync::{
     LspContentChange, PendingLspChanges, SyncKind, TextDocumentSync, language_id,
 };
@@ -745,7 +747,11 @@ fn initialize_params(root: &Path) -> Value {
         "capabilities": {
             "general": {"positionEncodings": ["utf-16"]},
             "window": {"workDoneProgress": true},
-            "workspace": {"configuration": true},
+            "workspace": {
+                "configuration": true,
+                // 宣言しないと、サーバーは `Array`（18）より後の種別を返さないことがある。
+                "symbol": {"symbolKind": {"valueSet": (1..=26).collect::<Vec<u8>>()}},
+            },
             "textDocument": {
                 "synchronization": {"didSave": true},
                 // 古い本文の診断を捨てられるように、`version` を付けるよう指定する。

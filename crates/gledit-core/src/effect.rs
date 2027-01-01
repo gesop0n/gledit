@@ -97,6 +97,8 @@ pub enum TaskSlot {
     LspSync(DocumentId),
     /// 言語サーバーへのリクエストの応答を待つ時間の計測。
     LspRequestTimeout(LspRequestSlot),
+    /// ワークスペースシンボルを要求する前の待ち時間。
+    WorkspaceSymbolSearch,
     /// ファイルツリーの1階層の読み込み。
     ReadDirectory(DirectoryId),
 }
@@ -268,6 +270,11 @@ pub enum WorkspaceEffect {
         request: RequestId,
         slot: LspRequestSlot,
     },
+    /// ワークスペースシンボルの検索語を言語サーバーへ送る時期を知らせる（ADR-0053）。検索語が
+    /// 変わるたびに要求が増えるため、呼び出し側は150ms待ってから [`Self::run`] を呼ぶ。
+    ScheduleWorkspaceSymbolSearch {
+        request: RequestId,
+    },
     LoadFile {
         request: RequestId,
         path: PathBuf,
@@ -390,6 +397,10 @@ pub enum WorkspaceEvent {
     },
     /// [`WorkspaceEffect::ScheduleLspRequestTimeout`] の待ち時間が過ぎた。
     LspRequestTimedOut {
+        request: RequestId,
+    },
+    /// [`WorkspaceEffect::ScheduleWorkspaceSymbolSearch`] の待ち時間が過ぎた。
+    WorkspaceSymbolSearchDue {
         request: RequestId,
     },
     FilesListed {
@@ -542,6 +553,7 @@ impl WorkspaceEffect {
             | Self::ResolveLspRoot { request, .. }
             | Self::ScheduleLspSync { request, .. }
             | Self::ScheduleLspRequestTimeout { request, .. }
+            | Self::ScheduleWorkspaceSymbolSearch { request }
             | Self::ReadDirectory { request, .. }
             | Self::FileOperation { request, .. }
             | Self::LoadConfig { request, .. }
@@ -584,6 +596,7 @@ impl WorkspaceEffect {
             Self::ScheduleLspRequestTimeout { slot, .. } => {
                 Some(TaskSlot::LspRequestTimeout(*slot))
             }
+            Self::ScheduleWorkspaceSymbolSearch { .. } => Some(TaskSlot::WorkspaceSymbolSearch),
             Self::ReadDirectory { directory, .. } => Some(TaskSlot::ReadDirectory(*directory)),
             Self::SaveFile { .. }
             | Self::FormatDocument { for_save: true, .. }
@@ -605,8 +618,8 @@ impl WorkspaceEffect {
     /// [`Self::ResolveLspRoot`]、[`Self::Lsp`]、`git` を実行する要求は呼び出し側が実行するため、
     /// `None` を返す。打ち切られた構文解析も `None` を返す。
     ///
-    /// [`Self::ScheduleLspSync`] と [`Self::ScheduleLspRequestTimeout`] はここでは待たないため、
-    /// 呼び出し側が呼ぶ前に待つ。
+    /// [`Self::ScheduleLspSync`]、[`Self::ScheduleLspRequestTimeout`]、
+    /// [`Self::ScheduleWorkspaceSymbolSearch`] はここでは待たないため、呼び出し側が呼ぶ前に待つ。
     pub fn run(self) -> Option<WorkspaceEvent> {
         let event = match self {
             Self::WriteClipboard(_)
@@ -640,6 +653,9 @@ impl WorkspaceEffect {
             }
             Self::ScheduleLspRequestTimeout { request, .. } => {
                 WorkspaceEvent::LspRequestTimedOut { request }
+            }
+            Self::ScheduleWorkspaceSymbolSearch { request } => {
+                WorkspaceEvent::WorkspaceSymbolSearchDue { request }
             }
             Self::ParseSyntax {
                 request,

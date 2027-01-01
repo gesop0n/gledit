@@ -153,6 +153,9 @@ impl Workspace {
                 // サーバーの失敗を知らせるメッセージがあれば残す。
                 self.status_message
                     .get_or_insert_with(|| LSP_NOT_READY.to_string());
+                if slot == LspRequestSlot::WorkspaceSearch {
+                    self.fail_symbol_search(LSP_NOT_READY);
+                }
             }
         }
     }

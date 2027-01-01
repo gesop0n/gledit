@@ -40,9 +40,9 @@ use gledit_core::{
 };
 use gpui::{
     AnyElement, App, AsyncApp, Bounds, Canvas, ContentMask, Context, Entity, FocusHandle,
-    Focusable, Font, Hsla, Pixels, QuitMode, ShapedLine, SharedString, Subscription, Task, TextRun,
-    TitlebarOptions, UnderlineStyle, Window, WindowBounds, WindowHandle, WindowOptions, actions,
-    canvas, div, fill, point, prelude::*, px, size,
+    Focusable, Font, Hsla, Pixels, QuitMode, Rgba, ShapedLine, SharedString, Subscription, Task,
+    TextRun, TitlebarOptions, UnderlineStyle, Window, WindowBounds, WindowHandle, WindowOptions,
+    actions, canvas, div, fill, point, prelude::*, px, size,
 };
 use gpui_platform::application;
 
@@ -52,7 +52,9 @@ use crate::effects::{ExternalCommands, LspConnection};
 use crate::formatter::FormatterGuard;
 // e2eのシナリオは、仮想時計を進める時間をクレート直下の名前で参照する。
 #[cfg(feature = "e2e")]
-use crate::effects::{LSP_EVENT_YIELD, LSP_REQUEST_TIMEOUT, LSP_SYNC_DEBOUNCE};
+use crate::effects::{
+    LSP_EVENT_YIELD, LSP_REQUEST_TIMEOUT, LSP_SYNC_DEBOUNCE, WORKSPACE_SYMBOL_DEBOUNCE,
+};
 use crate::git_view::{GitViewElement, GitViewLayout};
 use crate::history_save::{HistorySaving, report_history_timeout};
 use crate::layout::{
@@ -590,10 +592,11 @@ fn text_runs(
     preedit: Option<Range<usize>>,
     font: &Font,
     theme: &Theme,
+    preedit_color: Rgba,
 ) -> Vec<TextRun> {
     let base_color = Hsla::from(theme.text_color(TextStyleKind::Default));
     let preedit = preedit.unwrap_or(len..len);
-    let marked_color = Hsla::from(theme.text_color(TextStyleKind::Composition));
+    let marked_color = Hsla::from(preedit_color);
     let marked = TextRun {
         underline: Some(UnderlineStyle {
             color: Some(marked_color),
@@ -666,7 +669,14 @@ fn input_line_element(
             let preedit = preedit.map(|r| prompt.len() + r.start..prompt.len() + r.end);
             let cursor = prompt.len() + cursor;
             let preedit_end = preedit.as_ref().map_or(cursor, |range| range.end);
-            let runs = text_runs(text.len(), preedit, &view.layout.font, &view.theme);
+            let preedit_color = contrast::preedit_text(&view.theme, &workspace.config().theme);
+            let runs = text_runs(
+                text.len(),
+                preedit,
+                &view.layout.font,
+                &view.theme,
+                preedit_color,
+            );
             let shaped = window.text_system().shape_line(
                 SharedString::from(text),
                 px(COMMAND_FONT_SIZE_PX),

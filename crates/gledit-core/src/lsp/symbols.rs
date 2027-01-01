@@ -1,10 +1,11 @@
-//! `textDocument/documentSymbol` の応答を、出現順の平坦な候補にする（ADR-0045）。
+//! `textDocument/documentSymbol` の応答（ADR-0045）と `workspace/symbol` の応答（ADR-0053）を、
+//! 出現順の平坦な候補にする。
 
 use std::path::Path;
 
 use serde_json::Value;
 
-use super::{path_from_file_uri, single_line};
+use super::{LocationTarget, path_from_file_uri, single_line};
 use crate::buffer::TextBuffer;
 
 /// 保持する候補の上限。
@@ -63,6 +64,53 @@ pub(crate) fn parse_document_symbols(
         }
     }
     found
+}
+
+/// ワークスペースシンボルの候補の1件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkspaceSymbol {
+    pub(crate) name: String,
+    /// 種別の短い表記。
+    pub(crate) kind: &'static str,
+    /// 親のシンボル名。
+    pub(crate) container: Option<String>,
+    pub(crate) target: LocationTarget,
+}
+
+/// `workspace/symbol` の応答から取り出した候補。
+#[derive(Debug, Default)]
+pub(crate) struct WorkspaceSymbols {
+    pub(crate) symbols: Vec<WorkspaceSymbol>,
+    /// 上限を超えた候補を除いた。
+    pub(crate) truncated: bool,
+}
+
+/// `SymbolInformation[]` か `WorkspaceSymbol[]` を、届いた順の候補にする。`null` など配列で
+/// ない応答は空になる。名前がないシンボル、ローカルのファイル以外を指すシンボル、
+/// `location.range` がない（`workspaceSymbol/resolve` で補う）シンボルは除く。残った候補は、
+/// 先頭から [`SYMBOL_LIMIT`] 件までにする。名前と親の名前は、先頭から [`NAME_CHAR_LIMIT`] 文字
+/// までにする。
+pub(crate) fn parse_workspace_symbols(result: &Value) -> WorkspaceSymbols {
+    let mut candidates = elements(Some(result)).iter().filter_map(workspace_symbol);
+    let symbols = candidates.by_ref().take(SYMBOL_LIMIT).collect();
+    let truncated = candidates.next().is_some();
+    WorkspaceSymbols { symbols, truncated }
+}
+
+fn workspace_symbol(item: &Value) -> Option<WorkspaceSymbol> {
+    let location = item.get("location")?;
+    let (line, utf16_col) = start_of(location.get("range"))?;
+    let path = path_from_file_uri(location.get("uri")?.as_str()?)?;
+    Some(WorkspaceSymbol {
+        name: name_of(item, "name")?,
+        kind: kind_label(item.get("kind")),
+        container: name_of(item, "containerName"),
+        target: LocationTarget {
+            path,
+            line,
+            utf16_col,
+        },
+    })
 }
 
 impl DocumentSymbols {
@@ -156,10 +204,14 @@ fn contains(buffer: &TextBuffer, (line, utf16_col): (usize, usize)) -> bool {
     utf16_col <= buffer.byte_to_utf16(end).0 - buffer.byte_to_utf16(start).0
 }
 
-/// `range` の開始の `(行, UTF-16の列)`。
+/// `range` の開始の `(行, UTF-16の列)`。LSPの `uinteger` を超える値は、後の行番号の計算で
+/// あふれるため `None`。
 fn start_of(range: Option<&Value>) -> Option<(usize, usize)> {
     let start = range?.get("start")?;
-    let number = |name| usize::try_from(start.get(name)?.as_u64()?).ok();
+    let number = |name| {
+        let value = u32::try_from(start.get(name)?.as_u64()?).ok()?;
+        usize::try_from(value).ok()
+    };
     Some((number("line")?, number("character")?))
 }
 

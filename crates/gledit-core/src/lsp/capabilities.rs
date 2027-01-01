@@ -10,7 +10,7 @@ use super::TextDocumentSync;
     not(test),
     expect(
         dead_code,
-        reason = "ADR-0053とPhase 6Bが接続するまで、一部の種別を作る呼び出し元がない"
+        reason = "Phase 6Bが接続するまで、一部の種別を作る呼び出し元がない"
     )
 )]
 pub(crate) enum LspRequestKind {

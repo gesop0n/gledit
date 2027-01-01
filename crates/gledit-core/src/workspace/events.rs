@@ -42,6 +42,10 @@ impl Workspace {
                 self.on_lsp_request_timed_out(request);
                 return;
             }
+            WorkspaceEvent::WorkspaceSymbolSearchDue { request } => {
+                self.on_workspace_symbol_search_due(request);
+                return;
+            }
             WorkspaceEvent::SearchCompleted {
                 request,
                 document,

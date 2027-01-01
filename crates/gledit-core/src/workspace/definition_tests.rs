@@ -36,6 +36,8 @@ pub(super) struct Session {
     pub(super) sent: Vec<LspCommand>,
     /// 待ち時間が過ぎていない [`WorkspaceEffect::ScheduleLspRequestTimeout`]。
     timeouts: Vec<WorkspaceEffect>,
+    /// 待ち時間が過ぎていない [`WorkspaceEffect::ScheduleWorkspaceSymbolSearch`]。
+    pub(super) symbol_searches: Vec<WorkspaceEffect>,
     /// `true` の間は、LSPプロジェクトルートの解決を終えない。
     hold_root: bool,
 }
@@ -55,6 +57,7 @@ impl Session {
             server: None,
             sent: Vec::new(),
             timeouts: Vec::new(),
+            symbol_searches: Vec::new(),
             hold_root: false,
         };
         session.open_file(files[0].0);
@@ -108,6 +111,9 @@ impl Session {
                     }
                     effect @ WorkspaceEffect::ScheduleLspRequestTimeout { .. } => {
                         self.timeouts.push(effect);
+                    }
+                    effect @ WorkspaceEffect::ScheduleWorkspaceSymbolSearch { .. } => {
+                        self.symbol_searches.push(effect);
                     }
                     // 変更は、要求の直前に送ることを確かめるため、待ち時間を過ぎさせない。
                     WorkspaceEffect::ScheduleLspSync { .. } => {}

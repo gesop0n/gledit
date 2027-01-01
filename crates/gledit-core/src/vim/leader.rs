@@ -15,6 +15,7 @@ impl VimState {
             KeyCode::Char('/') => EditorCommand::OpenGrepPicker,
             KeyCode::Char('d') => EditorCommand::OpenDiagnosticsPicker,
             KeyCode::Char('s') => EditorCommand::OpenSymbolPicker,
+            KeyCode::Char('S') => EditorCommand::OpenWorkspaceSymbolPicker,
             KeyCode::Char(' ') => EditorCommand::AlternateTab,
             KeyCode::Char('h') => {
                 self.pending.prefix = Some(PendingPrefix::LeaderHunk);

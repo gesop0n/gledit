@@ -72,10 +72,24 @@ pub fn status_text(
         .unwrap_or(end)
 }
 
-/// 不透明な2色の明暗差の比（WCAG 2.x）。
+/// 検索欄とコマンドラインの、IMEの変換中の文字列の色。どちらの背景もステータスバーと同じ色
+/// のため、その背景で読める色にする。利用者が色を指定した場合はそのままにする。
+pub fn preedit_text(theme: &Theme, config: &ThemeConfig) -> Rgba {
+    status_text(
+        theme,
+        config,
+        ThemeColor::Composition,
+        theme.color(ThemeColor::Composition),
+        STATUS_SURFACES,
+    )
+}
+
+/// 不透明な2色の明暗差の比（WCAG 2.x）。画面には8ビットで描くため、丸めた色で比べる。丸める
+/// 前は4.5:1以上でも、描いた色では下回る場合がある。
 pub fn contrast(a: Rgba, b: Rgba) -> f32 {
     let luminance = |color: Rgba| {
         let linear = |channel: f32| {
+            let channel = (channel * 255.0).round() / 255.0;
             if channel <= 0.04045 {
                 channel / 12.92
             } else {
@@ -86,6 +100,18 @@ pub fn contrast(a: Rgba, b: Rgba) -> f32 {
     };
     let (a, b) = (luminance(a), luminance(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// 画面に描く8ビットの色。実装の丸めに頼らずに、描いた色の明暗差を確かめる。
+#[cfg(test)]
+pub(crate) fn drawn(color: Rgba) -> Rgba {
+    let round = |channel: f32| (channel * 255.0).round() / 255.0;
+    Rgba {
+        r: round(color.r),
+        g: round(color.g),
+        b: round(color.b),
+        a: color.a,
+    }
 }
 
 #[cfg(test)]
@@ -126,6 +152,28 @@ mod tests {
                     assert_eq!(shown, theme.color(key), "{key:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn preedit_text_is_readable_in_both_presets_and_keeps_a_chosen_color() {
+        for preset in [ThemePreset::CatppuccinMocha, ThemePreset::CatppuccinLatte] {
+            let mut config = ThemeConfig {
+                preset,
+                colors: Default::default(),
+            };
+            let theme = Theme::new(&config);
+            let field = theme
+                .color(ThemeColor::Background)
+                .blend(theme.color(ThemeColor::StatusBackground));
+
+            let ratio = contrast(drawn(preedit_text(&theme, &config)), drawn(field));
+
+            assert!(ratio >= 4.5, "{preset:?}: {ratio}");
+
+            config.colors.insert(ThemeColor::Composition, 0xdf8e1dff);
+            let chosen = preedit_text(&Theme::new(&config), &config);
+            assert_eq!(chosen, rgba(0xdf8e1dff), "{preset:?}");
         }
     }
 }

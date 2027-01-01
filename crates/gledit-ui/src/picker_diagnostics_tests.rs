@@ -27,6 +27,7 @@ fn row(location: &str, message: &str, marked: &[&str]) -> PickerRow {
             severity: DiagnosticSeverity::Error,
             location_chars: location.chars().count(),
         }),
+        location_suffix_chars: None,
     }
 }
 

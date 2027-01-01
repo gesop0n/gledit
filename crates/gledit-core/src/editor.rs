@@ -171,6 +171,7 @@ impl Editor<'_> {
             | EditorCommand::OpenGrepPicker
             | EditorCommand::OpenDiagnosticsPicker
             | EditorCommand::OpenSymbolPicker
+            | EditorCommand::OpenWorkspaceSymbolPicker
             | EditorCommand::JumpBack
             | EditorCommand::JumpForward
             | EditorCommand::MoveToPane(_)

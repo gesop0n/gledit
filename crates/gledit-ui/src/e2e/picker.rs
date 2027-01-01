@@ -215,6 +215,46 @@ fn e2e_picker_unified_diagnostics() {
             }
         }
 
+        // 一致した文字と変換中の文字は、プリセットの黄色では読めないLatteで暗くする。
+        harness.type_text("e");
+        harness.compose("へんかん");
+        let image = harness.capture(&format!("{name}_match_preedit"));
+        let marked = harness.candidate_bounds();
+        let preedit = (
+            f32::from(marked.left()),
+            f32::from(marked.top()),
+            f32::from(marked.right()),
+            f32::from(marked.bottom()),
+        );
+        let field = rgb(theme.color(ThemeColor::StatusBackground));
+        let ratio = contrast(ink(&harness, &image, preedit, field), field);
+        assert!(ratio >= 4.5, "{preset} preedit: {ratio}");
+        // 選択行の一致文字は、描いた画素どうしの比でも4.5:1以上になる。1行目の `undefined` の
+        // `e` は、重要度の3列と `main.go:4  und` の後ろにある。
+        let (_, font_size, _, cell_width) = harness.metrics();
+        let cell = cell_width * crate::COMMAND_FONT_SIZE_PX / font_size;
+        let left = 73.0 + 17.0 * cell;
+        // 隣の本文の色の文字を含めないように、セルの内側だけを調べる。
+        let matched = (left + 1.0, 97.0, left + cell - 1.0, 119.0);
+        let background = harness.pixel(&image, 690.0, 108.0);
+        let letter = ink(&harness, &image, matched, background);
+        let original = rgb(theme.color(ThemeColor::PickerMatch));
+        assert!(is_shade_of(letter, original), "{preset} {letter:?}");
+        let ratio = contrast(letter, background);
+        assert!(
+            ratio >= 4.5,
+            "{preset} match {letter:?} on {background:?}: {ratio}"
+        );
+        // 4件の行にプリセットの黄色を描くのは、Mochaだけ。
+        let rows = (60.0, 97.0, 700.0, 185.0);
+        assert_eq!(
+            harness.region_paints(&image, rows, theme.color(ThemeColor::PickerMatch)),
+            preset == "catppuccin-mocha",
+            "{preset}"
+        );
+        harness.cancel_composition();
+        harness.press_key("backspace", None, Modifiers::none());
+
         harness.type_text("zzz");
         let image = harness.capture("79_picker_no_matches");
         let notice = (73.0, 97.0, 200.0, 119.0);

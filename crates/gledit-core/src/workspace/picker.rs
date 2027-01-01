@@ -1,6 +1,6 @@
 //! ファイル名検索、タブ一覧、プロジェクトGrep、位置の候補、診断の一覧、ドキュメント内シンボルの
-//! 一覧で共通のピッカー（ADR-0010、ADR-0011、ADR-0019、ADR-0024、ADR-0030、ADR-0034、
-//! ADR-0045、ADR-0054）。
+//! 一覧、ワークスペースシンボルの検索で共通のピッカー（ADR-0010、ADR-0011、ADR-0019、
+//! ADR-0024、ADR-0030、ADR-0034、ADR-0045、ADR-0053、ADR-0054）。
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,7 @@ use super::diagnostics_picker::{DiagnosticsStamp, ListedDiagnostic};
 use super::{DiskState, LocationPickerKind, Overlay, PaneFocus, Workspace, absolute};
 use crate::composition::Composition;
 use crate::display::fit_path;
-use crate::effect::{RequestId, WorkspaceEffect};
+use crate::effect::{LspRequestSlot, RequestId, WorkspaceEffect};
 use crate::file_io::FileIoError;
 use crate::file_walk::FileListing;
 use crate::fuzzy::{Candidates, FuzzyMatcher};
@@ -48,7 +48,8 @@ pub struct PickerState {
     pub total: usize,
     /// ファイルを列挙している。
     pub loading: bool,
-    /// 現在の検索語の絞り込みかGrepの結果を待っている。候補の行は直前の結果のままになる。
+    /// 現在の検索語の絞り込み、Grep、ワークスペースシンボルの検索の結果を待っている。候補の行は
+    /// 直前の結果のままになる。
     pub filtering: bool,
     /// ファイル数、Grepの一致、位置の候補、診断、シンボルの上限に達して、残りを列挙、検索、
     /// 保持していない。
@@ -71,6 +72,8 @@ pub struct PickerRow {
     pub deleted: bool,
     /// 診断の一覧の行だけが持つ。
     pub diagnostic: Option<PickerDiagnostic>,
+    /// ワークスペースシンボルの行だけが持つ、`label` の末尾にある `パス:行番号` の文字（`char`）数。
+    pub location_suffix_chars: Option<usize>,
 }
 
 /// 診断の一覧の行が、`label`（`パス:行番号  メッセージ`）とは別に持つ情報。
@@ -91,6 +94,11 @@ enum Target {
     Symbol {
         document: DocumentId,
         at: ByteOffset,
+    },
+    WorkspaceSymbol {
+        target: LocationTarget,
+        /// 行の末尾にある `パス:行番号` の文字（`char`）数。
+        location_chars: usize,
     },
 }
 
@@ -123,7 +131,19 @@ impl Drop for GrepRun {
     }
 }
 
-/// 候補の列挙、絞り込み、Grepの結果を待つ間に受け付けた操作。
+/// ワークスペースシンボルの検索で、結果を待つ段階（ADR-0053）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymbolSearch {
+    /// [`WorkspaceEffect::ScheduleWorkspaceSymbolSearch`] の待ち時間が過ぎるまで、言語サーバーへ
+    /// 送らない。
+    Scheduled(RequestId),
+    /// IMEの変換中に待ち時間が過ぎた。変換を終えるまで送らない。
+    Held,
+    /// 送った要求の応答を待っている。
+    Sent,
+}
+
+/// 候補の列挙、絞り込み、Grepや検索の結果を待つ間に受け付けた操作。
 #[derive(Debug, Default)]
 struct Deferred {
     /// 結果が届いた後に適用する、選択の移動量。
@@ -150,9 +170,14 @@ pub(super) struct Picker {
     filter: Option<RequestId>,
     /// 結果を待っているGrep。
     grep: Option<GrepRun>,
+    /// 結果を待っているワークスペースシンボルの検索。
+    symbol_search: Option<SymbolSearch>,
+    /// 直前に失敗したワークスペースシンボルの検索の理由。後の検索が成功したら、同じ表示を消す。
+    symbol_search_failure: Option<String>,
     /// `Ctrl+r` で切り替える、Grepの正規表現の照合（ADR-0054）。
     regex: bool,
-    /// 最新のGrepを要求した時点の、開いている文書の本文のバージョン。
+    /// 最新のGrepかワークスペースシンボルの検索を要求した時点の、開いている文書の本文の
+    /// バージョン。
     searched: Vec<(DocumentId, DocumentRevision)>,
     /// 診断の一覧を最後に作った時点の状態。
     pub(super) diagnostics_stamp: Option<DiagnosticsStamp>,
@@ -177,6 +202,8 @@ impl Picker {
             listing: None,
             filter: None,
             grep: None,
+            symbol_search: None,
+            symbol_search_failure: None,
             regex: false,
             searched: Vec::new(),
             diagnostics_stamp: None,
@@ -294,7 +321,10 @@ impl Picker {
 
     /// 現在の検索語に対する候補が、まだそろっていないか。
     fn is_waiting(&self) -> bool {
-        self.listing.is_some() || self.filter.is_some() || self.grep.is_some()
+        self.listing.is_some()
+            || self.filter.is_some()
+            || self.grep.is_some()
+            || self.symbol_search.is_some()
     }
 
     /// 利用者の選択の移動。結果を待っている間は、届いた候補に対して適用する。
@@ -411,8 +441,7 @@ impl Workspace {
             Overlay::GrepPicker => {}
             // 候補は [`Self::open_location_picker`] と [`Self::open_symbol_picker`] が設定する。
             Overlay::LocationPicker(_) | Overlay::DocumentSymbolPicker => {}
-            // 候補は言語サーバーの検索結果で、反映する処理はADR-0053で追加する。
-            Overlay::WorkspaceSymbolPicker => {}
+            Overlay::WorkspaceSymbolPicker => self.schedule_symbol_search(),
             Overlay::DiagnosticsPicker => self.refresh_diagnostics_picker(),
         }
     }
@@ -459,6 +488,120 @@ impl Workspace {
             picker.set_items(items);
             picker.refilter_now();
         }
+    }
+
+    /// 現在の検索語のワークスペースシンボルを、待ち時間の後で要求する。前の検索語の要求は
+    /// 取り消す。
+    fn schedule_symbol_search(&mut self) {
+        self.cancel_lsp_slot(LspRequestSlot::WorkspaceSearch);
+        let searched = self.document_revisions();
+        let request = self.alloc_request_id();
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        picker.searched = searched;
+        picker.symbol_search = Some(SymbolSearch::Scheduled(request));
+        picker.error = None;
+        self.effects
+            .push(WorkspaceEffect::ScheduleWorkspaceSymbolSearch { request });
+    }
+
+    /// `request` の待ち時間が過ぎた検索を、応答を待つ状態にする。後の検索語の待ち時間が始まった
+    /// 後や、ピッカーを閉じた後は `false`。IMEの変換中も `false` を返し、変換を終えるまで保留
+    /// する。
+    pub(super) fn begin_symbol_search(&mut self, request: RequestId) -> bool {
+        let Some(picker) = self
+            .picker
+            .as_mut()
+            .filter(|picker| picker.symbol_search == Some(SymbolSearch::Scheduled(request)))
+        else {
+            return false;
+        };
+        if picker.composition.is_some() {
+            picker.symbol_search = Some(SymbolSearch::Held);
+            return false;
+        }
+        picker.symbol_search = Some(SymbolSearch::Sent);
+        true
+    }
+
+    /// IMEの変換中に保留した検索を、変換を終えていれば待ち時間から始め直す。
+    pub(super) fn resume_held_symbol_search(&mut self) {
+        if self.picker.as_ref().is_some_and(|picker| {
+            picker.symbol_search == Some(SymbolSearch::Held) && picker.composition.is_none()
+        }) {
+            self.schedule_symbol_search();
+        }
+    }
+
+    /// 開いている文書の本文が検索の後に変わると、ワークスペースシンボルの候補の位置がずれる
+    /// ため、候補と、確定などの保留中の操作を捨てて検索し直す。検索し直した場合は `true`。
+    pub(super) fn restart_stale_symbol_search(&mut self) -> bool {
+        if self.overlay() != Some(Overlay::WorkspaceSymbolPicker) || !self.searched_text_changed() {
+            return false;
+        }
+        if let Some(picker) = &mut self.picker {
+            picker.deferred = Deferred::default();
+            picker.truncated = false;
+            picker.set_items(Vec::new());
+            picker.selected = 0;
+        }
+        self.schedule_symbol_search();
+        true
+    }
+
+    /// ワークスペースシンボルの検索結果を一覧にする。`symbols` は、行の文字列、行の末尾にある
+    /// 位置の表記の文字数、移動先。
+    pub(super) fn set_symbol_results(
+        &mut self,
+        symbols: Vec<(String, usize, LocationTarget)>,
+        truncated: bool,
+    ) {
+        let Some(picker) = &mut self.picker else {
+            return;
+        };
+        let items = symbols
+            .into_iter()
+            .map(|(label, location_chars, target)| {
+                let target = Target::WorkspaceSymbol {
+                    target,
+                    location_chars,
+                };
+                (label, target)
+            })
+            .collect();
+        picker.symbol_search = None;
+        if let Some(failure) = picker.symbol_search_failure.take()
+            && !self.showing_save_error
+            && self.status_message.as_ref() == Some(&failure)
+        {
+            self.status_message = None;
+        }
+        picker.truncated = truncated;
+        picker.set_items(items);
+        // 言語サーバーが検索語で絞り込むため、届いた順にすべて並べる。
+        picker.matches = (0..picker.targets.len()).collect();
+        picker.selected = 0;
+        self.apply_deferred();
+    }
+
+    /// ワークスペースシンボルの検索を終えられなかった理由を、一覧に表示する。前の検索語の候補は
+    /// 残さない。
+    pub(super) fn fail_symbol_search(&mut self, message: &str) {
+        let Some(picker) = self
+            .picker
+            .as_mut()
+            .filter(|picker| picker.kind == Overlay::WorkspaceSymbolPicker)
+        else {
+            return;
+        };
+        picker.symbol_search = None;
+        picker.deferred = Deferred::default();
+        picker.truncated = false;
+        picker.set_items(Vec::new());
+        picker.selected = 0;
+        picker.error = Some(message.to_string());
+        picker.symbol_search_failure = Some(message.to_string());
     }
 
     /// シンボルの一覧を開いた後に本文が変わるか文書が閉じると、候補の位置がずれるため、一覧を
@@ -605,6 +748,7 @@ impl Workspace {
         }
         match self.overlay() {
             Some(Overlay::GrepPicker) => self.start_grep(false),
+            Some(Overlay::WorkspaceSymbolPicker) => self.schedule_symbol_search(),
             _ => self.refilter_picker(),
         }
     }
@@ -618,28 +762,35 @@ impl Workspace {
 
     /// 外部の変更の再読み込みや整形で、Grepの後に本文が変わると結果の行がずれるため、検索し直す。
     pub(super) fn refresh_grep(&mut self) {
-        let Some(picker) = &self.picker else {
-            return;
-        };
-        let changed = picker.searched.iter().any(|(id, revision)| {
-            self.documents
-                .get(id)
-                .is_none_or(|entry| entry.document.revision() != *revision)
-        });
-        if changed {
+        if self.searched_text_changed() {
             self.rerun_grep();
         }
+    }
+
+    /// 最新の検索を要求した後に、開いている文書の本文が変わったか、文書を閉じた。
+    fn searched_text_changed(&self) -> bool {
+        self.picker.as_ref().is_some_and(|picker| {
+            picker.searched.iter().any(|(id, revision)| {
+                self.documents
+                    .get(id)
+                    .is_none_or(|entry| entry.document.revision() != *revision)
+            })
+        })
+    }
+
+    /// 開いている文書と、その本文のバージョン。
+    fn document_revisions(&self) -> Vec<(DocumentId, DocumentRevision)> {
+        self.document_ids()
+            .into_iter()
+            .map(|id| (id, self.documents[&id].document.revision()))
+            .collect()
     }
 
     /// 現在の検索語のGrepを要求する。実行中のGrepは打ち切る。
     fn start_grep(&mut self, keep_selection: bool) {
         let root = self.workspace_root();
         let overlays = self.grep_overlays();
-        let searched = self
-            .document_ids()
-            .into_iter()
-            .map(|id| (id, self.documents[&id].document.revision()))
-            .collect();
+        let searched = self.document_revisions();
         let request = self.alloc_request_id();
         let Some(picker) = &mut self.picker else {
             return;
@@ -749,7 +900,7 @@ impl Workspace {
         }
     }
 
-    fn relative_to_workspace_root(&self, path: &Path) -> String {
+    pub(super) fn relative_to_workspace_root(&self, path: &Path) -> String {
         let path = absolute(path);
         path.strip_prefix(self.workspace_root())
             .unwrap_or(&path)
@@ -799,6 +950,9 @@ impl Workspace {
     fn accept_picker(&mut self) {
         // 本文が変わった後は、古い位置へ移らない。
         self.close_stale_symbol_picker();
+        if self.restart_stale_symbol_search() {
+            return;
+        }
         let Some(target) = self
             .picker
             .as_ref()
@@ -812,7 +966,10 @@ impl Workspace {
         {
             return;
         }
-        self.clear_status();
+        // ワークスペースシンボルは、定義ジャンプと同じく保存の失敗の表示を残して移る。
+        if !matches!(target, Target::WorkspaceSymbol { .. }) {
+            self.clear_status();
+        }
         // 選んだタブやファイルを表示するため、Gitビューからは本文へ戻る。
         self.pane_focus = PaneFocus::Editor;
         match target {
@@ -836,6 +993,7 @@ impl Workspace {
             Target::Location(target) => self.jump_to_location(target),
             Target::Diagnostic(diagnostic) => self.jump_to_listed_diagnostic(&diagnostic),
             Target::Symbol { document, at } => self.jump_to_offset(document, at),
+            Target::WorkspaceSymbol { target, .. } => self.jump_to_location(target),
         }
     }
 
@@ -862,7 +1020,9 @@ impl Workspace {
             matched: picker.matches.len(),
             total: picker.targets.len(),
             loading: picker.listing.is_some(),
-            filtering: picker.filter.is_some() || picker.grep.is_some(),
+            filtering: picker.filter.is_some()
+                || picker.grep.is_some()
+                || picker.symbol_search.is_some(),
             truncated: picker.truncated,
             regex: picker.regex,
             error: picker.error.clone(),
@@ -879,6 +1039,7 @@ impl Workspace {
             .map(|row| {
                 let index = picker.matches[row];
                 let mut diagnostic = None;
+                let mut location_suffix_chars = None;
                 let entry = match &picker.targets[index] {
                     Target::Tab(view) => self
                         .views
@@ -887,6 +1048,10 @@ impl Workspace {
                     Target::File(_) | Target::Location(_) | Target::Symbol { .. } => None,
                     Target::Diagnostic(listed) => {
                         diagnostic = Some(listed.row);
+                        None
+                    }
+                    Target::WorkspaceSymbol { location_chars, .. } => {
+                        location_suffix_chars = Some(*location_chars);
                         None
                     }
                     Target::Hit(hit) => return hit_row(hit, row == picker.selected),
@@ -900,6 +1065,7 @@ impl Workspace {
                     external_conflict: entry.is_some_and(|entry| entry.disk != DiskState::InSync),
                     deleted: entry.is_some_and(|entry| entry.disk == DiskState::Deleted),
                     diagnostic,
+                    location_suffix_chars,
                 }
             })
             .collect()
@@ -937,5 +1103,6 @@ fn hit_row(hit: &GrepHit, selected: bool) -> PickerRow {
         external_conflict: false,
         deleted: false,
         diagnostic: None,
+        location_suffix_chars: None,
     }
 }

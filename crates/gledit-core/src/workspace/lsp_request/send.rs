@@ -45,8 +45,13 @@ impl Workspace {
             return;
         }
 
-        // 応答が指す位置と、エディタの本文をそろえる。
-        self.flush_lsp_changes(document);
+        // 応答が指す位置と、エディタの本文をそろえる。ワークスペースシンボルの位置は表示していない
+        // 文書も指すため、同じサーバーで開いている文書をすべてそろえる。
+        if kind == LspRequestKind::WorkspaceSymbol {
+            self.flush_server_lsp_changes(server.id);
+        } else {
+            self.flush_lsp_changes(document);
+        }
         let request = self.alloc_request_id();
         let mut params = self.lsp_request_params(kind, &uri, scope.position());
         for (name, value) in arguments {

@@ -569,7 +569,7 @@ impl Workspace {
                 // 消す。
                 if !matches!(
                     (prefix, key.code),
-                    (Prefix::Leader, KeyCode::Char('d' | 's'))
+                    (Prefix::Leader, KeyCode::Char('d' | 's' | 'S'))
                 ) {
                     self.clear_status();
                 }
@@ -647,6 +647,7 @@ impl Workspace {
             (Prefix::Leader, KeyCode::Char('g')) => self.open_git_view(),
             (Prefix::Leader, KeyCode::Char('d')) => self.open_diagnostics_picker(),
             (Prefix::Leader, KeyCode::Char('s')) => self.request_document_symbols(),
+            (Prefix::Leader, KeyCode::Char('S')) => self.open_workspace_symbol_picker(),
             (Prefix::Leader, KeyCode::Char(' ')) => {
                 self.switch_tab_from_tree(Self::switch_to_previous_tab);
             }

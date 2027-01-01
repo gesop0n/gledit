@@ -33,6 +33,8 @@ const GREP_DEBOUNCE: Duration = Duration::from_millis(100);
 pub(crate) const LSP_SYNC_DEBOUNCE: Duration = Duration::from_millis(80);
 /// 言語サーバーへのリクエストの応答を待つ時間の上限（ADR-0024）。
 pub(crate) const LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+/// 検索語の入力が続く間は、ワークスペースシンボルを要求しないための待ち時間（ADR-0053）。
+pub(crate) const WORKSPACE_SYMBOL_DEBOUNCE: Duration = Duration::from_millis(150);
 
 impl GleditAppView {
     /// Workspaceが要求した外部処理をバックグラウンドで実行し、結果をUIスレッドで反映する
@@ -135,6 +137,9 @@ impl GleditAppView {
             WorkspaceEffect::GrepProject { .. } => Some(GREP_DEBOUNCE),
             WorkspaceEffect::ScheduleLspSync { .. } => Some(LSP_SYNC_DEBOUNCE),
             WorkspaceEffect::ScheduleLspRequestTimeout { .. } => Some(LSP_REQUEST_TIMEOUT),
+            WorkspaceEffect::ScheduleWorkspaceSymbolSearch { .. } => {
+                Some(WORKSPACE_SYMBOL_DEBOUNCE)
+            }
             _ => None,
         };
         let formatter = match &effect {
@@ -196,9 +201,9 @@ impl GleditAppView {
         }
     }
 
-    /// 利用者の操作を待たずに届く結果を反映する。定義ジャンプやホバーの応答と診断を除いて本文の
-    /// 表示は変わらないため、表示が変わった場合だけ更新する。IMEの変換を妨げないように、テキスト
-    /// 入力の通知は、入力先かカーソルが変わった場合だけにする。
+    /// 利用者の操作を待たずに届く結果を反映する。定義ジャンプやホバーの応答と診断、検索の結果を
+    /// 除いて本文の表示は変わらないため、表示が変わった場合だけ更新する。IMEの変換を妨げないように、
+    /// テキスト入力の通知は、入力先かカーソルが変わった場合だけにする。
     fn apply_background(
         &mut self,
         window: &Window,
@@ -216,6 +221,8 @@ impl GleditAppView {
         let status = self.workspace.status_message().map(str::to_string);
         let diagnostics = self.workspace.diagnostics_revision();
         let popup = self.workspace.popup().cloned();
+        // 検索の結果は、カーソルや表示中のビューを変えずにピッカーの一覧を変える。
+        let picker = self.workspace.picker();
         apply(self);
         self.dispatch_effects(window, cx);
         if place(&self.workspace) != before {
@@ -225,6 +232,7 @@ impl GleditAppView {
         } else if self.workspace.status_message() != status.as_deref()
             || self.workspace.diagnostics_revision() != diagnostics
             || self.workspace.popup() != popup.as_ref()
+            || self.workspace.picker() != picker
         {
             cx.notify();
         }
@@ -251,7 +259,9 @@ impl GleditAppView {
         // 通知もしない。
         if matches!(
             event,
-            WorkspaceEvent::LspSyncDue { .. } | WorkspaceEvent::LspRequestTimedOut { .. }
+            WorkspaceEvent::LspSyncDue { .. }
+                | WorkspaceEvent::LspRequestTimedOut { .. }
+                | WorkspaceEvent::WorkspaceSymbolSearchDue { .. }
         ) {
             self.apply_background(window, cx, |this| this.workspace.handle_event(event));
             return;
@@ -372,6 +382,9 @@ fn slot_is_wanted(workspace: &Workspace, slot: &TaskSlot) -> bool {
         TaskSlot::ReadDirectory(_) => true,
         // 取り消した要求の知らせは、Workspaceが無視する。
         TaskSlot::LspRequestTimeout(_) => true,
+        TaskSlot::WorkspaceSymbolSearch => {
+            workspace.overlay() == Some(Overlay::WorkspaceSymbolPicker)
+        }
         TaskSlot::DocumentDiff(document)
         | TaskSlot::HunkRevert(document)
         | TaskSlot::LspRoot(document)

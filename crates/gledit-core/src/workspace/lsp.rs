@@ -458,6 +458,22 @@ impl Workspace {
         })
     }
 
+    /// `server` で開いている、すべての文書の未送信の変更を [`Self::flush_lsp_changes`] で送る。
+    /// 応答がどの文書の位置も指し得る要求の直前に呼ぶ。
+    pub(super) fn flush_server_lsp_changes(&mut self, server: LspServerId) {
+        for document in self.document_ids() {
+            let opened_here = self
+                .lsp
+                .documents
+                .get(&document)
+                .and_then(|registered| registered.opened.as_ref())
+                .is_some_and(|opened| opened.server == server);
+            if opened_here {
+                self.flush_lsp_changes(document);
+            }
+        }
+    }
+
     /// 文書自身のファイルへの保存が成功した後に呼ぶ。サーバーの本文が保存した内容と同じ場合に
     /// `didSave` を送る。解決したパスが変わった文書は、次の同期で閉じて開き直すため、何もしない。
     pub(super) fn on_lsp_document_saved(&mut self, document: DocumentId, save: &LspSave) {

@@ -118,7 +118,7 @@ fn commit(session: &mut Session, text: &str) {
     session.drive();
 }
 
-fn switch_directory(session: &mut Session) {
+pub(super) fn switch_directory(session: &mut Session) {
     let directory = session.root.join("sub");
     for effect in session.ws.switch_working_directory(directory) {
         if let WorkspaceEffect::Lsp(command) = effect {
@@ -219,7 +219,7 @@ fn last_params(session: &Session, kind: LspRequestKind) -> Value {
 }
 
 /// `$/cancelRequest` で取り消した要求の識別子。
-fn canceled(session: &Session) -> Vec<i64> {
+pub(super) fn canceled(session: &Session) -> Vec<i64> {
     session
         .sent
         .iter()

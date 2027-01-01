@@ -1,6 +1,6 @@
 //! ファイル名検索、タブ一覧、プロジェクトGrep、位置の候補、診断の一覧、ドキュメント内シンボルの
-//! 一覧のオーバーレイの描画（ADR-0010、ADR-0011、ADR-0019、ADR-0024、ADR-0030、ADR-0034、
-//! ADR-0040、ADR-0041、ADR-0045）。
+//! 一覧、ワークスペースシンボルの検索のオーバーレイの描画（ADR-0010、ADR-0011、ADR-0019、
+//! ADR-0024、ADR-0030、ADR-0034、ADR-0040、ADR-0041、ADR-0045、ADR-0053）。
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use gledit_core::{
     DiagnosticSeverity, DisplayLine, LocationPickerKind, Overlay, PickerDiagnostic, PickerRow,
-    PickerState, ThemeColor, fit_path,
+    PickerState, ThemeColor, fit_end, fit_path,
 };
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Div, Empty, Entity, FontWeight, HighlightStyle, Hsla,
@@ -107,12 +107,18 @@ impl GleditAppView {
                     .map(|row| fit_diagnostic_row(row, columns))
                     .collect();
             }
+            // 名前が読めて、末尾の位置も残るように省略する。
+            Overlay::WorkspaceSymbolPicker => {
+                rows = rows
+                    .into_iter()
+                    .map(|row| fit_symbol_row(row, columns))
+                    .collect();
+            }
             // 名前は行の前にあるため、長い親のシンボル名は右端で切る。
             Overlay::FilePicker
             | Overlay::BufferPicker
             | Overlay::GrepPicker
-            | Overlay::DocumentSymbolPicker
-            | Overlay::WorkspaceSymbolPicker => {}
+            | Overlay::DocumentSymbolPicker => {}
         }
         Some(PickerContent {
             overlay,
@@ -264,21 +270,24 @@ impl PickerTheme {
             ThemeColor::GutterForeground,
             with_contrast(muted, text, [panel, header]).unwrap_or(text),
         );
-        let severities = [
+        // 重要度の文字と一致した文字は、通常の行と選択行の両方で読める色にする。
+        let on_rows = [
             DiagnosticSeverity::Error,
             DiagnosticSeverity::Warning,
             DiagnosticSeverity::Information,
             DiagnosticSeverity::Hint,
         ]
-        .map(|severity| {
-            let (_, key) = severity_mark(severity);
+        .map(|severity| severity_mark(severity).1)
+        .into_iter()
+        .chain([ThemeColor::PickerMatch])
+        .map(|key| {
             let color = theme.color(key);
             // 色相を保つため、黒へ近づけて暗くする。
             let readable = with_contrast(color, black, [panel, selected]).unwrap_or(color);
             (key, readable)
         });
         let adjusted = std::iter::once(muted)
-            .chain(severities)
+            .chain(on_rows)
             .filter(|(key, _)| !overrides.contains_key(key))
             .collect();
         Self { theme, adjusted }
@@ -412,21 +421,19 @@ fn header(overlay: Overlay, state: &PickerState, theme: &PickerTheme) -> Div {
     let loading = if state.loading { "Loading…  " } else { "" };
     let truncated = if state.truncated { "Truncated  " } else { "" };
     let count = match overlay {
-        // Grepには絞り込み前の件数がない。
-        Overlay::GrepPicker if state.filtering => "Searching…".to_string(),
+        // Grepとワークスペースシンボルの検索には、絞り込み前の件数がない。
+        Overlay::GrepPicker | Overlay::WorkspaceSymbolPicker if state.filtering => {
+            "Searching…".to_string()
+        }
         Overlay::GrepPicker => state.matched.to_string(),
-        Overlay::LocationPicker(_)
-        | Overlay::DiagnosticsPicker
-        | Overlay::DocumentSymbolPicker
-        | Overlay::WorkspaceSymbolPicker
+        Overlay::WorkspaceSymbolPicker if state.truncated => format!("{}+", state.total),
+        Overlay::WorkspaceSymbolPicker => state.total.to_string(),
+        Overlay::LocationPicker(_) | Overlay::DiagnosticsPicker | Overlay::DocumentSymbolPicker
             if state.truncated && state.matched == state.total =>
         {
             format!("{}+", state.total)
         }
-        Overlay::LocationPicker(_)
-        | Overlay::DiagnosticsPicker
-        | Overlay::DocumentSymbolPicker
-        | Overlay::WorkspaceSymbolPicker
+        Overlay::LocationPicker(_) | Overlay::DiagnosticsPicker | Overlay::DocumentSymbolPicker
             if state.truncated =>
         {
             format!("{}/{}+", state.matched, state.total)
@@ -435,8 +442,7 @@ fn header(overlay: Overlay, state: &PickerState, theme: &PickerTheme) -> Div {
         | Overlay::BufferPicker
         | Overlay::LocationPicker(_)
         | Overlay::DiagnosticsPicker
-        | Overlay::DocumentSymbolPicker
-        | Overlay::WorkspaceSymbolPicker => {
+        | Overlay::DocumentSymbolPicker => {
             format!("{}/{}", state.matched, state.total)
         }
     };
@@ -611,6 +617,53 @@ fn fit_row(mut row: PickerRow, columns: usize) -> PickerRow {
     row
 }
 
+/// ワークスペースシンボルの行を `columns` 表示列に収める。名前が読めるように、末尾の
+/// `パス:行番号` の前を省略する。位置には半分までを使い、残り全体が短い場合は、その分も位置に使う。
+/// それでも収まらなければ、名前の側の後ろを省略する。
+fn fit_symbol_row(mut row: PickerRow, columns: usize) -> PickerRow {
+    /// 名前の側と位置の間の空白。
+    const GAP: usize = 2;
+    let Some(location_chars) = row.location_suffix_chars else {
+        return row;
+    };
+    let width = |text: &str| DisplayLine::expand(text, 1).width();
+    if width(&row.label) <= columns {
+        return row;
+    }
+    let location_start = row.label.chars().count() - location_chars;
+    let split = row
+        .label
+        .char_indices()
+        .nth(location_start)
+        .map_or(row.label.len(), |(byte, _)| byte);
+    let location = row.label.split_off(split);
+    let name = row.label.trim_end();
+    let location_columns = (columns / 2).max(columns.saturating_sub(width(name) + GAP));
+    let highlights = row
+        .highlights
+        .iter()
+        .filter_map(|&position| position.checked_sub(location_start))
+        .collect();
+    let location = fit_row(
+        PickerRow {
+            label: location,
+            highlights,
+            ..row.clone()
+        },
+        location_columns,
+    );
+    let fitted = fit_end(name, columns.saturating_sub(width(&location.label) + GAP));
+    // 省略した場合は、末尾の `…` と、その後ろの文字の強調を除く。
+    let kept = fitted.chars().count() - usize::from(fitted != name && !fitted.is_empty());
+    let offset = fitted.chars().count() + GAP;
+    row.highlights.retain(|&position| position < kept);
+    row.highlights
+        .extend(location.highlights.iter().map(|position| position + offset));
+    row.location_suffix_chars = Some(location.label.chars().count());
+    row.label = format!("{fitted}{:GAP$}{}", "", location.label);
+    row
+}
+
 /// 診断の行を `columns` 表示列に収めるように、`パス:行番号` の前を省略する。メッセージの冒頭が
 /// 読めるように、パスには半分までを使う。残り全体が短い場合は、その分もパスに使う。
 fn fit_diagnostic_row(mut row: PickerRow, columns: usize) -> PickerRow {
@@ -665,7 +718,10 @@ mod diagnostics_tests;
 
 #[cfg(test)]
 mod tests {
+    use gledit_core::{ThemeConfig, ThemePreset};
+
     use super::*;
+    use crate::contrast::drawn;
 
     fn row(label: &str, highlights: &[usize]) -> PickerRow {
         PickerRow {
@@ -676,6 +732,101 @@ mod tests {
             external_conflict: false,
             deleted: false,
             diagnostic: None,
+            location_suffix_chars: None,
+        }
+    }
+
+    /// `name  location` の行。`highlights` の文字を、一致した文字にする。
+    fn symbol_row(name: &str, location: &str, highlights: &[usize]) -> PickerRow {
+        PickerRow {
+            location_suffix_chars: Some(location.chars().count()),
+            ..row(&format!("{name}  {location}"), highlights)
+        }
+    }
+
+    fn highlighted(row: &PickerRow) -> String {
+        row.highlights
+            .iter()
+            .filter_map(|&index| row.label.chars().nth(index))
+            .collect()
+    }
+
+    #[test]
+    fn row_marks_stay_readable_as_eight_bit_colors_in_both_presets() {
+        for preset in [ThemePreset::CatppuccinMocha, ThemePreset::CatppuccinLatte] {
+            let config = ThemeConfig {
+                preset,
+                colors: Default::default(),
+            };
+            let base = Theme::new(&config);
+            let theme = PickerTheme::new(base.clone(), &config.colors);
+            let panel = base
+                .color(ThemeColor::Background)
+                .blend(base.color(ThemeColor::PopupBackground));
+
+            for key in [
+                ThemeColor::PickerMatch,
+                ThemeColor::DiagnosticError,
+                ThemeColor::DiagnosticWarning,
+                ThemeColor::DiagnosticInfo,
+                ThemeColor::DiagnosticHint,
+            ] {
+                for background in [panel, panel.blend(base.color(ThemeColor::SelectedRow))] {
+                    let ratio = contrast(drawn(theme.color(key)), drawn(background));
+                    assert!(ratio >= MIN_CONTRAST, "{preset:?} {key:?}: {ratio}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_match_color_chosen_by_the_user_is_kept() {
+        let config = ThemeConfig {
+            preset: ThemePreset::CatppuccinLatte,
+            colors: [(ThemeColor::PickerMatch, 0xdf8e1dff)].into(),
+        };
+
+        let theme = PickerTheme::new(Theme::new(&config), &config.colors);
+
+        assert_eq!(theme.color(ThemeColor::PickerMatch), rgba(0xdf8e1dff));
+    }
+
+    #[test]
+    fn a_narrow_window_keeps_the_name_and_the_line_of_a_workspace_symbol() {
+        let name = "fn     NewUserAccountRepository  repository";
+        let location = "internal/infrastructure/persistence/user_account_repository.go:1234";
+
+        let fitted = fit_symbol_row(symbol_row(name, location, &[]), 70).label;
+
+        assert!(fitted.chars().count() <= 70, "{fitted}");
+        assert!(
+            fitted.starts_with("fn     NewUserAccountRepository"),
+            "{fitted}"
+        );
+        assert!(fitted.ends_with("_repository.go:1234"), "{fitted}");
+    }
+
+    #[test]
+    fn highlights_stay_on_the_same_characters_of_a_shortened_workspace_symbol() {
+        // 名前の `n` と `W`、位置の `d` と `4`。
+        let full = symbol_row(
+            "fn     NewThing",
+            "some/long/dir/thing.go:4",
+            &[7, 9, 27, 40],
+        );
+        assert_eq!(highlighted(&full), "Nwd4");
+
+        for (columns, expected) in [
+            // 全体が収まる。
+            (60, "Nwd4"),
+            // 位置の前を省略する。
+            (36, "Nwd4"),
+            // 名前の後ろも省略する。
+            (22, "N4"),
+        ] {
+            let fitted = fit_symbol_row(full.clone(), columns);
+
+            assert_eq!(highlighted(&fitted), expected, "{}", fitted.label);
         }
     }
 

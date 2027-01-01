@@ -312,6 +312,8 @@ pub enum EditorCommand {
     OpenDiagnosticsPicker,
     /// `<Space>s`。アクティブな文書のシンボルの一覧（ADR-0045）。
     OpenSymbolPicker,
+    /// `<Space>S`。ワークスペース全体のシンボルの検索（ADR-0053）。
+    OpenWorkspaceSymbolPicker,
     /// `Ctrl+o`。移動履歴を1つ戻る。
     JumpBack,
     /// `Ctrl+i`。移動履歴を1つ進む。

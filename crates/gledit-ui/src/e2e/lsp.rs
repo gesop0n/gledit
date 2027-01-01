@@ -20,6 +20,7 @@ pub(super) const SCENARIOS: &[(&str, fn())] = &[
     ("e2e_lsp_diagnostics", e2e_lsp_diagnostics),
     ("e2e_lsp_hover", e2e_lsp_hover),
     ("e2e_lsp_document_symbols", e2e_lsp_document_symbols),
+    ("e2e_lsp_workspace_symbols", e2e_lsp_workspace_symbols),
 ];
 
 /// 実際のプロセスを起動して、イベントの反映と終了時の停止を通す。
@@ -847,6 +848,134 @@ fn e2e_lsp_document_symbols() {
     assert_eq!(picker(&harness), (None, None));
     assert_eq!(harness.cursor(), (6, 17));
     harness.press_key("o", None, Modifiers::control());
+    assert_eq!(harness.cursor(), (0, 0));
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn e2e_lsp_workspace_symbols() {
+    let temp = temp_dir("workspace_symbols");
+    let temp = temp.canonicalize().expect("canonical temp project");
+    std::fs::write(temp.join("main.go"), "package main\n\nfunc main() {}\n")
+        .expect("write main.go");
+    let greeter = temp.join("greeter.go");
+    std::fs::write(
+        &greeter,
+        "package main\n\ntype Greeter struct{}\n\nfunc (g Greeter) Greet() {}\n",
+    )
+    .expect("write greeter.go");
+    let mock = write_mock_server(&temp);
+    let log = temp.join("received.log");
+    let symbol = |name: &str,
+                  kind: u8,
+                  container: &str,
+                  path: &std::path::Path,
+                  line: usize,
+                  column| {
+        let position = format!(r#"{{"line":{line},"character":{column}}}"#);
+        format!(
+            r#"{{"name":"{name}","kind":{kind},"containerName":"{container}","location":{{"uri":"{}","range":{{"start":{position},"end":{position}}}}}}}"#,
+            file_uri(path)
+        )
+    };
+    let deep = temp.join("internal/infrastructure/persistence/greeter_snapshot_repository.go");
+    let symbols = [
+        symbol("Greeter", 23, "", &greeter, 2, 5),
+        symbol("Greet", 6, "Greeter", &greeter, 4, 17),
+        // 行に収まらない長さにして、名前と位置が残る省略を確認する。
+        symbol(
+            "SaveGreeterSnapshot",
+            6,
+            "GreeterSnapshotRepository",
+            &deep,
+            41,
+            0,
+        ),
+    ];
+    std::fs::write(
+        temp.join("received.log.workspaceSymbol"),
+        format!("[{}]", symbols.join(",")),
+    )
+    .expect("write the symbols");
+
+    let mut workspace = Workspace::new_in_directory(&temp);
+    load_mock_go_server(&mut workspace, &mock, &log);
+    workspace.open_path(&temp.join("main.go"), None, None);
+    let mut harness = E2eHarness::launch(workspace, true, 640.0, 300.0, None);
+    harness.cx.allow_parking();
+    let wait_until = |harness: &mut E2eHarness, done: &dyn Fn(&E2eHarness) -> bool| {
+        for _ in 0..1000 {
+            if done(harness) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            harness.cx.advance_clock(crate::LSP_EVENT_YIELD);
+            harness.settle();
+        }
+        panic!("the language server did not answer: {}", harness.status());
+    };
+    // 見出しの件数と、検索中かどうか。
+    let picker = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            let state = view.workspace.picker();
+            (
+                view.workspace.overlay(),
+                state.map(|state| (state.total, state.filtering)),
+            )
+        })
+    };
+    let requests = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(r#""method":"workspace/symbol""#))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let searched = (Some(Overlay::WorkspaceSymbolPicker), Some((3, false)));
+    wait_until(&mut harness, &|harness| {
+        harness.status() == "sh: mock warning"
+    });
+
+    harness.press_key("space", Some(" "), Modifiers::none());
+    harness.press_key("s", Some("S"), Modifiers::shift());
+    assert_eq!(
+        picker(&harness),
+        (Some(Overlay::WorkspaceSymbolPicker), Some((0, true)))
+    );
+    harness.capture("86_workspace_symbols_searching");
+    harness
+        .cx
+        .advance_clock(crate::WORKSPACE_SYMBOL_DEBOUNCE - Duration::from_millis(1));
+    harness.settle();
+    // 送信されていた場合に、記録先へ書き込まれるまで待つ。
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(requests(), Vec::<String>::new());
+    wait_until(&mut harness, &|harness| picker(harness) == searched);
+
+    let image = harness.capture("86_workspace_symbols");
+    let theme = harness.theme();
+    let exactly = |x, y, color| harness.is_exactly(&image, x, y, theme.color(color));
+    // パネルは x=16..624。見出し帯は y=33..61、候補の1行目は y=97..119。
+    assert!(exactly(400.0, 36.0, ThemeColor::PopupHeaderBackground));
+    assert!(exactly(17.5, 108.0, ThemeColor::PaneAccent));
+    assert!(exactly(17.5, 130.0, ThemeColor::PopupBackground));
+
+    // 待ち時間の間に続けて打った文字は、最後の検索語だけを要求する。
+    harness.type_text("gre");
+    wait_until(&mut harness, &|harness| picker(harness) == searched);
+    let sent = requests();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[1].contains(r#""query":"gre""#), "{sent:?}");
+
+    harness.press_key("n", None, Modifiers::control());
+    harness.press_key("enter", None, Modifiers::none());
+    assert_eq!(picker(&harness), (None, None));
+    assert!(harness.text().contains("type Greeter struct"));
+    assert_eq!(harness.cursor(), (4, 17));
+    harness.capture("86_workspace_symbols_jumped");
+    harness.press_key("o", None, Modifiers::control());
+    assert!(harness.text().contains("func main()"));
     assert_eq!(harness.cursor(), (0, 0));
 
     let _ = std::fs::remove_dir_all(&temp);

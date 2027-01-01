@@ -120,6 +120,8 @@ mod symbols_picker_tests;
 mod syntax_tests;
 #[cfg(test)]
 mod tab_tests;
+#[cfg(test)]
+mod workspace_symbols_tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
@@ -560,6 +562,9 @@ impl Workspace {
         self.refresh_search();
         // Grepの結果も、開いている文書の本文が変わればここで検索し直す。
         self.refresh_grep();
+        // ワークスペースシンボルの検索も同じく検索し直し、IMEの変換で保留した分はここで始める。
+        self.restart_stale_symbol_search();
+        self.resume_held_symbol_search();
         // 同じく、本文や言語が変わった文書の解析をここで要求する。
         self.refresh_syntax();
         self.sync_language_servers();
@@ -836,6 +841,9 @@ impl Workspace {
         }
         if self.vim.mode() != VimMode::Command {
             if self.is_git_view_open() {
+                if let Some(outcome) = self.handle_git_symbol_search_key(key) {
+                    return outcome;
+                }
                 return self.handle_git_key(key);
             }
             if self.pane_focus == PaneFocus::FileTree {
@@ -962,6 +970,7 @@ impl Workspace {
                     | EditorCommand::PreviewHunk
                     | EditorCommand::RevertHunk
                     | EditorCommand::OpenSymbolPicker
+                    | EditorCommand::OpenWorkspaceSymbolPicker
             )
         {
             self.clear_status();
@@ -1036,6 +1045,7 @@ impl Workspace {
             EditorCommand::OpenGrepPicker => self.open_picker(Overlay::GrepPicker),
             EditorCommand::OpenDiagnosticsPicker => self.open_diagnostics_picker(),
             EditorCommand::OpenSymbolPicker => self.request_document_symbols(),
+            EditorCommand::OpenWorkspaceSymbolPicker => self.open_workspace_symbol_picker(),
             EditorCommand::NextTab { index: None } => self.cycle_tabs(1),
             EditorCommand::NextTab { index: Some(index) } => self.go_to_tab(index),
             EditorCommand::PreviousTab { count } => self.cycle_tabs(-(count as isize)),

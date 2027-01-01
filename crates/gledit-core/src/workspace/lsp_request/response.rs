@@ -22,18 +22,25 @@ impl Workspace {
         };
         match result {
             Ok(result) => self.apply_lsp_result(kind, server, generation, &result),
-            Err(error) => self.report_lsp_request(format!(
-                "LSP: {} failed: {}",
-                kind.label(),
-                single_line(&error.message)
-            )),
+            Err(error) => {
+                let message = single_line(&error.message);
+                self.report_lsp_failure(kind, format!("LSP: {} failed: {message}", kind.label()));
+            }
         }
     }
 
     pub(in crate::workspace) fn on_lsp_request_timed_out(&mut self, request: RequestId) {
         if let Some(kind) = self.take_lsp_request(|pending| pending.request == request) {
-            self.report_lsp_request(format!("LSP: {} timed out", kind.label()));
+            self.report_lsp_failure(kind, format!("LSP: {} timed out", kind.label()));
         }
+    }
+
+    /// 応答を使えなかった理由を表示する。検索のピッカーは、結果を待ち続けないようにする。
+    fn report_lsp_failure(&mut self, kind: LspRequestKind, message: String) {
+        if kind == LspRequestKind::WorkspaceSymbol {
+            self.fail_symbol_search(&message);
+        }
+        self.report_lsp_request(message);
     }
 
     /// 有効な待機中の要求が `matches` を満たせば、待つのをやめて種別を返す。
@@ -66,9 +73,9 @@ impl Workspace {
             LspRequestKind::Implementation => LocationPickerKind::Implementations,
             LspRequestKind::Hover => return self.show_hover(result, server, generation),
             LspRequestKind::DocumentSymbol => return self.show_document_symbols(result),
-            // 反映する画面と操作は、ADR-0053とPhase 6Bで追加する。
-            LspRequestKind::WorkspaceSymbol
-            | LspRequestKind::Completion
+            LspRequestKind::WorkspaceSymbol => return self.show_workspace_symbols(result),
+            // 反映する画面と操作は、Phase 6Bで追加する。
+            LspRequestKind::Completion
             | LspRequestKind::PrepareRename
             | LspRequestKind::Rename
             | LspRequestKind::CodeAction => return,
