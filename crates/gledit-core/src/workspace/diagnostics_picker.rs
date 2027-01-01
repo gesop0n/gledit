@@ -4,7 +4,6 @@
 use std::path::{Component, Path, PathBuf};
 
 use super::{Overlay, PickerDiagnostic, Workspace, absolute};
-use crate::jump::TargetPosition;
 use crate::lsp::DocumentDiagnostic;
 use crate::{ByteOffset, DocumentId, DocumentRevision, FileMeta};
 
@@ -149,19 +148,9 @@ impl Workspace {
         (items, truncated)
     }
 
-    /// 一覧で選んだ診断の位置へ、アクティブペインで移る。移る前の位置は移動履歴に残る。
+    /// 一覧で選んだ診断の位置へ移る。
     pub(super) fn jump_to_listed_diagnostic(&mut self, diagnostic: &ListedDiagnostic) {
-        let buffer = self.documents[&diagnostic.document].document.buffer();
-        let point = buffer.byte_to_point(diagnostic.at);
-        // 外部の変更の再読み込みで移り直せるように、行と行内の位置で指定する。
-        let position = TargetPosition::Byte {
-            line: point.line,
-            byte_col: point.byte_col,
-        };
-        let from = self.current_place();
-        self.show_document(diagnostic.document, Some(position));
-        let origin = self.record_jump(from);
-        self.hold_goto(Some(position), origin);
+        self.jump_to_offset(diagnostic.document, diagnostic.at);
     }
 }
 

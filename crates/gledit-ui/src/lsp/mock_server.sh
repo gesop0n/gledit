@@ -1,9 +1,10 @@
 # 結合テストとe2eで使うサーバー役。受け取った本文を引数のファイルへ1行ずつ記録し、
 # `initialize` と `shutdown` に応答する。文書の同期はインクリメンタル方式で、保存の通知には
 # 本文を含めるように指定する。`initialize` の後には、サーバーからのリクエストと通知を送る。
-# 定義、参照、型定義、実装、ホバーの要求には、記録先の名前にそれぞれ `.definition`、`.references`、
-# `.typeDefinition`、`.implementation`、`.hover` を付けたファイルの内容を結果にして応答する。
-# ファイルがなければ結果は `null` にし、内容が `silent` なら応答しない。
+# 定義、参照、型定義、実装、ホバー、ドキュメント内シンボルの要求には、記録先の名前にそれぞれ
+# `.definition`、`.references`、`.typeDefinition`、`.implementation`、`.hover`、`.documentSymbol` を
+# 付けたファイルの内容を結果にして応答する。ファイルがなければ結果は `null` にし、内容が `silent`
+# なら応答しない。
 # 記録先の名前に `.diagnostics` を付けたファイルがあれば、`didOpen` の後にその内容を診断の配列
 # として通知する。`send` は文字数を長さにするため、ASCIIだけを書く。
 log=$1
@@ -33,7 +34,7 @@ while :; do
       sync='{"openClose":true,"change":2,"save":{"includeText":true}}'
       providers='"definitionProvider":true,"referencesProvider":true'
       providers="$providers,\"typeDefinitionProvider\":true,\"implementationProvider\":true"
-      providers="$providers,\"hoverProvider\":true"
+      providers="$providers,\"hoverProvider\":true,\"documentSymbolProvider\":true"
       capabilities="{\"textDocumentSync\":$sync,$providers}"
       send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":$capabilities}}"
       send '{"jsonrpc":"2.0","id":"cfg","method":"workspace/configuration","params":{"items":[{},{}]}}'
@@ -51,6 +52,7 @@ while :; do
     *'"method":"textDocument/typeDefinition"'*) answer typeDefinition ;;
     *'"method":"textDocument/implementation"'*) answer implementation ;;
     *'"method":"textDocument/hover"'*) answer hover ;;
+    *'"method":"textDocument/documentSymbol"'*) answer documentSymbol ;;
     *'"method":"shutdown"'*) send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}" ;;
     *'"method":"exit"'*) exit 0 ;;
   esac

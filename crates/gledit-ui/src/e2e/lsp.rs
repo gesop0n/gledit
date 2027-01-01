@@ -19,6 +19,7 @@ pub(super) const SCENARIOS: &[(&str, fn())] = &[
     ),
     ("e2e_lsp_diagnostics", e2e_lsp_diagnostics),
     ("e2e_lsp_hover", e2e_lsp_hover),
+    ("e2e_lsp_document_symbols", e2e_lsp_document_symbols),
 ];
 
 /// 実際のプロセスを起動して、イベントの反映と終了時の停止を通す。
@@ -746,6 +747,107 @@ fn e2e_lsp_hover() {
     harness.scroll_at(tree.center(), 0.0, -line_height);
     assert_eq!(popup_lines(&harness), None);
     assert_eq!(harness.popup_bounds(), None);
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// `<Space>s` の応答を種別と親を添えた一覧に描き、絞り込んで確定したシンボルへ移る。
+fn e2e_lsp_document_symbols() {
+    let temp = temp_dir("document_symbols");
+    let temp = temp.canonicalize().expect("canonical temp project");
+    std::fs::write(
+        temp.join("main.go"),
+        concat!(
+            "package main\n\n",
+            "type Greeter struct {\n\tname string\n}\n\n",
+            "func (g Greeter) Greet() {}\n\n",
+            "func 挨拶する() {}\n\n",
+            "func main() {\n\tGreeter{}.Greet()\n}\n",
+        ),
+    )
+    .expect("write main.go");
+    let mock = write_mock_server(&temp);
+    let log = temp.join("received.log");
+    let symbol = |name: &str, kind: u8, line: usize, character: usize, children: &str| {
+        let position = |character| format!(r#"{{"line":{line},"character":{character}}}"#);
+        let range = |from| {
+            format!(
+                r#"{{"start":{},"end":{}}}"#,
+                position(from),
+                position(character + 1)
+            )
+        };
+        format!(
+            r#"{{"name":"{name}","kind":{kind},"range":{},"selectionRange":{},"children":[{children}]}}"#,
+            range(0),
+            range(character)
+        )
+    };
+    // 模擬サーバーはASCIIだけを送れるため、日本語の名前はエスケープする。
+    let symbols = [
+        symbol("Greeter", 23, 2, 5, &symbol("name", 8, 3, 1, "")),
+        symbol("(Greeter).Greet", 6, 6, 17, ""),
+        symbol(r"\u6328\u62f6\u3059\u308b", 12, 8, 5, ""),
+        symbol("main", 12, 10, 5, ""),
+    ];
+    std::fs::write(
+        temp.join("received.log.documentSymbol"),
+        format!("[{}]", symbols.join(",")),
+    )
+    .expect("write the symbols");
+
+    let mut workspace = Workspace::new_in_directory(&temp);
+    load_mock_go_server(&mut workspace, &mock, &log);
+    workspace.open_path(&temp.join("main.go"), None, None);
+    let mut harness = E2eHarness::launch(workspace, true, 640.0, 300.0, None);
+    harness.cx.allow_parking();
+    let wait_until = |harness: &mut E2eHarness, done: &dyn Fn(&E2eHarness) -> bool| {
+        for _ in 0..1000 {
+            if done(harness) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            harness.cx.advance_clock(crate::LSP_EVENT_YIELD);
+            harness.settle();
+        }
+        panic!("the language server did not answer: {}", harness.status());
+    };
+    let picker = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            let overlay = view.workspace.overlay();
+            let counts = view
+                .workspace
+                .picker()
+                .map(|state| (state.matched, state.total));
+            (overlay, counts)
+        })
+    };
+    wait_until(&mut harness, &|harness| {
+        harness.status() == "sh: mock warning"
+    });
+
+    harness.press_key("space", Some(" "), Modifiers::none());
+    harness.press_key("s", Some("s"), Modifiers::none());
+    wait_until(&mut harness, &|harness| {
+        picker(harness).0 == Some(Overlay::DocumentSymbolPicker)
+    });
+    assert_eq!(picker(&harness).1, Some((5, 5)));
+    let image = harness.capture("81_document_symbols_picker");
+    let theme = harness.theme();
+    let exactly = |x, y, color| harness.is_exactly(&image, x, y, theme.color(color));
+    // パネルは x=16..624。見出し帯は y=33..61、候補の1行目は y=97..119。
+    assert!(exactly(400.0, 36.0, ThemeColor::PopupHeaderBackground));
+    assert!(exactly(17.5, 108.0, ThemeColor::PaneAccent));
+    assert!(exactly(17.5, 130.0, ThemeColor::PopupBackground));
+
+    harness.type_text("greet method");
+    assert_eq!(picker(&harness).1, Some((1, 5)));
+    harness.capture("81_document_symbols_picker_filtered");
+    harness.press_key("enter", None, Modifiers::none());
+    assert_eq!(picker(&harness), (None, None));
+    assert_eq!(harness.cursor(), (6, 17));
+    harness.press_key("o", None, Modifiers::control());
+    assert_eq!(harness.cursor(), (0, 0));
 
     let _ = std::fs::remove_dir_all(&temp);
 }

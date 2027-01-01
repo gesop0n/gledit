@@ -29,6 +29,8 @@ pub enum Overlay {
     LocationPicker(LocationPickerKind),
     /// 開いている全文書の診断の一覧（ADR-0034）。
     DiagnosticsPicker,
+    /// アクティブな文書のシンボルの一覧（ADR-0045）。
+    DocumentSymbolPicker,
 }
 
 /// 位置の候補の一覧が並べる候補の種類。

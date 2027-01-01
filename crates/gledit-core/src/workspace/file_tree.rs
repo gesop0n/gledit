@@ -140,6 +140,10 @@ impl FileTreeState {
         self.pending = None;
     }
 
+    pub(super) fn is_confirming_delete(&self) -> bool {
+        self.confirm.is_some()
+    }
+
     /// 入力途中のキー列と、削除の確認を取り消す。
     pub(super) fn drop_pending(&mut self) {
         self.drop_pending_keys();
@@ -561,8 +565,12 @@ impl Workspace {
         if let Some(prefix) = prefix {
             // Vimと同じく、`Ctrl+w` の2打目は `Ctrl` を押したままでもよい。
             if !ctrl || prefix == Prefix::Window {
-                // 診断の一覧は、開かない場合に保存の失敗の表示を残すため、開くときに消す。
-                if (prefix, key.code) != (Prefix::Leader, KeyCode::Char('d')) {
+                // 診断とシンボルの一覧は、開かない場合に保存の失敗の表示を残すため、各処理で
+                // 消す。
+                if !matches!(
+                    (prefix, key.code),
+                    (Prefix::Leader, KeyCode::Char('d' | 's'))
+                ) {
                     self.clear_status();
                 }
                 self.finish_tree_sequence(prefix, key.code);
@@ -638,6 +646,7 @@ impl Workspace {
             (Prefix::Leader, KeyCode::Char('/')) => self.open_picker(super::Overlay::GrepPicker),
             (Prefix::Leader, KeyCode::Char('g')) => self.open_git_view(),
             (Prefix::Leader, KeyCode::Char('d')) => self.open_diagnostics_picker(),
+            (Prefix::Leader, KeyCode::Char('s')) => self.request_document_symbols(),
             (Prefix::Leader, KeyCode::Char(' ')) => {
                 self.switch_tab_from_tree(Self::switch_to_previous_tab);
             }

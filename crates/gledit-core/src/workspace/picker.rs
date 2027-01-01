@@ -1,5 +1,6 @@
-//! ファイル名検索、タブ一覧、プロジェクトGrep、位置の候補、診断の一覧で共通のピッカー
-//! （ADR-0010、ADR-0011、ADR-0019、ADR-0024、ADR-0030、ADR-0034）。
+//! ファイル名検索、タブ一覧、プロジェクトGrep、位置の候補、診断の一覧、ドキュメント内シンボルの
+//! 一覧で共通のピッカー（ADR-0010、ADR-0011、ADR-0019、ADR-0024、ADR-0030、ADR-0034、
+//! ADR-0045）。
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ use crate::grep::{GREP_HIT_LIMIT, GrepHit, GrepOverlay, GrepResult};
 use crate::jump::TargetPosition;
 use crate::lsp::{DiagnosticSeverity, LocationTarget};
 use crate::vim::{KeyCode, KeyEvent, VimOutcome};
-use crate::{DocumentId, DocumentRevision, ViewId, VirtualText};
+use crate::{ByteOffset, DocumentId, DocumentRevision, ViewId, VirtualText};
 
 /// ファイル名検索の候補にするファイル数の上限。
 pub const FILE_LIMIT: usize = 50_000;
@@ -45,8 +46,8 @@ pub struct PickerState {
     pub loading: bool,
     /// 現在の検索語の絞り込みかGrepの結果を待っている。候補の行は直前の結果のままになる。
     pub filtering: bool,
-    /// ファイル数、Grepの一致、位置の候補、診断の上限に達して、残りを列挙、検索、保持して
-    /// いない。
+    /// ファイル数、Grepの一致、位置の候補、診断、シンボルの上限に達して、残りを列挙、検索、
+    /// 保持していない。
     pub truncated: bool,
     pub error: Option<String>,
 }
@@ -80,6 +81,10 @@ enum Target {
     Hit(GrepHit),
     Location(LocationTarget),
     Diagnostic(ListedDiagnostic),
+    Symbol {
+        document: DocumentId,
+        at: ByteOffset,
+    },
 }
 
 /// 実行中のファイル列挙。破棄すると走査を打ち切らせる。
@@ -142,6 +147,8 @@ pub(super) struct Picker {
     searched: Vec<(DocumentId, DocumentRevision)>,
     /// 診断の一覧を最後に作った時点の状態。
     pub(super) diagnostics_stamp: Option<DiagnosticsStamp>,
+    /// シンボルの一覧の位置が指す文書と、その本文のバージョン。
+    symbols_of: Option<(DocumentId, DocumentRevision)>,
     deferred: Deferred,
     truncated: bool,
     error: Option<String>,
@@ -163,6 +170,7 @@ impl Picker {
             grep: None,
             searched: Vec::new(),
             diagnostics_stamp: None,
+            symbols_of: None,
             deferred: Deferred::default(),
             truncated: false,
             error: None,
@@ -226,8 +234,10 @@ impl Picker {
     /// その場で絞り込む。実行中の絞り込みの結果は使わなくなる。
     fn refilter_now(&mut self) {
         self.matches = match self.kind {
-            // 重要度の順を保つ。
-            Overlay::DiagnosticsPicker => self.matcher.filter(&self.query, self.candidates.iter()),
+            // 重要度の順と、文書に現れる順を保つ。
+            Overlay::DiagnosticsPicker | Overlay::DocumentSymbolPicker => {
+                self.matcher.filter(&self.query, self.candidates.iter())
+            }
             _ => self.matcher.rank(&self.query, self.candidates.iter()),
         };
         self.selected = 0;
@@ -386,8 +396,8 @@ impl Workspace {
             Overlay::BufferPicker => self.refresh_buffer_picker(),
             // 検索語を入力するまで検索しない。
             Overlay::GrepPicker => {}
-            // 候補は [`Self::open_location_picker`] が設定する。
-            Overlay::LocationPicker(_) => {}
+            // 候補は [`Self::open_location_picker`] と [`Self::open_symbol_picker`] が設定する。
+            Overlay::LocationPicker(_) | Overlay::DocumentSymbolPicker => {}
             Overlay::DiagnosticsPicker => self.refresh_diagnostics_picker(),
         }
     }
@@ -412,6 +422,43 @@ impl Workspace {
             picker.truncated = truncated;
             picker.set_items(items);
             picker.refilter_now();
+        }
+    }
+
+    /// アクティブな文書のシンボルの一覧を開く。`symbols` は行の文字列と、行が指す位置。
+    pub(super) fn open_symbol_picker(
+        &mut self,
+        symbols: Vec<(String, ByteOffset)>,
+        truncated: bool,
+    ) {
+        let document = self.view().document_id();
+        let revision = self.document().revision();
+        self.open_picker(Overlay::DocumentSymbolPicker);
+        let items = symbols
+            .into_iter()
+            .map(|(label, at)| (label, Target::Symbol { document, at }))
+            .collect();
+        if let Some(picker) = &mut self.picker {
+            picker.symbols_of = Some((document, revision));
+            picker.truncated = truncated;
+            picker.set_items(items);
+            picker.refilter_now();
+        }
+    }
+
+    /// シンボルの一覧を開いた後に本文が変わるか文書が閉じると、候補の位置がずれるため、一覧を
+    /// 閉じる。
+    pub(super) fn close_stale_symbol_picker(&mut self) {
+        let Some((document, revision)) = self.picker.as_ref().and_then(|picker| picker.symbols_of)
+        else {
+            return;
+        };
+        if self
+            .documents
+            .get(&document)
+            .is_none_or(|entry| entry.document.revision() != revision)
+        {
+            self.close_picker();
         }
     }
 
@@ -481,7 +528,7 @@ impl Workspace {
     }
 
     /// 検索語か候補が変わった後に絞り込み直す。ファイルは件数が多いため、UIスレッドの外で
-    /// 絞り込む（ADR-0009）。タブ、位置の候補、診断の一覧はその場で絞り込む。
+    /// 絞り込む（ADR-0009）。タブ、位置の候補、診断、シンボルの一覧はその場で絞り込む。
     fn refilter_picker(&mut self) {
         let request = self.alloc_request_id();
         let Some(picker) = &mut self.picker else {
@@ -490,7 +537,10 @@ impl Workspace {
         // 検索語が空なら全候補が並ぶだけなので、結果を待たせない。
         if matches!(
             picker.kind,
-            Overlay::BufferPicker | Overlay::LocationPicker(_) | Overlay::DiagnosticsPicker
+            Overlay::BufferPicker
+                | Overlay::LocationPicker(_)
+                | Overlay::DiagnosticsPicker
+                | Overlay::DocumentSymbolPicker
         ) || picker.query.trim().is_empty()
             || picker.candidates.is_empty()
         {
@@ -721,6 +771,8 @@ impl Workspace {
     }
 
     fn accept_picker(&mut self) {
+        // 本文が変わった後は、古い位置へ移らない。
+        self.close_stale_symbol_picker();
         let Some(target) = self
             .picker
             .as_ref()
@@ -757,6 +809,7 @@ impl Workspace {
             }
             Target::Location(target) => self.jump_to_location(target),
             Target::Diagnostic(diagnostic) => self.jump_to_listed_diagnostic(&diagnostic),
+            Target::Symbol { document, at } => self.jump_to_offset(document, at),
         }
     }
 
@@ -804,7 +857,7 @@ impl Workspace {
                         .views
                         .get(view)
                         .map(|view| &self.documents[&view.document_id()]),
-                    Target::File(_) | Target::Location(_) => None,
+                    Target::File(_) | Target::Location(_) | Target::Symbol { .. } => None,
                     Target::Diagnostic(listed) => {
                         diagnostic = Some(listed.row);
                         None

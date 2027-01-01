@@ -358,6 +358,8 @@ pub enum ExCommand {
     LspRestart,
     /// `:reload-config`。
     ReloadConfig,
+    /// `<Space>s`。アクティブな文書のシンボルの一覧（ADR-0045）。コマンド欄の名前はない。
+    DocumentSymbols,
     /// `:s` / `:%s`。構文が誤っている場合は、その理由。
     Substitute(Result<SubstituteCommand, SubstituteError>),
     Unknown(String),
@@ -1170,6 +1172,7 @@ impl VimState {
             KeyCode::Char('e') => EditorCommand::OpenFileTree,
             KeyCode::Char('/') => EditorCommand::OpenGrepPicker,
             KeyCode::Char('d') => EditorCommand::OpenDiagnosticsPicker,
+            KeyCode::Char('s') => EditorCommand::ExecuteExCommand(ExCommand::DocumentSymbols),
             KeyCode::Char(' ') => EditorCommand::AlternateTab,
             KeyCode::Char('h') => {
                 self.pending.prefix = Some(PendingPrefix::LeaderHunk);

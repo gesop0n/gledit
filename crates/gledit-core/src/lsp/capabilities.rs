@@ -1,10 +1,10 @@
-//! `initialize` の応答が示すサーバーの対応機能（ADR-0022、ADR-0028）。
+//! `initialize` の応答が示すサーバーの対応機能（ADR-0022、ADR-0028、ADR-0045）。
 
 use serde_json::Value;
 
 use super::TextDocumentSync;
 
-/// カーソル位置から起動するリクエストの種別。
+/// 利用者の操作で起動するリクエストの種別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LspRequestKind {
     Definition,
@@ -12,6 +12,7 @@ pub(crate) enum LspRequestKind {
     TypeDefinition,
     Implementation,
     Hover,
+    DocumentSymbol,
 }
 
 impl LspRequestKind {
@@ -22,6 +23,7 @@ impl LspRequestKind {
             Self::TypeDefinition => "textDocument/typeDefinition",
             Self::Implementation => "textDocument/implementation",
             Self::Hover => "textDocument/hover",
+            Self::DocumentSymbol => "textDocument/documentSymbol",
         }
     }
 
@@ -33,6 +35,7 @@ impl LspRequestKind {
             Self::TypeDefinition => "type definition",
             Self::Implementation => "implementation",
             Self::Hover => "hover",
+            Self::DocumentSymbol => "document symbols",
         }
     }
 
@@ -44,6 +47,7 @@ impl LspRequestKind {
             Self::TypeDefinition => "typeDefinitionProvider",
             Self::Implementation => "implementationProvider",
             Self::Hover => "hoverProvider",
+            Self::DocumentSymbol => "documentSymbolProvider",
         }
     }
 }
@@ -57,6 +61,7 @@ pub(crate) struct ServerCapabilities {
     type_definition: bool,
     implementation: bool,
     hover: bool,
+    document_symbol: bool,
 }
 
 impl ServerCapabilities {
@@ -76,6 +81,7 @@ impl ServerCapabilities {
             type_definition: provides(LspRequestKind::TypeDefinition),
             implementation: provides(LspRequestKind::Implementation),
             hover: provides(LspRequestKind::Hover),
+            document_symbol: provides(LspRequestKind::DocumentSymbol),
         }
     }
 
@@ -87,6 +93,7 @@ impl ServerCapabilities {
             LspRequestKind::TypeDefinition => self.type_definition,
             LspRequestKind::Implementation => self.implementation,
             LspRequestKind::Hover => self.hover,
+            LspRequestKind::DocumentSymbol => self.document_symbol,
         }
     }
 }

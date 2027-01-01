@@ -847,8 +847,7 @@ fn a_request_of_another_kind_replaces_the_waiting_one() {
     session.keys("3jfh");
     let definition = session.gd();
 
-    session.ws.request_at_cursor(LspRequestKind::Hover);
-    session.drive();
+    session.keys("K");
 
     let response = session.response_event(definition, session.definition_in_main());
     assert!(session.ws.lsp.manager.handle_event(response).is_none());
@@ -866,7 +865,7 @@ fn a_request_that_gets_no_definition_keeps_a_save_failure_on_screen() {
         ("error", |s, id| s.respond_error(id, "boom")),
         ("timeout", |s, _| s.time_out(0)),
         ("unsupported", |s, _| {
-            s.ws.request_at_cursor(LspRequestKind::References);
+            s.ws.send_lsp_request(LspRequestKind::References);
             s.drive();
         }),
     ];

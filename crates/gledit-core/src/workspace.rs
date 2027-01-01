@@ -27,6 +27,7 @@ mod popup;
 mod render;
 mod search;
 mod substitute;
+mod symbols_picker;
 mod syntax;
 mod tabs;
 
@@ -100,6 +101,8 @@ mod scroll_tests;
 mod search_tests;
 #[cfg(test)]
 mod substitute_tests;
+#[cfg(test)]
+mod symbols_picker_tests;
 #[cfg(test)]
 mod syntax_tests;
 #[cfg(test)]
@@ -518,6 +521,8 @@ impl Workspace {
         self.sync_language_servers();
         // 診断の受け取りや破棄、本文や開いている文書の変化を、診断の一覧へ反映する。
         self.refresh_diagnostics_picker();
+        // 再読み込みや整形で本文が変わった文書のシンボルの一覧は閉じる。
+        self.close_stale_symbol_picker();
         // ピッカーを開く操作や、保存の完了でタブを閉じる処理の後も、確認を残さない。
         self.discard_stale_substitution();
         // キー以外の操作、読み込みの結果、サーバーの停止で条件が変わった場合も取り消す。
@@ -868,7 +873,8 @@ impl Workspace {
     }
 
     fn execute_command(&mut self, cmd: EditorCommand) {
-        // 診断の一覧、ハンクの操作、置換は、保存の失敗の表示を残す場合があるため、各処理で消す。
+        // 診断とシンボルの一覧、ハンクの操作、置換は、保存の失敗の表示を残す場合があるため、
+        // 各処理で消す。
         let keep_save_error = self.showing_save_error
             && matches!(
                 cmd,
@@ -880,6 +886,7 @@ impl Workspace {
                 EditorCommand::OpenDiagnosticsPicker
                     | EditorCommand::GoToHunk { .. }
                     | EditorCommand::PreviewHunk
+                    | EditorCommand::ExecuteExCommand(ExCommand::DocumentSymbols)
             )
         {
             self.clear_status();
@@ -908,12 +915,12 @@ impl Workspace {
             }
             EditorCommand::SearchNext { reverse, count } => {
                 // 検索結果を待つ間はカーソルが動かず、表示の照合では要求を取り消せない。
-                self.cancel_lsp_request();
+                self.cancel_cursor_lsp_request();
                 self.interrupt_pending_open();
                 self.search_next(reverse, count, waiting_jump);
             }
             EditorCommand::SearchWord { direction, count } => {
-                self.cancel_lsp_request();
+                self.cancel_cursor_lsp_request();
                 self.interrupt_pending_open();
                 self.search_word(direction, count);
             }
@@ -921,15 +928,15 @@ impl Workspace {
             EditorCommand::JumpForward => self.navigate_jumps(JumpDirection::Newer),
             EditorCommand::MoveToPane(direction) => self.move_to_pane(direction),
             EditorCommand::NextPane => self.cycle_panes(),
-            EditorCommand::GoToDefinition => self.request_at_cursor(LspRequestKind::Definition),
-            EditorCommand::GoToReferences => self.request_at_cursor(LspRequestKind::References),
+            EditorCommand::GoToDefinition => self.send_lsp_request(LspRequestKind::Definition),
+            EditorCommand::GoToReferences => self.send_lsp_request(LspRequestKind::References),
             EditorCommand::GoToTypeDefinition => {
-                self.request_at_cursor(LspRequestKind::TypeDefinition);
+                self.send_lsp_request(LspRequestKind::TypeDefinition);
             }
             EditorCommand::GoToImplementation => {
-                self.request_at_cursor(LspRequestKind::Implementation);
+                self.send_lsp_request(LspRequestKind::Implementation);
             }
-            EditorCommand::Hover => self.request_at_cursor(LspRequestKind::Hover),
+            EditorCommand::Hover => self.send_lsp_request(LspRequestKind::Hover),
             EditorCommand::GoToDiagnostic { forward } => self.jump_to_diagnostic(forward),
             EditorCommand::GoToHunk { forward } => self.jump_to_hunk(forward),
             EditorCommand::PreviewHunk => self.preview_hunk(),
@@ -1009,6 +1016,7 @@ impl Workspace {
             ExCommand::ReloadConfig => self.reload_config(),
             ExCommand::LspRestart => self.restart_language_server(),
             ExCommand::Substitute(parsed) => self.run_substitute(parsed, visual_lines),
+            ExCommand::DocumentSymbols => self.request_document_symbols(),
             ExCommand::Unknown(cmd) => {
                 self.status_message = Some(format!("Unknown command: :{cmd}"));
             }

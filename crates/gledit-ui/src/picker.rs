@@ -1,5 +1,6 @@
-//! ファイル名検索、タブ一覧、プロジェクトGrep、位置の候補、診断の一覧のオーバーレイの描画
-//! （ADR-0010、ADR-0011、ADR-0019、ADR-0024、ADR-0030、ADR-0034、ADR-0040、ADR-0041）。
+//! ファイル名検索、タブ一覧、プロジェクトGrep、位置の候補、診断の一覧、ドキュメント内シンボルの
+//! 一覧のオーバーレイの描画（ADR-0010、ADR-0011、ADR-0019、ADR-0024、ADR-0030、ADR-0034、
+//! ADR-0040、ADR-0041、ADR-0045）。
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -106,7 +107,11 @@ impl GleditAppView {
                     .map(|row| fit_diagnostic_row(row, columns))
                     .collect();
             }
-            Overlay::FilePicker | Overlay::BufferPicker | Overlay::GrepPicker => {}
+            // 名前は行の前にあるため、長い親のシンボル名は右端で切る。
+            Overlay::FilePicker
+            | Overlay::BufferPicker
+            | Overlay::GrepPicker
+            | Overlay::DocumentSymbolPicker => {}
         }
         Some(PickerContent {
             overlay,
@@ -434,6 +439,7 @@ fn header(overlay: Overlay, state: &PickerState, theme: &PickerTheme) -> Div {
             LocationPickerKind::Implementations => "Implementations",
         },
         Overlay::DiagnosticsPicker => "Diagnostics (Open Buffers)",
+        Overlay::DocumentSymbolPicker => "Document Symbols",
     };
     let loading = if state.loading { "Loading…  " } else { "" };
     let truncated = if state.truncated { "Truncated  " } else { "" };
@@ -441,18 +447,21 @@ fn header(overlay: Overlay, state: &PickerState, theme: &PickerTheme) -> Div {
         // Grepには絞り込み前の件数がない。
         Overlay::GrepPicker if state.filtering => "Searching…".to_string(),
         Overlay::GrepPicker => state.matched.to_string(),
-        Overlay::LocationPicker(_) | Overlay::DiagnosticsPicker
+        Overlay::LocationPicker(_) | Overlay::DiagnosticsPicker | Overlay::DocumentSymbolPicker
             if state.truncated && state.matched == state.total =>
         {
             format!("{}+", state.total)
         }
-        Overlay::LocationPicker(_) | Overlay::DiagnosticsPicker if state.truncated => {
+        Overlay::LocationPicker(_) | Overlay::DiagnosticsPicker | Overlay::DocumentSymbolPicker
+            if state.truncated =>
+        {
             format!("{}/{}+", state.matched, state.total)
         }
         Overlay::FilePicker
         | Overlay::BufferPicker
         | Overlay::LocationPicker(_)
-        | Overlay::DiagnosticsPicker => {
+        | Overlay::DiagnosticsPicker
+        | Overlay::DocumentSymbolPicker => {
             format!("{}/{}", state.matched, state.total)
         }
     };
@@ -492,6 +501,7 @@ fn footer(overlay: Overlay, theme: &PickerTheme) -> Div {
         Overlay::GrepPicker => "Project text",
         Overlay::LocationPicker(_) => "Language server",
         Overlay::DiagnosticsPicker => "Open buffers",
+        Overlay::DocumentSymbolPicker => "Document symbols",
     };
     div()
         .flex()

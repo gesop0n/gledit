@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use super::{Workspace, absolute};
-use crate::DocumentId;
 use crate::jump::{JumpDirection, JumpEntry, TargetPosition};
+use crate::{ByteOffset, DocumentId};
 
 impl Workspace {
     /// アクティブなビューのカーソル位置。
@@ -22,6 +22,23 @@ impl Workspace {
             byte_col: point.byte_col,
             anchor: None,
         }
+    }
+
+    /// 開いている `document` の `at` へ、アクティブペインで移る。移る前の位置は移動履歴に残る。
+    pub(super) fn jump_to_offset(&mut self, document: DocumentId, at: ByteOffset) {
+        let point = self.documents[&document]
+            .document
+            .buffer()
+            .byte_to_point(at);
+        // 外部の変更の再読み込みで移り直せるように、行と行内の位置で指定する。
+        let position = TargetPosition::Byte {
+            line: point.line,
+            byte_col: point.byte_col,
+        };
+        let from = self.current_place();
+        self.show_document(document, Some(position));
+        let origin = self.record_jump(from);
+        self.hold_goto(Some(position), origin);
     }
 
     /// `jump` を実行し、別のファイルか別の行へ移った場合は、移る前の位置を履歴に残す。
