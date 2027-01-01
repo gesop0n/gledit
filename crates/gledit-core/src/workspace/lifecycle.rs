@@ -47,14 +47,16 @@ pub(super) enum Quit {
 
 impl Workspace {
     /// Returns whether the app may quit (`Cmd+Q`, closing the window). With unsaved changes, a
-    /// running save or a running file operation it refuses and explains why in the status
-    /// message.
+    /// running save, a running file operation or temporary files still being removed it refuses
+    /// and explains why in the status message.
     pub fn request_quit(&mut self) -> bool {
         let mut refused_for = None;
         let message = if !self.saves_in_flight.is_empty() {
             "Save in progress; quit after it finishes".to_string()
         } else if !self.file_operations.is_empty() {
             "File operation in progress; quit after it finishes".to_string()
+        } else if self.multi_edit.is_cleaning_up() {
+            "Removing temporary files; quit after it finishes".to_string()
         } else if let Some(document) = self.first_deleted_document() {
             // 削除されたファイルの内容はバッファにしか残っていないため、未編集でも終了しない。
             refused_for = Some(document);
@@ -331,6 +333,17 @@ impl Workspace {
         }
     }
 
+    /// `:wq` と `:wqa` などで予約した、タブを閉じる操作と終了をすべて取り消す。取り消すものが
+    /// あった場合は `true` を返す。
+    pub(super) fn cancel_pending_closes(&mut self) -> bool {
+        let mut canceled = self.quit_after_save.is_some() || self.quit == Quit::AfterWrites;
+        self.cancel_pending_quit();
+        for entry in self.documents.values_mut() {
+            canceled |= entry.close_after_save.take().is_some();
+        }
+        canceled
+    }
+
     /// `document` の保存の後に予定していた、タブを閉じる操作と終了を取り消す。
     pub(super) fn abandon_pending_close(&mut self, document: DocumentId) {
         self.entry_mut(document).close_after_save = None;
@@ -350,7 +363,9 @@ impl Workspace {
 
     /// 途中で終了すると、ファイルが半端な状態で残る処理を実行しているか。
     pub(super) fn is_writing(&self) -> bool {
-        !self.saves_in_flight.is_empty() || !self.file_operations.is_empty()
+        !self.saves_in_flight.is_empty()
+            || !self.file_operations.is_empty()
+            || self.multi_edit.is_cleaning_up()
     }
 
     /// 終了する。実行中の保存やファイル操作がある場合は完了を待ち、待っている間にもう一度

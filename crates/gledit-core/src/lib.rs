@@ -22,6 +22,7 @@ pub mod indent;
 pub mod jump;
 pub mod language;
 pub mod lsp;
+pub mod multi_edit;
 mod pair;
 pub mod pane;
 mod paragraph;
@@ -90,6 +91,12 @@ pub use lsp::{
     DocumentDiagnostics, FrameDecoder, JsonRpcError, JsonRpcId, JsonRpcMessage, LspCommand,
     LspEvent, LspServerId, LspServerKey, LspServerState, RenameOptions, ServerCapabilities,
     ServerGeneration, encode_frame, file_uri, path_from_file_uri,
+};
+pub use multi_edit::{
+    FailedFile, FileEdits, MULTI_FILE_EDIT_COUNT_LIMIT, MULTI_FILE_EDIT_FILE_LIMIT,
+    MULTI_FILE_EDIT_FILE_SIZE_LIMIT, MULTI_FILE_EDIT_TOTAL_SIZE_LIMIT, MultiFileEditError,
+    MultiFileEditOutcome, MultiFileEditPlan, MultiFileEditPreview, MultiFileEditReport,
+    PlanRequest, PreviewFile, RangeError, SourceEdits, StagedEdit, Utf16Edit, Utf16Position,
 };
 pub use pane::{PaneDirection, PaneId, PaneRect, PaneTree, SplitAxis};
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};

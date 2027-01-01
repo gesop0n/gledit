@@ -17,7 +17,8 @@ impl Workspace {
     ///
     /// タブ、ペイン、未保存の編集、実行中の保存とファイル操作は変えない。入力途中のExコマンドと、
     /// タブの一覧を除くオーバーレイは、前のディレクトリを対象にしているため閉じる。置換の照合と
-    /// 確認は、部分的に適用せず中止する。ファイルツリーと
+    /// 確認は、部分的に適用せず中止する。複数ファイルの編集は、置き換えを始める前なら破棄する。
+    /// ファイルツリーと
     /// Gitの状態は新しいディレクトリで作り直す。Insertモードと文書内検索の入力は続ける。
     #[must_use]
     pub fn switch_working_directory(&mut self, directory: PathBuf) -> Vec<WorkspaceEffect> {
@@ -36,6 +37,7 @@ impl Workspace {
         // 前のディレクトリで始めた定義ジャンプや置換で、後から表示や本文が変わらないようにする。
         self.cancel_lsp_request();
         self.cancel_substitute();
+        self.discard_unapplied_multi_file_edit();
         // カーソルは動かないため、表示の比較では閉じない。
         self.dismiss_popup();
         // 前のディレクトリを基準にした候補は、開いたままにしない。閉じると走査も打ち切られる。

@@ -91,22 +91,27 @@ impl FileFormat {
         }
     }
 
-    /// Detects the format of `text` and removes the final line break from it.
-    fn take_from(text: &mut String) -> Self {
+    /// `text` の形式と、末尾の改行を除いた長さ。
+    pub(crate) fn detect(text: &str) -> (Self, usize) {
         let line_ending = LineEnding::detect(text);
         let was_empty = text.is_empty();
-        let terminated = text.ends_with('\n');
-        if terminated {
-            text.pop();
-            if text.ends_with('\r') {
-                text.pop();
-            }
-        }
-        let final_newline = FinalNewline::of(was_empty, terminated, text.is_empty());
-        Self {
+        let (body, terminated) = match text.strip_suffix('\n') {
+            Some(body) => (body.strip_suffix('\r').unwrap_or(body), true),
+            None => (text, false),
+        };
+        let final_newline = FinalNewline::of(was_empty, terminated, body.is_empty());
+        let format = Self {
             line_ending,
             final_newline,
-        }
+        };
+        (format, body.len())
+    }
+
+    /// Detects the format of `text` and removes the final line break from it.
+    fn take_from(text: &mut String) -> Self {
+        let (format, body_len) = Self::detect(text);
+        text.truncate(body_len);
+        format
     }
 }
 
@@ -292,18 +297,30 @@ fn write_atomically(
         .unwrap_or_else(|| Path::new("."));
 
     let serialized = serialize(snapshot, format);
-    let (mut file, tmp_path) = create_temp_file(|| unique_temp_path(parent))?;
+    // 置き換える場合は、元のファイルより広い権限で内容が読まれないように作る。新しい
+    // ファイルは、そのままプロセスの既定の権限にする。
+    let (mut file, tmp_path) =
+        create_temp_file(existing_permissions.is_some(), || unique_temp_path(parent))?;
     let write_result = (|| -> Result<Option<SystemTime>, FileIoError> {
         file.write_all(serialized.as_bytes())?;
         file.sync_all()?;
-        if let Some(perms) = existing_permissions {
-            fs::set_permissions(&tmp_path, perms)?;
+        if let Some(perms) = &existing_permissions {
+            file.set_permissions(perms.clone())?;
         }
         // Read from our own handle: after the rename another process may already have touched
         // `target`, and its mtime must not be taken for ours.
         let modified = file.metadata()?.modified().ok();
         before_commit();
         verify()?;
+        // 書き込みの間に権限が変えられた場合やファイルが作られた場合は、その権限を広げない。
+        if let Ok(metadata) = fs::metadata(&target)
+            && existing_permissions.as_ref() != Some(&metadata.permissions())
+        {
+            if !force {
+                return Err(FileIoError::ExternalConflict);
+            }
+            file.set_permissions(metadata.permissions())?;
+        }
         fs::rename(&tmp_path, &target)?;
         Ok(modified)
     })();
@@ -387,10 +404,21 @@ pub(crate) fn unique_temp_path(parent: &Path) -> PathBuf {
 
 /// Creates a temporary file that did not exist before, trying another name on collision. Only the
 /// returned path belongs to the caller and may be removed.
-fn create_temp_file(next_path: impl FnMut() -> PathBuf) -> std::io::Result<(File, PathBuf)> {
-    create_temp_file_by(next_path, |path| {
-        OpenOptions::new().write(true).create_new(true).open(path)
-    })
+///
+/// `owner_only` のファイルは、Unixでは作成の時点から所有者だけが読み書きできる。
+pub(crate) fn create_temp_file(
+    owner_only: bool,
+    next_path: impl FnMut() -> PathBuf,
+) -> std::io::Result<(File, PathBuf)> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if owner_only {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = owner_only;
+    create_temp_file_by(next_path, |path| options.open(path))
 }
 
 /// [`create_temp_file`] の作り方を `create` に差し替える。`create` は、ファイルが既にある場合に
@@ -605,12 +633,94 @@ mod tests {
         fs::write(&taken, "someone else's").unwrap();
 
         let mut names = [taken.clone(), free.clone()].into_iter();
-        let (_, created) = create_temp_file(|| names.next().unwrap()).unwrap();
+        let (_, created) = create_temp_file(false, || names.next().unwrap()).unwrap();
         assert_eq!(created, free);
         assert_eq!(fs::read_to_string(&taken).unwrap(), "someone else's");
 
-        assert!(create_temp_file(|| taken.clone()).is_err());
+        assert!(create_temp_file(false, || taken.clone()).is_err());
         assert_eq!(fs::read_to_string(&taken).unwrap(), "someone else's");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_does_not_restore_permissions_that_were_changed_while_writing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_test_dir("mode");
+        let path = dir.join("a.txt");
+        let set = |mode| fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        let mode = || fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        fs::write(&path, "old\n").unwrap();
+        let (_, meta) = load_utf8_file(&path).unwrap();
+        let snapshot = TextBuffer::from_text("new").snapshot();
+
+        // 強制しない保存は中止し、強制する保存は変更後の権限のまま書き込む。
+        for (force, content) in [(false, "old\n"), (true, "new\n")] {
+            set(0o644);
+            let result = write_atomically(
+                &path,
+                &snapshot,
+                meta.format,
+                Some(&meta.fingerprint),
+                force,
+                || set(0o600),
+            );
+
+            assert_eq!(result.is_ok(), force);
+            assert!(force || matches!(result, Err(FileIoError::ExternalConflict)));
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+            assert_eq!(mode(), 0o600);
+            assert_eq!(
+                fs::read_dir(&dir).unwrap().count(),
+                1,
+                "temp file left over"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_a_new_file_does_not_widen_a_file_created_while_writing() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let snapshot = TextBuffer::from_text("new").snapshot();
+        // 強制しない保存は中止し、強制する保存は作られたファイルの権限で書き込む。
+        for (force, content) in [(false, ""), (true, "new\n")] {
+            let dir = temp_test_dir("created");
+            let path = dir.join("a.txt");
+
+            let result =
+                write_atomically(&path, &snapshot, FileFormat::default(), None, force, || {
+                    let mut options = OpenOptions::new();
+                    options.write(true).create_new(true).mode(0o600);
+                    options.open(&path).unwrap();
+                });
+
+            assert_eq!(result.is_ok(), force);
+            assert!(force || matches!(result, Err(FileIoError::ExternalConflict)));
+            assert_eq!(fs::read_to_string(&path).unwrap(), content);
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            assert_eq!(
+                fs::read_dir(&dir).unwrap().count(),
+                1,
+                "temp file left over"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    // 作成の時点の権限は、書き換えを終えたファイルからは観察できない。
+    #[cfg(unix)]
+    #[test]
+    fn an_owner_only_temp_file_is_private_from_the_moment_it_is_created() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_test_dir("private");
+        let (file, _) = create_temp_file(true, || dir.join("private")).unwrap();
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         let _ = fs::remove_dir_all(&dir);
     }
 

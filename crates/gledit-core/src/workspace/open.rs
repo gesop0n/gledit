@@ -167,6 +167,7 @@ impl Workspace {
         }
         if let Some(directory) = directory {
             if self.is_untouched() {
+                self.discard_unapplied_multi_file_edit();
                 self.working_directory = Some(directory.to_path_buf());
                 self.reset_git_state();
                 if files.is_empty() {
@@ -189,6 +190,7 @@ impl Workspace {
             .as_deref()
             .is_none_or(|directory| directory.parent().is_none());
         if rootless && self.is_untouched() {
+            self.discard_unapplied_multi_file_edit();
             self.launch_file_directory = first.parent().map(Path::to_path_buf);
             self.reset_git_state();
         }
@@ -553,11 +555,14 @@ impl Workspace {
             return;
         }
         // 書き込み中のファイルを読んだ可能性があるため、結果を捨てて保存の完了後に読み直す。
+        // 複数ファイルの置き換え中は、別の表記で対象を指していてもパスからは分からないため、
+        // どのファイルの結果も捨てる。
         let spelled = absolute(&open.path);
-        if self
-            .saves_in_flight
-            .values()
-            .any(|save| save.may_write(&spelled, &canonical_path))
+        if self.multi_edit.is_replacing()
+            || self
+                .saves_in_flight
+                .values()
+                .any(|save| save.may_write(&spelled, &canonical_path))
         {
             self.pending_open = Some(PendingOpen {
                 waiting: true,

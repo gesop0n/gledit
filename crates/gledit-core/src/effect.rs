@@ -29,6 +29,9 @@ use crate::grep::{GrepOverlay, GrepResult, grep_project};
 use crate::history_io::{HistoryError, load_history, save_history};
 use crate::language::{LanguageDefinition, LanguageId};
 use crate::lsp::{LspCommand, LspEvent};
+use crate::multi_edit::{
+    FailedFile, MultiFileEditError, MultiFileEditPlan, MultiFileEditReport, PlanRequest, StagedEdit,
+};
 use crate::position::ByteOffset;
 use crate::search::{SearchMatches, SearchQuery, find_matches};
 use crate::substitute::{SubstituteMatchResult, SubstituteSpec, find_substitute_matches};
@@ -313,6 +316,35 @@ pub enum WorkspaceEffect {
         /// ほかの文書が開いているファイルの解決した表記。`path` がこれらを指す場合は保存しない。
         others: Vec<PathBuf>,
     },
+    /// 複数ファイルの編集を検証して計画を作る（ADR-0051）。開いていないファイルは読み込む。
+    PlanMultiFileEdit {
+        request: RequestId,
+        job: PlanRequest,
+    },
+    /// 対象がディスク上で計画の時点のままであることを確かめ、開いていないファイルの置き換え後の
+    /// 内容を一時ファイルへ書き出す。
+    StageMultiFileEdit {
+        request: RequestId,
+        plan: Arc<MultiFileEditPlan>,
+    },
+    /// すべての一時ファイルを書き出した後に、対象が変わっていないことを確かめ直す。
+    VerifyMultiFileEdit {
+        request: RequestId,
+        plan: Arc<MultiFileEditPlan>,
+        /// 開いている文書の解決した表記。開いていないファイルとして計画した対象を、別の表記で
+        /// 開いていないことも確かめる。
+        open: Vec<PathBuf>,
+    },
+    /// 一時ファイルを置き換え先へ順に移す。呼び出し側は、最後まで実行する。
+    CommitMultiFileEdit {
+        request: RequestId,
+        staged: StagedEdit,
+    },
+    /// 破棄した編集の一時ファイルを削除する。呼び出し側は、最後まで実行する。
+    DiscardStagedEdit {
+        request: RequestId,
+        staged: StagedEdit,
+    },
 }
 
 /// 読み込んだ本文とファイル情報。
@@ -460,6 +492,32 @@ pub enum WorkspaceEvent {
         /// 保存を終えた時点で `path` にファイルがあるか。
         target_exists: bool,
     },
+    MultiFileEditPlanned {
+        request: RequestId,
+        /// リンクを解決したルート。
+        root: PathBuf,
+        result: Result<MultiFileEditPlan, MultiFileEditError>,
+    },
+    MultiFileEditStaged {
+        request: RequestId,
+        result: Result<StagedEdit, MultiFileEditError>,
+        /// 準備に失敗して、削除もできなかった一時ファイル。
+        leftover: Vec<FailedFile>,
+    },
+    MultiFileEditVerified {
+        request: RequestId,
+        result: Result<(), MultiFileEditError>,
+    },
+    MultiFileEditCommitted {
+        request: RequestId,
+        /// 開いている文書のファイルは含まない。
+        report: MultiFileEditReport,
+    },
+    StagedEditDiscarded {
+        request: RequestId,
+        /// 削除できなかった一時ファイル。
+        leftover: Vec<FailedFile>,
+    },
 }
 
 impl WorkspaceEffect {
@@ -488,13 +546,18 @@ impl WorkspaceEffect {
             | Self::FileOperation { request, .. }
             | Self::LoadConfig { request, .. }
             | Self::LoadHistory { request, .. }
-            | Self::SaveHistory { request, .. } => Some(*request),
+            | Self::SaveHistory { request, .. }
+            | Self::PlanMultiFileEdit { request, .. }
+            | Self::StageMultiFileEdit { request, .. }
+            | Self::CommitMultiFileEdit { request, .. }
+            | Self::VerifyMultiFileEdit { request, .. }
+            | Self::DiscardStagedEdit { request, .. } => Some(*request),
             Self::WriteClipboard(_) | Self::Lsp(_) => None,
         }
     }
 
-    /// 置き換えの単位。保存（保存前の整形を含む）、ファイル操作、履歴の読み書きは最後まで
-    /// 実行する必要があるため `None` を返す。
+    /// 置き換えの単位。保存（保存前の整形を含む）、ファイル操作、履歴の読み書き、複数ファイルの編集は
+    /// 最後まで実行する必要があるため `None` を返す。
     pub fn slot(&self) -> Option<TaskSlot> {
         match self {
             Self::ListFiles { .. } => Some(TaskSlot::FileIndex),
@@ -527,6 +590,11 @@ impl WorkspaceEffect {
             | Self::FileOperation { .. }
             | Self::LoadHistory { .. }
             | Self::SaveHistory { .. }
+            | Self::PlanMultiFileEdit { .. }
+            | Self::StageMultiFileEdit { .. }
+            | Self::CommitMultiFileEdit { .. }
+            | Self::VerifyMultiFileEdit { .. }
+            | Self::DiscardStagedEdit { .. }
             | Self::WriteClipboard(_)
             | Self::Lsp(_) => None,
         }
@@ -728,6 +796,40 @@ impl WorkspaceEffect {
                     to_own_file,
                     result,
                     target_exists,
+                }
+            }
+            Self::PlanMultiFileEdit { request, job } => {
+                let (root, result) = MultiFileEditPlan::build(job);
+                WorkspaceEvent::MultiFileEditPlanned {
+                    request,
+                    root,
+                    result,
+                }
+            }
+            Self::StageMultiFileEdit { request, plan } => {
+                let (result, leftover) = plan.stage();
+                WorkspaceEvent::MultiFileEditStaged {
+                    request,
+                    result,
+                    leftover,
+                }
+            }
+            Self::VerifyMultiFileEdit {
+                request,
+                plan,
+                open,
+            } => WorkspaceEvent::MultiFileEditVerified {
+                request,
+                result: plan.verify_with_open(&open),
+            },
+            Self::DiscardStagedEdit { request, staged } => WorkspaceEvent::StagedEditDiscarded {
+                request,
+                leftover: staged.discard(),
+            },
+            Self::CommitMultiFileEdit { request, staged } => {
+                WorkspaceEvent::MultiFileEditCommitted {
+                    request,
+                    report: staged.commit(),
                 }
             }
         };

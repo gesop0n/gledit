@@ -134,6 +134,9 @@ pub(super) struct SaveTarget {
     path: PathBuf,
     /// 解決した表記。文書自身のファイルへの保存以外は、完了するまで分からない。
     canonical: Option<PathBuf>,
+    /// 複数ファイルの編集の予約。解決先が確定していない保存は、同じファイルへ書き込むかも
+    /// しれないため、解放まで待たせる。
+    for_edit: bool,
 }
 
 impl SaveTarget {
@@ -144,6 +147,17 @@ impl SaveTarget {
             canonical: own
                 .filter(|_| kind == SaveKind::Own)
                 .map(|file| file.canonical_path.clone()),
+            for_edit: false,
+        }
+    }
+
+    /// 複数ファイルの編集が、解決済みの `path` を置き換えるまでの予約。保存と、そのファイルを
+    /// 開く操作を待たせる。
+    pub(super) fn reserved_for_edit(path: &Path) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            canonical: Some(path.to_path_buf()),
+            for_edit: true,
         }
     }
 
@@ -179,7 +193,11 @@ impl SaveTarget {
     }
 
     fn overlaps(&self, other: &Self) -> bool {
-        self.is(&other.path) || other.canonical.as_deref().is_some_and(|path| self.is(path))
+        self.is(&other.path)
+            || match other.canonical.as_deref() {
+                Some(path) => self.is(path),
+                None => self.for_edit,
+            }
     }
 }
 
@@ -473,7 +491,7 @@ impl Workspace {
     }
 
     /// 書き込まずに保存先の予約を解放した後に、解放を待っていた保存とファイルを開く操作を進める。
-    fn resume_after_released_save(&mut self) {
+    pub(super) fn resume_after_released_save(&mut self) {
         self.start_waiting_saves();
         self.keep_save_error_through_pending_open();
         self.retry_pending_open(true);

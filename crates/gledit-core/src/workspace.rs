@@ -22,6 +22,7 @@ mod location;
 mod lsp;
 mod lsp_request;
 mod motion;
+mod multi_edit;
 mod open;
 mod panes;
 mod picker;
@@ -96,6 +97,8 @@ mod lsp_tests;
 #[cfg(test)]
 mod motion_tests;
 #[cfg(test)]
+mod multi_edit_tests;
+#[cfg(test)]
 mod pane_tests;
 #[cfg(test)]
 mod pending_keys_tests;
@@ -153,6 +156,7 @@ use history_store::HistoryStore;
 use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
 use lsp::LspState;
 use lsp_request::PendingLspRequest;
+use multi_edit::MultiFileEditState;
 use open::{ExternalOpens, PendingGoto, PendingOpen};
 use panes::Pane;
 use picker::Picker;
@@ -351,6 +355,8 @@ pub struct Workspace {
     saves_in_flight: HashMap<RequestId, SaveTarget>,
     /// 実行中のファイル操作。
     file_operations: HashSet<RequestId>,
+    /// 複数ファイルの編集の計画と適用（ADR-0051）。
+    multi_edit: MultiFileEditState,
     /// `:wqa` の実行中だけ値を持つ。
     quit_after_save: Option<QuitAfterSave>,
     effects: Vec<WorkspaceEffect>,
@@ -416,6 +422,7 @@ impl Workspace {
             popup: None,
             saves_in_flight: HashMap::new(),
             file_operations: HashSet::new(),
+            multi_edit: MultiFileEditState::default(),
             quit_after_save: None,
             effects: Vec::new(),
             next_document_id: 2,
@@ -531,8 +538,8 @@ impl Workspace {
         Some(self.documents[&document].indent.width())
     }
 
-    /// 呼び出し側がプロセスを終了してよいか。強制終了でも、実行中の保存とファイル操作が
-    /// 終わるまでは `false` を返す。
+    /// 呼び出し側がプロセスを終了してよいか。強制終了でも、実行中の保存、ファイル操作、
+    /// 一時ファイルの削除が終わるまでは `false` を返す。
     pub fn should_quit(&self) -> bool {
         match self.quit {
             Quit::No => false,

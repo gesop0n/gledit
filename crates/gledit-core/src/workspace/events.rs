@@ -112,6 +112,29 @@ impl Workspace {
                 path,
                 result,
             } => self.on_hunk_revert_loaded(request, document, &path, result),
+            WorkspaceEvent::MultiFileEditPlanned {
+                request,
+                root,
+                result,
+            } => {
+                self.on_multi_file_edit_planned(request, root, result);
+            }
+            WorkspaceEvent::MultiFileEditStaged {
+                request,
+                result,
+                leftover,
+            } => {
+                self.on_multi_file_edit_staged(request, result, leftover);
+            }
+            WorkspaceEvent::MultiFileEditVerified { request, result } => {
+                self.on_multi_file_edit_verified(request, result);
+            }
+            WorkspaceEvent::StagedEditDiscarded { request, leftover } => {
+                self.on_staged_edit_discarded(request, leftover);
+            }
+            WorkspaceEvent::MultiFileEditCommitted { request, report } => {
+                self.on_multi_file_edit_committed(request, report);
+            }
             WorkspaceEvent::FilesListed { request, result } => {
                 self.on_files_listed(request, result);
             }

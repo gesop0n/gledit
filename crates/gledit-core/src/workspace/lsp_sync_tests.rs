@@ -57,7 +57,28 @@ impl Session {
         files: &[(&str, &str)],
     ) -> (Self, TempDir, Vec<LspCommand>) {
         let dir = TempDir::new();
+        Self::new(&dir.0).ready_with(sync, dir, files)
+    }
+
+    /// [`Self::ready`] と同じだが、`gle <directory>` のように一時ディレクトリをワークスペース
+    /// ルートにする。
+    pub(super) fn ready_in_directory(
+        sync: Option<Value>,
+        files: &[(&str, &str)],
+    ) -> (Self, TempDir, Vec<LspCommand>) {
+        let dir = TempDir::new();
         let mut session = Self::new(&dir.0);
+        session.ws = Workspace::new_in_directory(&dir.0);
+        session.ready_with(sync, dir, files)
+    }
+
+    fn ready_with(
+        self,
+        sync: Option<Value>,
+        dir: TempDir,
+        files: &[(&str, &str)],
+    ) -> (Self, TempDir, Vec<LspCommand>) {
+        let mut session = self;
         for (name, text) in files {
             let path = dir.file(name, text);
             session.open(&path);
@@ -66,7 +87,7 @@ impl Session {
         (session, dir, commands)
     }
 
-    fn drive(&mut self) -> Vec<LspCommand> {
+    pub(super) fn drive(&mut self) -> Vec<LspCommand> {
         let mut commands = Vec::new();
         loop {
             let effects = self.ws.take_effects();
