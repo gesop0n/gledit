@@ -1,0 +1,429 @@
+use gledit_core::{ThemeColor, Workspace};
+use gpui::{AppContext as _, Modifiers, point, px};
+
+use super::harness::{E2eHarness, committed_repository, file_tree_project, run_git};
+
+pub(super) const SCENARIOS: &[(&str, fn())] = &[
+    (
+        "e2e_file_tree_beside_split_panes",
+        e2e_file_tree_beside_split_panes,
+    ),
+    (
+        "e2e_file_tree_deep_folders_and_file_operations",
+        e2e_file_tree_deep_folders_and_file_operations,
+    ),
+    ("e2e_file_tree_git_status", e2e_file_tree_git_status),
+    ("e2e_file_tree_focus_refresh", e2e_file_tree_focus_refresh),
+];
+
+fn e2e_file_tree_beside_split_panes() {
+    let temp = file_tree_project(
+        "tree_split",
+        &[
+            "crates/gledit-core/src/effect.rs",
+            "crates/gledit-core/src/lib.rs",
+            "docs/adr/0026.md",
+            "docs/adr/README.md",
+            "docs/index.md",
+            "README.md",
+        ],
+    );
+    let mut harness = E2eHarness::open(Workspace::new_in_directory(&temp), 900.0, 520.0);
+    assert_eq!(harness.tree_bounds(), None);
+
+    harness.toggle_tree();
+    assert_eq!(harness.tree_rows(), ["crates", "docs", "README.md"]);
+    let tree = harness.tree_bounds().expect("painted file tree");
+    assert_eq!(
+        (f32::from(tree.left()), f32::from(tree.size.width)),
+        (0.0, 240.0)
+    );
+    let [(_, pane, _)] = harness.panes()[..] else {
+        panic!("{:?}", harness.panes());
+    };
+    assert_eq!(f32::from(pane.left()), 240.0);
+
+    // 単一の子だけが続くディレクトリは、1行に連結する。
+    harness.press_key("enter", None, Modifiers::none());
+    assert_eq!(
+        harness.tree_rows(),
+        [
+            "crates/gledit-core/src",
+            "effect.rs",
+            "lib.rs",
+            "docs",
+            "README.md"
+        ]
+    );
+    let image = harness.capture("40_file_tree_compact_folders");
+    let theme = harness.theme();
+    let (x, y) = harness.selected_tree_row();
+    assert!(harness.is_exactly(&image, x, y, theme.color(ThemeColor::SelectedRow)));
+
+    harness.select_in_tree("crates/gledit-core/src/effect.rs");
+    harness.press_key("enter", None, Modifiers::none());
+    assert!(
+        harness
+            .text()
+            .starts_with("// crates/gledit-core/src/effect.rs")
+    );
+    harness.toggle_tree();
+    harness.select_in_tree("crates/gledit-core/src/lib.rs");
+    harness.press_key("v", Some("v"), Modifiers::none());
+    assert!(
+        harness
+            .text()
+            .starts_with("// crates/gledit-core/src/lib.rs")
+    );
+
+    let [(left, left_bounds, _), (_, right_bounds, _)] = harness.panes()[..] else {
+        panic!("{:?}", harness.panes());
+    };
+    assert_eq!(harness.active_pane(), left);
+    assert_eq!(f32::from(left_bounds.left()), 240.0);
+    assert_eq!(f32::from(right_bounds.right()), 900.0);
+    let image = harness.capture("41_file_tree_beside_split_panes");
+    // 本文にフォーカスがある間は、サイドバーの選択行を透過する非アクティブの色にする。
+    let (x, y) = harness.selected_tree_row();
+    assert_ne!(harness.pixel(&image, x, y), harness.pixel(&image, x, 480.0));
+    assert!(!harness.is_exactly(&image, x, y, theme.color(ThemeColor::SelectedRow)));
+
+    // ホイールは、サイドバーの分だけ右にあるペインを動かす。サイドバーがなければ、
+    // 区切り線のすぐ左の位置は右のペインに入る。
+    let right = harness.panes()[1].0;
+    let line_height = harness.line_height();
+    let beside_divider = point(left_bounds.right() - px(20.0), px(300.0));
+    let scrolled =
+        |harness: &E2eHarness| (harness.pane_scroll(left).0, harness.pane_scroll(right).0);
+    harness.scroll_at(beside_divider, 0.0, -line_height);
+    assert_eq!(scrolled(&harness), (1, 0));
+    harness.scroll_at(beside_divider, 0.0, line_height);
+    harness.scroll_at(point(px(100.0), px(300.0)), 0.0, -line_height);
+    assert_eq!(scrolled(&harness), (0, 0));
+
+    // IMEの候補ウィンドウは、サイドバーの分だけ右にある本文のカーソルに出す。
+    harness.press_key("a", Some("A"), Modifiers::shift());
+    harness.compose("にほんご");
+    let candidate = harness.candidate_bounds();
+    let (line, column) = harness.cursor();
+    let (x, y) = harness.cell_in(left, line, column);
+    assert_eq!(
+        (f32::from(candidate.left()), f32::from(candidate.top())),
+        (x, y)
+    );
+    assert!(x > 240.0, "{x}");
+    harness.capture("42_file_tree_ime_candidates");
+    harness.cancel_composition();
+    harness.press_key("escape", None, Modifiers::none());
+
+    // 左端のペインからさらに左へ移ると、サイドバーへ移る。
+    harness.window_command("h");
+    let focused = harness.cx.read_entity(&harness.view, |view, _| {
+        view.workspace.file_tree().is_some_and(|tree| tree.focused)
+    });
+    assert!(focused);
+    // サイドバーを広げると、ペインが右へ寄る。
+    harness.press_key(".", Some(">"), Modifiers::shift());
+    harness.press_key(".", Some(">"), Modifiers::shift());
+    assert_eq!(f32::from(harness.panes()[0].1.left()), 288.0);
+    harness.capture("43_file_tree_wider");
+
+    // ウィンドウを狭めると、幅はウィンドウの半分に収まる。
+    harness.resize(480.0, 520.0);
+    assert_eq!(f32::from(harness.panes()[0].1.left()), 240.0);
+    harness.resize(900.0, 520.0);
+
+    // Gitビューは全画面で表示し、閉じるとサイドバーが戻る。
+    harness.press_key("space", Some(" "), Modifiers::none());
+    harness.press_key("g", Some("g"), Modifiers::none());
+    assert_eq!(harness.tree_bounds(), None);
+    harness.press_key("q", Some("q"), Modifiers::none());
+    assert_eq!(f32::from(harness.panes()[0].1.left()), 288.0);
+
+    harness.toggle_tree();
+    harness.press_key("q", Some("q"), Modifiers::none());
+    assert_eq!(harness.tree_bounds(), None);
+    assert_eq!(f32::from(harness.panes()[0].1.left()), 0.0);
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn e2e_file_tree_deep_folders_and_file_operations() {
+    let long = "a_very_long_module_name_that_does_not_fit_in_the_sidebar.rs";
+    let deep = format!("app/src/features/editor/panes/{long}");
+    let mut files = vec![
+        deep.clone(),
+        "app/src/features/editor/mod.rs".to_string(),
+        "app/src/main.rs".to_string(),
+        "app/build.rs".to_string(),
+    ];
+    files.extend((0..30).map(|index| format!("item_{index:02}.txt")));
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let temp = file_tree_project("tree_deep", &files);
+    let mut harness = E2eHarness::open(Workspace::new_in_directory(&temp), 900.0, 420.0);
+    harness.toggle_tree();
+    // `features` は展開すると、子の `editor` と1行に連結する。
+    for path in [
+        "app/",
+        "app/src/",
+        "app/src/features/",
+        "app/src/features/editor/panes/",
+    ] {
+        harness.select_in_tree(path);
+        harness.press_key("enter", None, Modifiers::none());
+    }
+    harness.select_in_tree(&deep);
+    harness.capture("44_file_tree_deep_folders");
+
+    // 横のホイールと `zl` で、フォーカスや選択を変えずに名前の続きを表示する。
+    let scroll_left = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            view.workspace.file_tree().expect("file tree").scroll_left
+        })
+    };
+    let inside = point(px(100.0), px(200.0));
+    let pane_scroll = harness.pane_scroll(harness.active_pane());
+    harness.scroll_at(inside, -400.0, 0.0);
+    assert!(scroll_left(&harness) > 0.0);
+    assert_eq!(harness.tree_selected_path(), deep);
+    let image = harness.capture("45_file_tree_horizontal_scroll");
+    // 横へスクロールした名前は、本文の側にはみ出さない。
+    let tree = harness.tree_bounds().expect("painted file tree");
+    let theme = harness.theme();
+    let right = f32::from(tree.right());
+    assert!(!harness.region_paints(
+        &image,
+        (
+            right + 1.0,
+            4.0,
+            right + 7.0,
+            f32::from(tree.bottom()) - 4.0
+        ),
+        theme.color(ThemeColor::Text)
+    ));
+    harness.scroll_at(inside, 400.0, 0.0);
+    assert_eq!(scroll_left(&harness), 0.0);
+    harness.press_key("z", Some("z"), Modifiers::none());
+    harness.press_key("l", Some("l"), Modifiers::none());
+    assert_eq!(scroll_left(&harness), harness.metrics().3);
+    harness.press_key("z", Some("z"), Modifiers::none());
+    harness.press_key("h", Some("h"), Modifiers::none());
+
+    // 縦のホイールは、選択を変えずに一覧を動かす。
+    let scroll_top = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            view.workspace.file_tree().expect("file tree").scroll_top
+        })
+    };
+    let top = scroll_top(&harness);
+    let line_height = harness.line_height();
+    harness.scroll_at(inside, 0.0, -line_height * 3.0);
+    assert_eq!(scroll_top(&harness), top + 3);
+    assert_eq!(harness.tree_selected_path(), deep);
+    assert_eq!(harness.pane_scroll(harness.active_pane()), pane_scroll);
+    // キーでの移動は、選択中の行まで戻る。
+    harness.press_key("g", Some("G"), Modifiers::shift());
+    assert_eq!(harness.tree_selected_path(), "item_29.txt");
+    let image = harness.capture("46_file_tree_scrolled_to_the_bottom");
+    let (x, y) = harness.selected_tree_row();
+    assert!(harness.is_exactly(&image, x, y, theme.color(ThemeColor::SelectedRow)));
+
+    // 一時ルートにすると、深いディレクトリを左端から表示する。
+    harness.select_in_tree("app/src/features/editor/");
+    harness.press_key("]", Some("]"), Modifiers::none());
+    assert_eq!(harness.tree_rows(), ["panes", long, "mod.rs"]);
+    harness.capture("47_file_tree_temporary_root");
+
+    // 作成、リネーム、削除は非同期に実行され、一覧と画面に反映される。
+    harness.press_key("a", Some("a"), Modifiers::none());
+    harness.type_text("notes.txt");
+    let image = harness.capture("48_file_tree_new_entry_input");
+    assert!(!harness.is_exactly(&image, 100.0, 420.0 - 13.0, theme.color(ThemeColor::Text)));
+    harness.press_key("enter", None, Modifiers::none());
+    let editor = temp.join("app/src/features/editor");
+    // 選択はディレクトリ `panes` にあるため、その中に作る。
+    assert!(editor.join("panes/notes.txt").is_file());
+    assert_eq!(
+        harness.tree_selected_path(),
+        "app/src/features/editor/panes/notes.txt"
+    );
+
+    harness.press_key("r", Some("R"), Modifiers::shift());
+    for _ in 0..3 {
+        harness.press_key("backspace", None, Modifiers::none());
+    }
+    harness.type_text("md");
+    harness.capture("49_file_tree_rename_input");
+    harness.press_key("enter", None, Modifiers::none());
+    assert!(editor.join("panes/notes.md").is_file());
+    assert!(!editor.join("panes/notes.txt").exists());
+    assert_eq!(
+        harness.tree_selected_path(),
+        "app/src/features/editor/panes/notes.md"
+    );
+
+    harness.press_key("d", Some("d"), Modifiers::none());
+    harness.capture("50_file_tree_delete_confirmation");
+    harness.press_key("y", Some("y"), Modifiers::none());
+    assert!(!editor.join("panes/notes.md").exists());
+    assert_eq!(harness.tree_rows(), ["panes", long, "mod.rs"]);
+    harness.capture("51_file_tree_after_delete");
+
+    // 狭いウィンドウでは、ファイル名と `(y/N)` が残るようにパスの左側を省略する。
+    harness.resize(360.0, 420.0);
+    harness.select_in_tree(&deep);
+    harness.capture("52_file_tree_narrow_path");
+    let path = harness.status_path().expect("a fitted path");
+    assert!(path.starts_with('…') && path.ends_with(".rs"), "{path}");
+    harness.press_key("d", Some("d"), Modifiers::none());
+    harness.capture("53_file_tree_narrow_delete_confirmation");
+    let prompt = harness.status_path().expect("a fitted path");
+    assert!(
+        prompt.starts_with("Delete …") && prompt.ends_with(".rs? (y/N)"),
+        "{prompt}"
+    );
+    harness.press_key("n", Some("n"), Modifiers::none());
+    assert!(temp.join(&deep).is_file());
+
+    // 入力欄より長い名前でも、変換中の文字と候補ウィンドウをウィンドウ内に出す。
+    harness.press_key("r", Some("R"), Modifiers::shift());
+    harness.compose("にほんご");
+    let candidate = harness.candidate_bounds();
+    harness.capture("54_file_tree_narrow_rename_input");
+    let field = harness.command_line_bounds();
+    assert!(field.right() <= px(360.0), "{field:?}");
+    assert!(
+        candidate.left() >= field.left() && candidate.right() <= field.right(),
+        "{candidate:?} outside {field:?}"
+    );
+    harness.cancel_composition();
+    harness.press_key("escape", None, Modifiers::none());
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn e2e_file_tree_git_status() {
+    let long = "z_a_very_long_file_name_that_does_not_fit_in_the_sidebar.rs";
+    let temp = committed_repository(
+        "tree_git",
+        &[
+            "docs/a.md",
+            "src/core/gone.rs",
+            "src/core/lib.rs",
+            "clean.txt",
+            "conflict.txt",
+            "modified.txt",
+            "removed.txt",
+            long,
+        ],
+    );
+    let write = |name: &str, content: &str| {
+        let path = temp.join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        std::fs::write(path, content).expect("write file");
+    };
+    assert!(run_git(&temp, &["checkout", "-q", "-b", "other"]));
+    write("conflict.txt", "theirs\n");
+    assert!(run_git(&temp, &["commit", "-q", "-am", "theirs"]));
+    assert!(run_git(&temp, &["checkout", "-q", "main"]));
+    write("conflict.txt", "ours\n");
+    assert!(run_git(&temp, &["commit", "-q", "-am", "ours"]));
+    assert!(!run_git(&temp, &["merge", "-q", "other"]));
+
+    write("modified.txt", "changed\n");
+    write(long, "changed\n");
+    write("added.txt", "added\n");
+    assert!(run_git(&temp, &["add", "added.txt"]));
+    assert!(run_git(&temp, &["rm", "-q", "--cached", "removed.txt"]));
+    write("notes/new.md", "new\n");
+    write("untracked.txt", "untracked\n");
+    std::fs::remove_file(temp.join("src/core/gone.rs")).expect("delete gone.rs");
+
+    let mut harness = E2eHarness::open(Workspace::new_in_directory(&temp), 900.0, 520.0);
+    harness.toggle_tree();
+    let long_label = format!("{long} M");
+    assert_eq!(
+        harness.tree_labels(),
+        [
+            "docs",
+            "notes ?",
+            "src M",
+            "added.txt A",
+            "clean.txt",
+            "conflict.txt U",
+            "modified.txt M",
+            "removed.txt D",
+            "untracked.txt ?",
+            long_label.as_str(),
+        ]
+    );
+    let image = harness.capture("67_file_tree_git_status");
+    let theme = harness.theme();
+    for (label, color) in [
+        ("notes ?", ThemeColor::DiffAdded),
+        ("src M", ThemeColor::DiffModified),
+        ("added.txt A", ThemeColor::DiffAdded),
+        ("conflict.txt U", ThemeColor::DiagnosticError),
+        ("modified.txt M", ThemeColor::DiffModified),
+        ("removed.txt D", ThemeColor::DiffDeleted),
+        ("untracked.txt ?", ThemeColor::DiffAdded),
+        ("clean.txt", ThemeColor::Text),
+    ] {
+        assert!(
+            harness.region_paints(&image, harness.tree_row_area(label), theme.color(color)),
+            "{label} is not painted with {color:?}"
+        );
+    }
+    let clean = harness.tree_row_area("clean.txt");
+    for color in [
+        ThemeColor::DiffAdded,
+        ThemeColor::DiffModified,
+        ThemeColor::DiffDeleted,
+    ] {
+        assert!(!harness.region_paints(&image, clean, theme.color(color)));
+    }
+
+    // 展開して連結した行にも、削除したファイルの分の印が付く。
+    harness.select_in_tree("src/");
+    harness.press_key("enter", None, Modifiers::none());
+    assert_eq!(harness.tree_labels()[2..4], ["src/core M", "lib.rs"]);
+
+    // 右端まで横へスクロールすると、長い名前の末尾の印が見える。
+    harness.scroll_at(point(px(100.0), px(200.0)), -2000.0, 0.0);
+    let image = harness.capture("67_file_tree_git_status_scrolled");
+    let (_, top, right, bottom) = harness.tree_row_area(&long_label);
+    let cell = harness.metrics().3;
+    let mark_left = right - gledit_core::FILE_TREE_PADDING - cell;
+    assert!(harness.region_paints(
+        &image,
+        (mark_left, top, right, bottom),
+        theme.color(ThemeColor::DiffModified)
+    ));
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn e2e_file_tree_focus_refresh() {
+    let temp = committed_repository("tree_refresh", &["docs/a.md", "docs/b.md", "z.txt"]);
+    let mut harness = E2eHarness::open(Workspace::new_in_directory(&temp), 900.0, 420.0);
+    harness.toggle_tree();
+    harness.press_key("enter", None, Modifiers::none());
+    harness.select_in_tree("docs/b.md");
+    assert_eq!(harness.tree_labels(), ["docs", "a.md", "b.md", "z.txt"]);
+
+    // 別のアプリが変更した後にウィンドウへ戻ると、`r` を押さなくても一覧と印が変わる。
+    std::fs::write(temp.join("docs/a.md"), "changed\n").expect("change a.md");
+    std::fs::write(temp.join("docs/added.md"), "added\n").expect("write added.md");
+    std::fs::remove_file(temp.join("z.txt")).expect("delete z.txt");
+    assert_eq!(harness.tree_labels(), ["docs", "a.md", "b.md", "z.txt"]);
+    harness.refocus();
+
+    assert_eq!(
+        harness.tree_labels(),
+        ["docs M", "a.md M", "added.md ?", "b.md"]
+    );
+    assert_eq!(harness.tree_selected_path(), "docs/b.md");
+    harness.capture("68_file_tree_focus_refresh");
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
