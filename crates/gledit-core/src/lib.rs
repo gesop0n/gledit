@@ -28,6 +28,7 @@ pub mod pane;
 mod paragraph;
 pub mod position;
 pub mod project;
+pub mod project_replace;
 mod regex_engine;
 mod register;
 pub mod render;
@@ -102,6 +103,10 @@ pub use multi_edit::{
 pub use pane::{PaneDirection, PaneId, PaneRect, PaneTree, SplitAxis};
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
 pub use project::ProjectScope;
+pub use project_replace::{
+    ProjectReplaceError, ReplaceExcerpt, ReplacePreview, ReplacePreviewFile, ReplacePreviewId,
+    ReplaceSample, ReplaceScan, ReplaceScanRequest,
+};
 pub use regex_engine::{
     REGEX_LINE_LIMIT, REGEX_PATTERN_LIMIT, RegexError, SUBSTITUTE_EXPANSION_LIMIT,
 };
@@ -116,7 +121,7 @@ pub use selection::{Selection, SelectionGranularity};
 pub use substitute::{
     LineAddress, SUBSTITUTE_MATCH_LIMIT, SubstituteCommand, SubstituteError, SubstituteMatch,
     SubstituteMatchResult, SubstituteRange, SubstituteSpec, find_substitute_matches,
-    parse_substitute,
+    parse_project_replace, parse_substitute,
 };
 pub use vim::{
     Bracket, CommandLineKind, EditorCommand, ExCommand, InsertPosition, InsertStep, KeyCode,

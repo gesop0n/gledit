@@ -704,6 +704,70 @@ fn a_change_by_another_process_while_replacing_is_not_overwritten() {
     assert!(temporary_files(&dir.0).is_empty());
 }
 
+#[test]
+fn a_write_failure_listed_after_a_save_warning_stays_when_the_warned_file_returns() {
+    let (dir, mut ws) = project(&[("warned.txt", "w"), ("a.txt", "a\n")], &["warned.txt"]);
+    let (warned, a) = (dir.0.join("warned.txt"), dir.0.join("a.txt"));
+    press(&mut ws, "x");
+    fs::remove_file(&warned).unwrap();
+    press(&mut ws, ":w\n");
+    plan(&mut ws, vec![utf16(&a, &[(0, 0, 0, 0, "X")])]);
+    assert!(ws.apply_multi_file_edit());
+    let staged = perform(ws.take_effects());
+    deliver(&mut ws, staged);
+    let verified = perform(ws.take_effects());
+    deliver(&mut ws, verified);
+    fs::write(&a, "written by another\n").unwrap();
+    run_effects(&mut ws);
+    assert!(
+        status(&ws).contains(":w! to recreate); Edit failed:"),
+        "{}",
+        status(&ws)
+    );
+
+    fs::write(&warned, "w").unwrap();
+    ws.check_external_changes();
+    run_effects(&mut ws);
+    press(&mut ws, ":");
+
+    assert!(status(&ws).starts_with("Edit failed:"), "{}", status(&ws));
+}
+
+#[test]
+fn a_write_failure_stays_while_another_tab_keeps_a_disk_warning() {
+    let (dir, mut ws) = project(
+        &[("other.txt", "o"), ("warned.txt", "w"), ("a.txt", "a\n")],
+        &["other.txt", "warned.txt"],
+    );
+    let [other, warned, a] = ["other.txt", "warned.txt", "a.txt"].map(|name| dir.0.join(name));
+    press(&mut ws, "x");
+    fs::remove_file(&warned).unwrap();
+    press(&mut ws, ":w\n");
+    fs::remove_file(&other).unwrap();
+    ws.check_external_changes();
+    run_effects(&mut ws);
+    plan(&mut ws, vec![utf16(&a, &[(0, 0, 0, 0, "X")])]);
+    assert!(ws.apply_multi_file_edit());
+    let staged = perform(ws.take_effects());
+    deliver(&mut ws, staged);
+    let verified = perform(ws.take_effects());
+    deliver(&mut ws, verified);
+    fs::write(&a, "written by another\n").unwrap();
+    run_effects(&mut ws);
+    let (_, breakdown) = status(&ws).split_once("Edit failed:").unwrap();
+    let expected = format!("Deleted on disk in another tab: other.txt; Edit failed:{breakdown}");
+
+    // 警告が解消した後の確認でも、通知を作り直す。
+    fs::write(&warned, "w").unwrap();
+    for _ in 0..2 {
+        ws.check_external_changes();
+        run_effects(&mut ws);
+    }
+    press(&mut ws, ":");
+
+    assert_eq!(status(&ws), expected);
+}
+
 /// 適用の途中で、利用者や別のプロセスが割り込む時点。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum At {

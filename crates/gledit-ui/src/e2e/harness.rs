@@ -134,13 +134,23 @@ impl E2eHarness {
         key_char: Option<&str>,
         modifiers: Modifiers,
     ) {
+        self.key_down(key, key_char, modifiers, false);
+    }
+
+    /// キーを押し続けて繰り返し届くキーを送る。
+    pub(super) fn repeat_key(&mut self, key: &str, key_char: Option<&str>) {
+        self.key_down(key, key_char, Modifiers::none(), true);
+        self.settle();
+    }
+
+    fn key_down(&mut self, key: &str, key_char: Option<&str>, modifiers: Modifiers, is_held: bool) {
         let event = PlatformInput::KeyDown(KeyDownEvent {
             keystroke: Keystroke {
                 modifiers,
                 key: key.to_string(),
                 key_char: key_char.map(str::to_string),
             },
-            is_held: false,
+            is_held,
             prefer_character_input: false,
         });
         self.cx
@@ -511,6 +521,11 @@ impl E2eHarness {
     }
 
     pub(super) fn resize(&mut self, width: f32, height: f32) {
+        self.resize_without_settling(width, height);
+        self.settle();
+    }
+
+    fn resize_without_settling(&mut self, width: f32, height: f32) {
         self.cx
             .update_window(self.window.into(), |_, window, app| {
                 window.resize(size(px(width), px(height)));
@@ -518,7 +533,6 @@ impl E2eHarness {
             })
             .expect("resize window");
         self.width = width;
-        self.settle();
     }
 
     /// `Ctrl+w` に続けて `key` を押す。
@@ -857,6 +871,23 @@ impl E2eHarness {
 
     pub(super) fn capture(&mut self, name: &str) -> (u32, u32, Vec<u8>) {
         self.draw();
+        self.screenshot(name)
+    }
+
+    /// 大きさを変えた直後の、最初の描画を撮影する。[`Self::resize`] と [`Self::capture`] は描き
+    /// 直すため、実際の画面と同じ1回の描画で表示がそろうかは、こちらで確かめる。
+    pub(super) fn capture_first_frame_after_resize(
+        &mut self,
+        width: f32,
+        height: f32,
+        name: &str,
+    ) -> (u32, u32, Vec<u8>) {
+        self.resize_without_settling(width, height);
+        self.screenshot(name)
+    }
+
+    /// 直近に描画した内容を撮影する。
+    fn screenshot(&mut self, name: &str) -> (u32, u32, Vec<u8>) {
         let image = self
             .cx
             .capture_screenshot(self.window.into())

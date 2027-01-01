@@ -177,7 +177,9 @@ impl CommandHistory {
                     mode,
                 },
             ),
-            CommandLineKind::NewEntry | CommandLineKind::Rename => {}
+            CommandLineKind::NewEntry
+            | CommandLineKind::Rename
+            | CommandLineKind::ProjectReplacement => {}
         }
         for line in &added.ex {
             push(&mut self.ex.entries, line.clone());
@@ -216,7 +218,9 @@ impl CommandHistory {
                     .recall(step, current)
                     .map(|entry| (entry.pattern, entry.mode))
             }
-            CommandLineKind::NewEntry | CommandLineKind::Rename => None,
+            CommandLineKind::NewEntry
+            | CommandLineKind::Rename
+            | CommandLineKind::ProjectReplacement => None,
         }
     }
 

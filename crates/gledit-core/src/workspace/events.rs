@@ -62,6 +62,9 @@ impl Workspace {
                 revision,
                 result,
             } => self.on_substitute_matches_found(request, document, revision, result),
+            WorkspaceEvent::ProjectReplaceScanned { request, result } => {
+                self.on_project_replace_scanned(request, result);
+            }
             WorkspaceEvent::SyntaxParsed {
                 request,
                 document,
@@ -126,6 +129,7 @@ impl Workspace {
                 result,
             } => {
                 self.on_multi_file_edit_planned(request, root, result);
+                self.on_project_replace_planned(request);
             }
             WorkspaceEvent::MultiFileEditStaged {
                 request,

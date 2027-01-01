@@ -30,13 +30,17 @@ const BRANCH_COLUMN_PX: f32 = 8.0;
 /// この表示列数も確保できない幅では、ブランチ名を表示しない。
 const MIN_BRANCH_COLUMNS: usize = 8;
 const STATUS_BAR_HEIGHT_PX: f32 = 26.0;
+/// 置換後の文字列の入力中に表示する、検索語の表示列数の上限。
+const REPLACE_PATTERN_COLUMNS: usize = 20;
+/// 置換後の文字列の入力欄に確保する幅。検索語の表示は、残りの幅に合わせて省略する。
+const REPLACEMENT_INPUT_MIN_WIDTH_PX: f32 = 140.0;
 const STATUS_FONT_REMS: f32 = 0.75;
 /// 右端の位置の表記を選ぶときに、入力途中のキーの幅として見込む文字列。キーの入力の途中で表記が
 /// 切り替わらないように、入力していない間もこの幅を見込む。
 const PENDING_KEYS_SAMPLE: &str = "Space h";
-/// これより狭いウィンドウでは、置換と削除の確認の回答キーと件数が欠けないように、確認の間は
-/// 右端の位置と診断の件数を表示しない。
-const CONFIRM_STATUS_END_MIN_WIDTH_PX: f32 = 640.0;
+/// これより狭いウィンドウでは、置換と削除の確認の回答キーと件数や、置換後の文字列の入力欄が
+/// 欠けないように、その間は右端の位置と診断の件数を表示しない。
+const STATUS_END_MIN_WIDTH_PX: f32 = 640.0;
 
 /// 中央に表示する場所。狭い幅では `path` の左側を省略して、前後の文字列を残す。
 struct Location {
@@ -75,6 +79,7 @@ impl GleditAppView {
             )
         });
         let confirming = substitute.is_some() || confirm_delete.is_some();
+        let replacing = self.workspace.project_replacement_target().is_some();
         let window_width: f32 = window.viewport_size().width.into();
         // 入力欄、削除や置換の確認、保存の失敗などのメッセージは、ブランチ名より優先して中央の
         // 幅をすべて使う（ADR-0031）。
@@ -97,7 +102,8 @@ impl GleditAppView {
             .status_branch
             .as_deref()
             .map_or(0.0, |branch| text_width(window, branch) + 2.0 * SPACE_LG_PX);
-        let end = (!confirming || window_width >= CONFIRM_STATUS_END_MIN_WIDTH_PX).then(|| {
+        let narrow = window_width < STATUS_END_MIN_WIDTH_PX;
+        let end = (!narrow || !(confirming || replacing)).then(|| {
             // ステータスバーの左右の余白、モードの表示、右端の表示との間隔、ブランチ名を除いた幅。
             let width = window_width - 3.0 * SPACE_LG_PX - mode_width - branch_width;
             self.status_end(window, positions, git_focus, width)
@@ -160,11 +166,20 @@ impl GleditAppView {
 
     /// コマンドラインの入力欄と、正規表現の検索の状態。
     fn command_line_center(&self, view: Entity<Self>) -> AnyElement {
+        // 置換後の文字列の入力中は、引き継いだ検索語を示す。
+        let replacing = self.workspace.project_replacement_target();
+        let target = replacing.map(|(pattern, _)| {
+            div().min_w_0().truncate().child(SharedString::from(format!(
+                "Replace '{}'",
+                fit_end(pattern, REPLACE_PATTERN_COLUMNS)
+            )))
+        });
         // 長い検索語を横へスクロールしても隠れないように、`[re]` は入力欄の外に置く。
-        let badge = self
-            .workspace
-            .is_regex_search_input()
-            .then(|| div().flex_none().child("[re]"));
+        let regex = replacing.map_or_else(
+            || self.workspace.is_regex_search_input(),
+            |(_, regex)| regex,
+        );
+        let badge = regex.then(|| div().flex_none().child("[re]"));
         // 直している検索語を隠さないように、理由は右側に表示して、長ければ省略する。
         let error = self.workspace.search_input_error().map(|error| {
             let key = ThemeColor::DiagnosticError;
@@ -188,8 +203,15 @@ impl GleditAppView {
             .min_w_0()
             .items_center()
             .gap(px(SPACE_LG_PX))
+            .children(target)
             .children(badge)
-            .child(input_line_element(view, InputField::CommandLine).flex_1())
+            .child(
+                input_line_element(view, InputField::CommandLine)
+                    .flex_1()
+                    .when(replacing.is_some(), |input| {
+                        input.min_w(px(REPLACEMENT_INPUT_MIN_WIDTH_PX))
+                    }),
+            )
             .children(error)
             .into_any_element()
     }

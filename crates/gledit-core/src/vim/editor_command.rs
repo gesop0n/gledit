@@ -308,6 +308,8 @@ pub enum EditorCommand {
     ConfirmFileTreeInput(String),
     /// `<Space>/`。
     OpenGrepPicker,
+    /// プロジェクトGrepから移った置換後の文字列の確定（ADR-0058）。
+    ConfirmProjectReplacement(String),
     /// `<Space>d`。開いている全文書の診断の一覧（ADR-0034）。
     OpenDiagnosticsPicker,
     /// `<Space>s`。アクティブな文書のシンボルの一覧（ADR-0045）。

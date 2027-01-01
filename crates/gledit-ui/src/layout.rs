@@ -54,6 +54,8 @@ pub fn gutter_width(line_count: usize, cell_width: f32) -> f32 {
 pub struct EditorLayout {
     /// 直近に描画した、本文かGitビューの領域。
     pub last_viewport_bounds: Option<Bounds<Pixels>>,
+    /// 本文の上端に接するペインの帯のうち、最も低い下端までの高さ。本文の配置のたびに更新する。
+    pub headers_height: Pixels,
     /// ペインを配置する領域。Gitビューを表示している間は、直前の本文の領域を保つ。
     pub editor_area: Option<Bounds<Pixels>>,
     /// 直近に描画したファイルツリーのサイドバー。表示していない場合は `None`。
@@ -96,6 +98,8 @@ pub struct EditorLayout {
     pending_scroll: HashMap<Option<PaneId>, PendingScroll>,
     /// サイドバーの、1行に満たない縦のスクロール量。
     pending_tree_y: f32,
+    /// 置換のプレビューの、1行に満たない縦のスクロール量。
+    pending_preview_y: f32,
     /// 本文のスクロール位置のサム。
     pub(crate) pane_thumbs: HashMap<PaneId, ScrollThumb<ViewId>>,
 }
@@ -123,6 +127,7 @@ impl Default for EditorLayout {
         let editor = EditorConfig::default();
         Self {
             last_viewport_bounds: None,
+            headers_height: px(0.0),
             editor_area: None,
             file_tree_bounds: None,
             status_path: None,
@@ -143,6 +148,7 @@ impl Default for EditorLayout {
             cell_width: DEFAULT_CELL_WIDTH_PX,
             pending_scroll: HashMap::new(),
             pending_tree_y: 0.0,
+            pending_preview_y: 0.0,
             pane_thumbs: HashMap::new(),
         }
     }
@@ -297,6 +303,11 @@ impl EditorLayout {
     /// [`Self::consume_scroll_px`] のファイルツリー版。
     pub fn consume_tree_scroll_px(&mut self, delta_px: f32) -> isize {
         consume_steps(&mut self.pending_tree_y, delta_px, self.line_height_px)
+    }
+
+    /// [`Self::consume_scroll_px`] の置換のプレビュー版。`row_height` はプレビューの行の高さ。
+    pub fn consume_preview_scroll_px(&mut self, delta_px: f32, row_height: f32) -> isize {
+        consume_steps(&mut self.pending_preview_y, delta_px, row_height)
     }
 
     /// Computes screen pixel bounds for a UTF-16 range (used to position the OS IME candidate popup).

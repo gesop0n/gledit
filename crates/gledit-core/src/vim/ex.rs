@@ -1,5 +1,7 @@
 use crate::pane::SplitAxis;
-use crate::substitute::{SubstituteCommand, SubstituteError, parse_substitute};
+use crate::substitute::{
+    SubstituteCommand, SubstituteError, SubstituteSpec, parse_project_replace, parse_substitute,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExCommand {
@@ -73,6 +75,8 @@ pub enum ExCommand {
     ClearHistory,
     /// `:s` / `:%s`。構文が誤っている場合は、その理由。
     Substitute(Result<SubstituteCommand, SubstituteError>),
+    /// `:replace`。プロジェクト横断の置換（ADR-0058）。構文が誤っている場合は、その理由。
+    Replace(Result<SubstituteSpec, SubstituteError>),
     Unknown(String),
 }
 
@@ -81,6 +85,9 @@ pub(super) fn parse_ex_command(raw: &str) -> ExCommand {
     // 検索語と置換後の文字列は空白を含むため、空白で分ける前に判定する。
     if let Some(parsed) = parse_substitute(command) {
         return ExCommand::Substitute(parsed);
+    }
+    if let Some(parsed) = parse_project_replace(command) {
+        return ExCommand::Replace(parsed);
     }
     let (name, path) = match command.split_once(char::is_whitespace) {
         // Everything after the name is the path, so file names may contain spaces.

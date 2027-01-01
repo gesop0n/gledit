@@ -175,7 +175,7 @@ pub(super) struct Picker {
     /// 直前に失敗したワークスペースシンボルの検索の理由。後の検索が成功したら、同じ表示を消す。
     symbol_search_failure: Option<String>,
     /// `Ctrl+r` で切り替える、Grepの正規表現の照合（ADR-0054）。
-    regex: bool,
+    pub(super) regex: bool,
     /// 最新のGrepかワークスペースシンボルの検索を要求した時点の、開いている文書の本文の
     /// バージョン。
     searched: Vec<(DocumentId, DocumentRevision)>,
@@ -393,7 +393,10 @@ impl Workspace {
     }
 
     pub fn overlay(&self) -> Option<Overlay> {
-        self.picker.as_ref().map(|picker| picker.kind)
+        self.picker
+            .as_ref()
+            .map(|picker| picker.kind)
+            .or_else(|| self.replace_preview().map(|_| Overlay::ReplacePreview))
     }
 
     /// 結果が届いたら候補を確定する状態か。
@@ -426,6 +429,9 @@ impl Workspace {
         if self.overlay() == Some(kind) {
             return;
         }
+        if self.abandon_project_replace() && !self.showing_save_error {
+            self.status_message = Some("Replace canceled, nothing changed".to_string());
+        }
         // 直前の入力先の未確定文字列と、入力途中のキー列は持ち越さない（ADR-0010）。
         self.active_view_mut().clear_composition();
         self.cancel_command_line();
@@ -441,6 +447,8 @@ impl Workspace {
             Overlay::GrepPicker => {}
             // 候補は [`Self::open_location_picker`] と [`Self::open_symbol_picker`] が設定する。
             Overlay::LocationPicker(_) | Overlay::DocumentSymbolPicker => {}
+            // 置換のプレビューはピッカーではなく、この関数では開かない。
+            Overlay::ReplacePreview => {}
             Overlay::WorkspaceSymbolPicker => self.schedule_symbol_search(),
             Overlay::DiagnosticsPicker => self.refresh_diagnostics_picker(),
         }
@@ -938,6 +946,9 @@ impl Workspace {
             KeyCode::Char('r') if ctrl && picker.kind == Overlay::GrepPicker => {
                 picker.regex = !picker.regex;
                 self.on_query_changed();
+            }
+            KeyCode::Char('h') if ctrl && picker.kind == Overlay::GrepPicker => {
+                self.start_replacement_input();
             }
             KeyCode::Char(_) if !ctrl && !key.modifiers.meta => {
                 return VimOutcome::ExpectTextInput;

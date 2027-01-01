@@ -54,6 +54,7 @@ const PANEL_CHROME_PX: f32 = HEADER_HEIGHT_PX
 const SEVERITY_COLUMNS: usize = 3;
 const FADE_OUT: Duration = Duration::from_millis(150);
 const KEY_HINTS: &str = "↑↓ Ctrl+n/p select · Enter open · Esc close";
+const GREP_KEY_HINTS: &str = "↑↓ select · Enter open · Ctrl+h replace · Esc close";
 
 impl GleditAppView {
     /// 本文の上に重ねるピッカーの層。閉じた直後のフェードアウトも描くため、ピッカーが開いて
@@ -119,6 +120,8 @@ impl GleditAppView {
             | Overlay::BufferPicker
             | Overlay::GrepPicker
             | Overlay::DocumentSymbolPicker => {}
+            // ピッカーではないため、`picker` が `None` を返して上で打ち切る。
+            Overlay::ReplacePreview => {}
         }
         Some(PickerContent {
             overlay,
@@ -417,6 +420,8 @@ fn header(overlay: Overlay, state: &PickerState, theme: &PickerTheme) -> Div {
         Overlay::DiagnosticsPicker => "Diagnostics (Open Buffers)",
         Overlay::DocumentSymbolPicker => "Document Symbols",
         Overlay::WorkspaceSymbolPicker => "Workspace Symbols",
+        // 置換のプレビューは `replace_preview` が描く。
+        Overlay::ReplacePreview => "Replace",
     };
     let loading = if state.loading { "Loading…  " } else { "" };
     let truncated = if state.truncated { "Truncated  " } else { "" };
@@ -442,7 +447,8 @@ fn header(overlay: Overlay, state: &PickerState, theme: &PickerTheme) -> Div {
         | Overlay::BufferPicker
         | Overlay::LocationPicker(_)
         | Overlay::DiagnosticsPicker
-        | Overlay::DocumentSymbolPicker => {
+        | Overlay::DocumentSymbolPicker
+        | Overlay::ReplacePreview => {
             format!("{}/{}", state.matched, state.total)
         }
     };
@@ -493,6 +499,13 @@ fn footer(overlay: Overlay, theme: &PickerTheme) -> Div {
         Overlay::DiagnosticsPicker => "Open buffers",
         Overlay::DocumentSymbolPicker => "Document symbols",
         Overlay::WorkspaceSymbolPicker => "Workspace symbols",
+        Overlay::ReplacePreview => "Project replace",
+    };
+    // Grepピッカーだけが、置換へ移るキーを持つ。
+    let hints = if overlay == Overlay::GrepPicker {
+        GREP_KEY_HINTS
+    } else {
+        KEY_HINTS
     };
     div()
         .flex()
@@ -506,7 +519,7 @@ fn footer(overlay: Overlay, theme: &PickerTheme) -> Div {
         .font_family(CHROME_FONT_FAMILY)
         .text_color(theme.color(ThemeColor::GutterForeground))
         .whitespace_nowrap()
-        .child(div().flex_none().child(KEY_HINTS))
+        .child(div().flex_none().child(hints))
         .child(div().min_w_0().truncate().child(scope))
 }
 

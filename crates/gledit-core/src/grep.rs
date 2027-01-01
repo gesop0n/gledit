@@ -244,7 +244,7 @@ impl Grep<'_> {
 }
 
 /// `line` の前後の空白とBOMを除いた範囲。
-fn without_outer_blanks(line: &str) -> Range<usize> {
+pub(crate) fn without_outer_blanks(line: &str) -> Range<usize> {
     let blank = |ch: char| ch.is_whitespace() || ch == '\u{feff}';
     let start = line.len() - line.trim_start_matches(blank).len();
     start..line.trim_end_matches(blank).len()
@@ -285,7 +285,7 @@ fn snippet(line: &str, shown: Range<usize>, matched: Range<usize>) -> (String, R
 }
 
 /// `graphemes` を順に数えて、`columns` 表示列に収まる分のバイト数。
-fn fitting_len<'a>(graphemes: impl Iterator<Item = &'a str>, columns: usize) -> usize {
+pub(crate) fn fitting_len<'a>(graphemes: impl Iterator<Item = &'a str>, columns: usize) -> usize {
     graphemes
         .scan(0, |used, grapheme| {
             // 幅のない書記素が続いても走査が終わるように、1列以上として数える。
@@ -333,7 +333,7 @@ fn overlay_for<'a>(entry: &DirEntry, overlays: &'a [GrepOverlay]) -> Option<&'a 
 }
 
 /// 検索ルートからの相対パス `relative` にファイルを保存しても、走査の対象にならないか。
-fn is_excluded(root: &Path, relative: &Path) -> bool {
+pub(crate) fn is_excluded(root: &Path, relative: &Path) -> bool {
     let in_repository = is_in_git_repository(root);
     let mut path = root.to_path_buf();
     let mut components = relative.components().peekable();

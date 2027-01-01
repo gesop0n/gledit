@@ -33,6 +33,8 @@ pub enum Overlay {
     DocumentSymbolPicker,
     /// ワークスペース全体のシンボルの検索（ADR-0053）。
     WorkspaceSymbolPicker,
+    /// プロジェクト横断置換の適用前の確認（ADR-0058）。
+    ReplacePreview,
 }
 
 /// 位置の候補の一覧が並べる候補の種類。
@@ -69,8 +71,11 @@ impl Workspace {
     }
 
     /// OSのテキスト入力（IME）を受け付けるか。ピッカーが確定を待つ間は、確定する候補を
-    /// 変えないように受け付けない。
+    /// 変えないように受け付けない。プロジェクト横断置換の走査中と確認中も受け付けない。
     pub fn accepts_text_input(&self) -> bool {
+        if self.is_project_replace_active() {
+            return false;
+        }
         match self.active_focus() {
             Focus::Overlay(_) => !self.is_picker_accepting(),
             Focus::ConfirmSubstitute => false,

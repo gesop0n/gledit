@@ -33,7 +33,11 @@ impl GleditAppView {
         {
             self.sync_clipboard(cx);
         }
-        let outcome = self.workspace.handle_key(core_key);
+        let outcome = if event.is_held {
+            self.workspace.handle_repeated_key(core_key)
+        } else {
+            self.workspace.handle_key(core_key)
+        };
         self.dispatch_effects(window, cx);
         if self.workspace.should_quit() {
             // 停止を待つ間に、このキーが文字として入力されないようにする。

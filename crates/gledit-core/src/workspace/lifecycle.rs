@@ -78,6 +78,8 @@ impl Workspace {
         // 置換の確認の表示も警告を隠す。照合の結果も、後から確認の開始や件数の表示で警告を
         // 置き換えるため、待たない。
         self.cancel_substitute();
+        // 置換のプレビューも警告を隠し、走査の結果は後から警告を置き換える。
+        self.abandon_project_replace();
         self.status_message = Some(message);
         if let Some(document) = refused_for {
             self.track_disk_status(DiskStatusKind::Refused(document));

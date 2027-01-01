@@ -382,8 +382,8 @@ fn slot_is_wanted(workspace: &Workspace, slot: &TaskSlot) -> bool {
     match slot {
         // ファイルの列挙は、Workspaceが立てる打ち切りフラグで停止する。
         TaskSlot::OpenFile | TaskSlot::FileIndex => true,
-        // 文書内検索と置換の照合も、Workspaceが打ち切りフラグで停止する。
-        TaskSlot::DocumentSearch | TaskSlot::Substitute => true,
+        // 文書内検索と置換の照合と走査も、Workspaceが打ち切りフラグで停止する。
+        TaskSlot::DocumentSearch | TaskSlot::Substitute | TaskSlot::ProjectReplace => true,
         TaskSlot::FileFilter => workspace.overlay().is_some(),
         TaskSlot::ProjectGrep => workspace.overlay() == Some(Overlay::GrepPicker),
         // Gitビューを閉じている間の結果も、ステータスバーと次に開いたときの表示に使う。

@@ -24,8 +24,12 @@ impl Workspace {
     pub fn switch_working_directory(&mut self, directory: PathBuf) -> Vec<WorkspaceEffect> {
         self.cancel_waiting_quit();
         // 相対パスを含むExコマンドを残すと、確定したときに切り替え先のファイルを対象にする。
+        // 置換後の文字列の入力も、前のディレクトリの検索語を引き継いでいる。
         if self.vim.mode() == VimMode::Command
-            && self.vim.command_line_kind() == CommandLineKind::Ex
+            && matches!(
+                self.vim.command_line_kind(),
+                CommandLineKind::Ex | CommandLineKind::ProjectReplacement
+            )
         {
             self.cancel_command_line();
         }

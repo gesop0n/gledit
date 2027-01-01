@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use super::{CompletionInput, Focus, Workspace};
+use super::{CompletionInput, Focus, Overlay, Workspace};
 use crate::buffer::TextBuffer;
 use crate::command_history::SearchMode;
 use crate::composition::Composition;
@@ -25,10 +25,13 @@ enum InputTarget {
 impl Workspace {
     fn input_target(&self) -> InputTarget {
         match self.active_focus() {
+            // Gitのペインと置換の確認やプレビューはテキスト入力を受け付けないため、入力先は本文の
+            // ままになる。
+            Focus::Overlay(Overlay::ReplacePreview) | Focus::ConfirmSubstitute | Focus::Pane(_) => {
+                InputTarget::Document
+            }
             Focus::Overlay(_) => InputTarget::PickerQuery,
             Focus::CommandLine => InputTarget::CommandLine,
-            // Gitのペインと置換の確認はテキスト入力を受け付けないため、入力先は本文のままになる。
-            Focus::ConfirmSubstitute | Focus::Pane(_) => InputTarget::Document,
         }
     }
 

@@ -14,6 +14,8 @@ pub enum CommandLineKind {
     NewEntry,
     /// ファイルツリーでリネームする先の名前（ADR-0026）。
     Rename,
+    /// プロジェクトGrepから移った、プロジェクト横断置換の置換後の文字列（ADR-0058）。
+    ProjectReplacement,
 }
 
 impl VimState {
@@ -52,6 +54,9 @@ impl VimState {
                     },
                     CommandLineKind::NewEntry | CommandLineKind::Rename => {
                         EditorCommand::ConfirmFileTreeInput(raw)
+                    }
+                    CommandLineKind::ProjectReplacement => {
+                        EditorCommand::ConfirmProjectReplacement(raw)
                     }
                 })
             }

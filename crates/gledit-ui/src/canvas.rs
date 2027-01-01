@@ -262,12 +262,6 @@ impl Element for EditorCanvasElement {
                 header.prepaint_as_root(pane.area.bounds.origin, available, window, cx);
             }
         }
-        self.view.update(cx, |view, cx| {
-            for pane in &mut panes {
-                pane.thumb = view.pane_thumb(&pane.area, cx);
-            }
-        });
-        let view = self.view.read(cx);
         // ポップアップがタブ一覧やバッジに重ならないように、上端に接するペインの帯のうち、
         // 最も低い下端より下に置く（ADR-0032、ADR-0055）。
         let popup_top = panes
@@ -275,6 +269,14 @@ impl Element for EditorCanvasElement {
             .filter(|pane| pane.area.bounds.top() == bounds.top())
             .map(|pane| pane.area.viewport.top())
             .fold(bounds.top(), Pixels::max);
+        self.view.update(cx, |view, cx| {
+            // この要素の後に配置する表示も、同じ下端より下に置く。
+            view.layout.headers_height = popup_top - bounds.top();
+            for pane in &mut panes {
+                pane.thumb = view.pane_thumb(&pane.area, cx);
+            }
+        });
+        let view = self.view.read(cx);
         let popup_area =
             Bounds::from_corners(point(bounds.left(), popup_top), bounds.bottom_right());
         let active = panes

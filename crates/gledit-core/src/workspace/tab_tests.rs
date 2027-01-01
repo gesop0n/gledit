@@ -372,6 +372,35 @@ fn an_aborted_save_warning_follows_the_file_that_is_restored() {
 }
 
 #[test]
+fn a_failure_listed_after_an_aborted_save_warning_outlives_the_warning() {
+    const CHANGED: &str = "File changed on disk; save aborted (:w! to overwrite, :e! to reload)";
+    const FAILURE: &str = "Empty search pattern";
+    for (restored, warning) in [("agent", Some(CHANGED)), ("a1", None)] {
+        let dir = TempDir::new();
+        let a = dir.file("a.txt", "a1");
+        let mut ws = open_all(&[&a]);
+        press(&mut ws, "x");
+        fs::remove_file(&a).unwrap();
+        press(&mut ws, ":w\n");
+        press(&mut ws, ":replace//y\n");
+        assert!(status(&ws).contains(":w! to recreate"), "{}", status(&ws));
+
+        fs::write(&a, restored).unwrap();
+        check(&mut ws);
+
+        let expected = match warning {
+            Some(warning) => format!("{warning}; {FAILURE}"),
+            None => FAILURE.to_string(),
+        };
+        assert_eq!(status(&ws), expected, "{restored}");
+
+        // 次のコマンドを入力し始めると、理由だけが消える。
+        press(&mut ws, ":");
+        assert_eq!(status(&ws), warning.unwrap_or_default(), "{restored}");
+    }
+}
+
+#[test]
 fn an_aborted_save_warning_of_a_hidden_tab_follows_its_restored_file() {
     let dir = TempDir::new();
     let a = dir.file("a.txt", "a1");

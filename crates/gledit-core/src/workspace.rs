@@ -28,6 +28,7 @@ mod open;
 mod panes;
 mod picker;
 mod popup;
+mod project_replace;
 mod render;
 mod search;
 mod substitute;
@@ -110,6 +111,8 @@ mod pending_keys_tests;
 #[cfg(test)]
 mod picker_tests;
 #[cfg(test)]
+mod project_replace_tests;
+#[cfg(test)]
 mod race_tests;
 #[cfg(test)]
 mod render_tests;
@@ -169,6 +172,7 @@ use open::{ExternalOpens, PendingGoto, PendingOpen};
 use panes::Pane;
 use picker::Picker;
 use popup::PopupState;
+use project_replace::ProjectReplaceState;
 use render::ComposedLine;
 use search::SearchState;
 use substitute::SubstituteState;
@@ -348,6 +352,10 @@ pub struct Workspace {
     status_message: Option<String>,
     /// 表示中の保存の失敗を、後から届く結果のメッセージで上書きしないために使う。
     showing_save_error: bool,
+    /// 最後に表示した、何も変更せずに終えた操作の理由。表示した内容と、理由より前の部分の長さ。
+    attempt_failure: Option<(String, usize)>,
+    /// コマンドラインの入力を始めた時点で表示していた、保存の失敗。
+    save_error_before_command: Option<String>,
     /// ディスクとの食い違いに関するメッセージを表示している場合の、その内容。
     disk_status: Option<DiskStatus>,
     quit: Quit,
@@ -370,6 +378,8 @@ pub struct Workspace {
     file_operations: HashSet<RequestId>,
     /// 複数ファイルの編集の計画と適用（ADR-0051）。
     multi_edit: MultiFileEditState,
+    /// プロジェクト横断置換（ADR-0058）。
+    project_replace: ProjectReplaceState,
     /// `:wqa` の実行中だけ値を持つ。
     quit_after_save: Option<QuitAfterSave>,
     effects: Vec<WorkspaceEffect>,
@@ -425,6 +435,8 @@ impl Workspace {
             initial_directory: None,
             status_message: None,
             showing_save_error: false,
+            attempt_failure: None,
+            save_error_before_command: None,
             disk_status: None,
             quit: Quit::default(),
             pending_open: None,
@@ -438,6 +450,7 @@ impl Workspace {
             saves_in_flight: HashMap::new(),
             file_operations: HashSet::new(),
             multi_edit: MultiFileEditState::default(),
+            project_replace: ProjectReplaceState::default(),
             quit_after_save: None,
             effects: Vec::new(),
             next_document_id: 2,
@@ -587,6 +600,8 @@ impl Workspace {
         self.close_stale_symbol_picker();
         // ピッカーを開く操作や、保存の完了でタブを閉じる処理の後も、確認を残さない。
         self.discard_stale_substitution();
+        // プレビューの後に本文が変わるか、ほかの操作が編集の計画を置き換えた置換を閉じる。
+        self.discard_stale_project_replace();
         // どの操作でカーソルが動いても、選んでいた検索の一致を忘れる。
         self.discard_left_search_match();
         // 保存の開始や再読み込みで対象の文書が変わった確認は、取り消す。
@@ -854,6 +869,9 @@ impl Workspace {
         if self.picker.is_some() {
             return self.handle_picker_key(key);
         }
+        if self.is_project_replace_active() {
+            return self.handle_project_replace_key(key);
+        }
         if self.is_confirming_substitute() {
             return self.handle_substitute_key(key);
         }
@@ -986,11 +1004,15 @@ impl Workspace {
 
     fn execute_command(&mut self, cmd: EditorCommand) {
         // 診断とシンボルの一覧、ハンクの操作、置換は、保存の失敗の表示を残す場合があるため、
-        // 各処理で消す。
+        // 各処理で消す。コマンドラインは、入力を始めた時点では何をするか決まらないため残す。
         let keep_save_error = self.showing_save_error
             && matches!(
                 cmd,
-                EditorCommand::ExecuteExCommand(ExCommand::Substitute(_))
+                EditorCommand::EnterCommand
+                    | EditorCommand::ExecuteExCommand(
+                        ExCommand::Substitute(_) | ExCommand::Replace(_)
+                    )
+                    | EditorCommand::ConfirmProjectReplacement(_)
             );
         if !keep_save_error
             && !matches!(
@@ -1009,11 +1031,17 @@ impl Workspace {
         let waiting_jump = self.take_search_jump();
         match cmd {
             EditorCommand::EnterCommand => {
+                self.dismiss_attempt_failure();
+                self.save_error_before_command = self
+                    .status_message
+                    .clone()
+                    .filter(|_| self.showing_save_error);
                 self.command_composition = None;
                 self.history.stop_browsing();
             }
             EditorCommand::ExitCommand => {
                 self.command_composition = None;
+                self.project_replace.discard_input();
                 self.discard_visual_lines();
                 self.cancel_search_input();
             }
@@ -1074,6 +1102,10 @@ impl Workspace {
                 self.confirm_file_tree_input(&text);
             }
             EditorCommand::OpenGrepPicker => self.open_picker(Overlay::GrepPicker),
+            EditorCommand::ConfirmProjectReplacement(replacement) => {
+                self.command_composition = None;
+                self.confirm_replacement_input(replacement);
+            }
             EditorCommand::OpenDiagnosticsPicker => self.open_diagnostics_picker(),
             EditorCommand::OpenSymbolPicker => self.request_document_symbols(),
             EditorCommand::OpenWorkspaceSymbolPicker => self.open_workspace_symbol_picker(),
@@ -1144,6 +1176,7 @@ impl Workspace {
             ExCommand::ClearHistory => self.clear_history(),
             ExCommand::LspRestart => self.restart_language_server(),
             ExCommand::Substitute(parsed) => self.run_substitute(parsed, visual_lines),
+            ExCommand::Replace(parsed) => self.run_project_replace(parsed),
             ExCommand::Unknown(cmd) => {
                 self.status_message = Some(format!("Unknown command: :{cmd}"));
             }
@@ -1283,6 +1316,7 @@ impl Workspace {
     /// コマンドラインを閉じる。検索欄では、入力中の検索を取り消して開始前の位置へ戻る。
     fn cancel_command_line(&mut self) {
         self.command_composition = None;
+        self.project_replace.discard_input();
         self.discard_visual_lines();
         self.take_search_jump();
         self.cancel_search_input();
@@ -1320,6 +1354,40 @@ impl Workspace {
         } else {
             format!("{}: {message}", self.label(document))
         });
+    }
+
+    /// 操作を中止した理由や失敗を表示する。保存の失敗などの表示中のエラーは残し、後ろに並べる。
+    fn report_failure(&mut self, message: String) {
+        self.status_message = Some(match self.status_message.take() {
+            Some(error) if self.showing_save_error => format!("{error}; {message}"),
+            _ => message,
+        });
+    }
+
+    /// 何も変更せずに終えた操作の理由を表示する。利用者が次のコマンドを入力し始めると消す。
+    fn report_attempt_failure(&mut self, message: String) {
+        let kept = match &self.status_message {
+            Some(error) if self.showing_save_error => error.len(),
+            _ => 0,
+        };
+        self.report_failure(message);
+        self.attempt_failure = self.status_message.clone().map(|shown| (shown, kept));
+    }
+
+    /// 利用者が確認した、前の操作を中止した理由を消す。保存の失敗の表示は残す。
+    fn dismiss_attempt_failure(&mut self) {
+        let Some((shown, kept)) = self.attempt_failure.take() else {
+            return;
+        };
+        // 後から別のメッセージを表示した場合は、そのまま残す。
+        if self.status_message.as_ref() != Some(&shown) {
+            return;
+        }
+        if kept == 0 {
+            self.clear_status();
+        } else if let Some(status) = &mut self.status_message {
+            status.truncate(kept);
+        }
     }
 
     fn clear_status(&mut self) {

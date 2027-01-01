@@ -318,6 +318,20 @@ pub(crate) struct PlanInput {
     pub(crate) edits: SourceEdits,
 }
 
+/// 呼び出し側が置き換えを計算したときの内容。計画の対象が同じ内容であることを確かめるために使う。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditSource {
+    Document {
+        id: DocumentId,
+        revision: DocumentRevision,
+    },
+    /// ディスクのファイルの内容。
+    Disk {
+        byte_len: u64,
+        content_hash: [u64; 2],
+    },
+}
+
 /// 検証を終えた編集の計画。開いている文書は `DocumentId` と `DocumentRevision`、開いていない
 /// ファイルは読み込んだ内容のハッシュとメタデータで固定する。
 #[derive(Debug)]
@@ -364,6 +378,38 @@ impl MultiFileEditPlan {
                 })
                 .collect(),
         }
+    }
+
+    /// 計画の対象が `sources`（リンクを解決したパスと、置き換えを計算した内容）と過不足なく
+    /// 一致するか。
+    pub(crate) fn matches_sources(&self, sources: &HashMap<PathBuf, EditSource>) -> bool {
+        self.files.len() == sources.len()
+            && self.files.iter().all(|file| {
+                sources
+                    .get(&file.path)
+                    .is_some_and(|source| match (&file.target, *source) {
+                        (
+                            PlannedTarget::Open {
+                                document, revision, ..
+                            },
+                            EditSource::Document {
+                                id,
+                                revision: scanned,
+                            },
+                        ) => *document == id && *revision == scanned,
+                        (
+                            PlannedTarget::Unopened { fingerprint, .. },
+                            EditSource::Disk {
+                                byte_len,
+                                content_hash,
+                            },
+                        ) => {
+                            fingerprint.byte_len == byte_len
+                                && fingerprint.content_hash == content_hash
+                        }
+                        _ => false,
+                    })
+            })
     }
 
     /// `request` のすべてのファイルを検証して計画を作る。開いていないファイルは読み込む。

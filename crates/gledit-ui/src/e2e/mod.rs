@@ -15,6 +15,7 @@ mod lsp;
 mod open;
 mod panes;
 mod picker;
+mod replace;
 mod substitute;
 mod titlebar;
 mod tree;
@@ -38,6 +39,7 @@ pub fn run_all() {
         picker::DIAGNOSTICS_SCENARIOS,
         git::HUNK_SCENARIOS,
         substitute::SCENARIOS,
+        replace::SCENARIOS,
         history::SCENARIOS,
         titlebar::SCENARIOS,
     ];

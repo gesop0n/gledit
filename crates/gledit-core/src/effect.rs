@@ -34,6 +34,7 @@ use crate::multi_edit::{
     FailedFile, MultiFileEditError, MultiFileEditPlan, MultiFileEditReport, PlanRequest, StagedEdit,
 };
 use crate::position::ByteOffset;
+use crate::project_replace::{ProjectReplaceError, ReplaceScan, ReplaceScanRequest, scan_project};
 use crate::search::{SearchMatches, SearchQuery, find_matches};
 use crate::substitute::{SubstituteMatchResult, SubstituteSpec, find_substitute_matches};
 use crate::syntax;
@@ -78,6 +79,8 @@ pub enum TaskSlot {
     DocumentSearch,
     /// 置換の対象の照合。
     Substitute,
+    /// プロジェクト横断置換の全件走査。
+    ProjectReplace,
     /// 外部フォーマッタでの整形。
     Format(DocumentId),
     /// 構文解析。
@@ -161,6 +164,14 @@ pub enum WorkspaceEffect {
         lines: Range<usize>,
         /// 一致がこの件数を超える場合は、一致を返さない。
         limit: usize,
+        /// Workspaceが結果を使わなくなると `true` にする。
+        cancel: Arc<AtomicBool>,
+    },
+    /// プロジェクト横断置換の対象のファイルをすべて走査し、
+    /// [`WorkspaceEvent::ProjectReplaceScanned`] で返す（ADR-0058）。
+    ScanProjectReplace {
+        request: RequestId,
+        job: ReplaceScanRequest,
         /// Workspaceが結果を使わなくなると `true` にする。
         cancel: Arc<AtomicBool>,
     },
@@ -439,6 +450,10 @@ pub enum WorkspaceEvent {
         revision: DocumentRevision,
         result: SubstituteMatchResult,
     },
+    ProjectReplaceScanned {
+        request: RequestId,
+        result: Result<ReplaceScan, ProjectReplaceError>,
+    },
     SyntaxParsed {
         request: RequestId,
         document: DocumentId,
@@ -554,6 +569,7 @@ impl WorkspaceEffect {
             | Self::GrepProject { request, .. }
             | Self::SearchDocument { request, .. }
             | Self::FindSubstituteMatches { request, .. }
+            | Self::ScanProjectReplace { request, .. }
             | Self::LoadFile { request, .. }
             | Self::ReloadFile { request, .. }
             | Self::CheckExternalChange { request, .. }
@@ -592,6 +608,7 @@ impl WorkspaceEffect {
             Self::GrepProject { .. } => Some(TaskSlot::ProjectGrep),
             Self::SearchDocument { .. } => Some(TaskSlot::DocumentSearch),
             Self::FindSubstituteMatches { .. } => Some(TaskSlot::Substitute),
+            Self::ScanProjectReplace { .. } => Some(TaskSlot::ProjectReplace),
             Self::LoadFile { .. } => Some(TaskSlot::OpenFile),
             Self::ReloadFile { document, .. } => Some(TaskSlot::Reload(*document)),
             Self::CheckExternalChange { document, .. } => Some(TaskSlot::ExternalCheck(*document)),
@@ -720,6 +737,14 @@ impl WorkspaceEffect {
                 document,
                 revision,
                 result: find_substitute_matches(&snapshot, &spec, lines, limit, &cancel),
+            },
+            Self::ScanProjectReplace {
+                request,
+                job,
+                cancel,
+            } => WorkspaceEvent::ProjectReplaceScanned {
+                request,
+                result: scan_project(&job, &cancel),
             },
             Self::ListFiles {
                 request,

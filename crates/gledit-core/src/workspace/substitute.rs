@@ -136,7 +136,7 @@ impl Workspace {
         });
         let (spec, lines) = match resolved {
             Ok(resolved) => resolved,
-            Err(error) => return self.report_substitute(&error.to_string()),
+            Err(error) => return self.report_substitute_failure(error.to_string()),
         };
 
         let request = self.alloc_request_id();
@@ -189,22 +189,23 @@ impl Workspace {
         let matches = match result {
             SubstituteMatchResult::Canceled => return,
             SubstituteMatchResult::TooMany { limit } => {
-                return self.report_substitute(&format!(
+                return self.report_substitute_failure(format!(
                     "Too many matches (limit: {limit}); substitution aborted"
                 ));
             }
             SubstituteMatchResult::TooLarge { limit } => {
-                return self.report_substitute(&format!(
+                return self.report_substitute_failure(format!(
                     "Replacement is too large (limit: {limit} bytes); substitution aborted"
                 ));
             }
             SubstituteMatchResult::Failed(error) => {
-                return self.report_substitute(&error.to_string());
+                return self.report_substitute_failure(error.to_string());
             }
             SubstituteMatchResult::Matched { matches, .. } => matches,
         };
         if matches.is_empty() {
-            return self.report_substitute(&format!("Pattern not found: {}", pending.spec.pattern));
+            let message = format!("Pattern not found: {}", pending.spec.pattern);
+            return self.report_substitute_failure(message);
         }
         // 入力の途中で適用すると入力中の編集と1つのUndo単位になり、確認を始めると残りのキーが
         // 答えになる。コマンドラインの入力は本文と別なので、確認しない置換は適用する。
@@ -212,7 +213,8 @@ impl Workspace {
             && self.overlay().is_none()
             && self.pane_focus == PaneFocus::Editor;
         if !(self.is_idle() || typing_command && !pending.spec.confirm) {
-            return self.report_substitute("Substitute canceled by another operation");
+            let message = "Substitute canceled by another operation".to_string();
+            return self.report_substitute_failure(message);
         }
         if pending.spec.confirm {
             // 最初の一致がカーソルと同じ位置でも、ホイールで画面外にしていれば表示する。
@@ -423,6 +425,14 @@ impl Workspace {
     /// 保存の失敗の表示は、置換の結果で置き換えない。
     fn report_substitute(&mut self, message: &str) {
         self.report_unless_save_failed(self.view().document_id(), message);
+    }
+
+    /// 置き換えられなかった理由を表示する。コマンドの入力を始めた時点で保存の失敗を表示して
+    /// いた場合は、後ろに並べる。入力中に届いた失敗は利用者が確認していないため、そのまま残す。
+    fn report_substitute_failure(&mut self, message: String) {
+        if !self.showing_save_error || self.status_message == self.save_error_before_command {
+            self.report_attempt_failure(message);
+        }
     }
 }
 

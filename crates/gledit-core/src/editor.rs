@@ -169,6 +169,7 @@ impl Editor<'_> {
             | EditorCommand::OpenFileTree
             | EditorCommand::ConfirmFileTreeInput(_)
             | EditorCommand::OpenGrepPicker
+            | EditorCommand::ConfirmProjectReplacement(_)
             | EditorCommand::OpenDiagnosticsPicker
             | EditorCommand::OpenSymbolPicker
             | EditorCommand::OpenWorkspaceSymbolPicker

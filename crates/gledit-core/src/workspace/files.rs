@@ -1189,12 +1189,28 @@ impl Workspace {
         let Some(shown) = self.disk_status.take() else {
             return;
         };
-        if self.status_message.as_deref() != Some(shown.message.as_str()) {
+        // 通知の後ろには、操作を中止した理由が並んでいることがある。通知だけを作り直す。
+        let Some(reasons) = self
+            .status_message
+            .as_deref()
+            .and_then(|status| status.strip_prefix(shown.message.as_str()))
+        else {
             return;
-        }
+        };
+        let reasons = match reasons.strip_prefix("; ") {
+            Some(reasons) => Some(reasons.to_string()),
+            None if reasons.is_empty() => None,
+            None => return,
+        };
+        // 通知の直後にある理由だけが、次のコマンドの入力で消すものか。
+        let dismissible = self.attempt_failure.as_ref().is_some_and(|(failed, kept)| {
+            self.status_message.as_ref() == Some(failed) && *kept == shown.message.len()
+        });
         match shown.kind {
             DiskStatusKind::Notice { prefix, about } => {
                 self.status_message = None;
+                // 後ろの理由を保護していても、通知は作り直す。保護は理由を並べ直すときに戻す。
+                self.showing_save_error = false;
                 self.show_disk_message(prefix, about);
             }
             DiskStatusKind::SaveAborted(document) => match self.save_aborted_message(document) {
@@ -1211,10 +1227,31 @@ impl Workspace {
                     .is_some_and(|entry| entry.disk == DiskState::Deleted);
                 if still_deleted {
                     self.disk_status = Some(shown);
-                } else {
-                    self.dismiss_resolved_warning();
+                    return;
                 }
+                self.dismiss_resolved_warning();
             }
+        }
+        if let Some(reasons) = reasons {
+            self.restore_reasons(reasons, dismissible);
+        }
+    }
+
+    /// 作り直した通知の後ろに、操作を中止した理由を並べ直す。`dismissible` は、次のコマンドを
+    /// 入力し始めたときに消す理由かどうか。
+    fn restore_reasons(&mut self, reasons: String, dismissible: bool) {
+        let notice = self.status_message.take();
+        let kept = notice.as_ref().map_or(0, String::len);
+        // 保存の失敗などの理由は、通知が残っていても、後から届くメッセージや操作で消さない。
+        if !dismissible {
+            self.showing_save_error = true;
+        }
+        self.status_message = Some(match notice {
+            Some(notice) => format!("{notice}; {reasons}"),
+            None => reasons,
+        });
+        if dismissible {
+            self.attempt_failure = self.status_message.clone().map(|shown| (shown, kept));
         }
     }
 

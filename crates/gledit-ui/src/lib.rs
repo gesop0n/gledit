@@ -24,6 +24,7 @@ mod open_request;
 mod pane_layout;
 mod picker;
 mod popup;
+mod replace_preview;
 mod scroll_thumb;
 mod status_bar;
 mod tab_bar;
@@ -550,6 +551,7 @@ impl Render for GleditAppView {
                 width,
             });
         let picker = self.picker_overlay(window, cx.entity());
+        let replace_preview = self.replace_preview_overlay(cx.entity());
 
         div()
             .flex()
@@ -581,7 +583,8 @@ impl Render for GleditAppView {
                             .children(sidebar)
                             .child(div().flex_1().min_w_0().h_full().child(content)),
                     )
-                    .children(picker),
+                    .children(picker)
+                    .children(replace_preview),
             )
             .child(status_bar)
             .into_any_element()
@@ -633,6 +636,7 @@ impl InputField {
                 CommandLineKind::Search(SearchDirection::Backward) => "?",
                 CommandLineKind::NewEntry => "New: ",
                 CommandLineKind::Rename => "Rename: ",
+                CommandLineKind::ProjectReplacement => "with: ",
             },
             Self::PickerQuery => "> ",
         }

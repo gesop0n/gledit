@@ -48,6 +48,30 @@ impl MultiFileEditState {
     pub(super) fn is_cleaning_up(&self) -> bool {
         !self.cleanups.is_empty()
     }
+
+    /// 適用を始めた編集があるか。この間は、新しい計画を受け付けない。
+    pub(super) fn is_applying(&self) -> bool {
+        matches!(
+            self.phase,
+            Phase::Staging { .. } | Phase::Verifying { .. } | Phase::Committing { .. }
+        )
+    }
+
+    /// 作成中か、適用を待っている計画の要求。別の要求が計画を置き換えたかを判定する。
+    pub(super) fn plan_request(&self) -> Option<RequestId> {
+        match self.phase {
+            Phase::Planning(request) | Phase::Planned { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
+    /// 適用を待っている計画。
+    pub(super) fn planned(&self) -> Option<(&MultiFileEditPlan, &MultiFileEditPreview)> {
+        match &self.phase {
+            Phase::Planned { plan, preview, .. } => Some((plan, preview)),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -57,6 +81,8 @@ enum Phase {
     Planning(RequestId),
     /// 利用者の確認を待っている。
     Planned {
+        /// 計画を作った要求。
+        request: RequestId,
         plan: Arc<MultiFileEditPlan>,
         preview: MultiFileEditPreview,
     },
@@ -91,11 +117,8 @@ impl Workspace {
     /// 結果は [`Self::multi_file_edit_preview`] か [`Self::multi_file_edit_outcome`] で確かめる。
     /// 適用していない計画は置き換える。適用中は受け付けずに `false` を返す。
     pub fn plan_multi_file_edit(&mut self, root: &Path, files: Vec<FileEdits>) -> bool {
-        if matches!(
-            self.multi_edit.phase,
-            Phase::Staging { .. } | Phase::Verifying { .. } | Phase::Committing { .. }
-        ) {
-            self.status_message = Some("Another edit is being applied".to_string());
+        if self.multi_edit.is_applying() {
+            self.report_failure("Another edit is being applied".to_string());
             return false;
         }
         let files = files
@@ -144,8 +167,13 @@ impl Workspace {
     }
 
     /// 確認した計画の適用を始める。計画がない場合と、適用条件を満たさずに中止した場合は
-    /// `false`。
+    /// `false`。プロジェクト横断置換のプレビューの表示中は何もせず `false`。その計画は
+    /// [`Self::apply_project_replace`] で識別子を照合して適用する。
     pub fn apply_multi_file_edit(&mut self) -> bool {
+        self.replace_preview().is_none() && self.apply_planned_multi_file_edit()
+    }
+
+    pub(super) fn apply_planned_multi_file_edit(&mut self) -> bool {
         let plan = match std::mem::take(&mut self.multi_edit.phase) {
             Phase::Planned { plan, .. } => plan,
             other => {
@@ -154,7 +182,9 @@ impl Workspace {
             }
         };
         let canceled = self.cancel_waiting_quit();
-        self.clear_status();
+        if !self.showing_save_error {
+            self.clear_status();
+        }
         let applying = match self.check_multi_file_edit(&plan, &[]) {
             Ok(()) => {
                 self.stage_multi_file_edit(plan);
@@ -199,6 +229,7 @@ impl Workspace {
     /// フォルダを切り替えたときに、以前のルートで作った適用前の計画を破棄する。置き換えを
     /// 始めた編集は最後まで実行する。
     pub(super) fn discard_unapplied_multi_file_edit(&mut self) {
+        self.abandon_project_replace();
         let applying = match &self.multi_edit.phase {
             Phase::Idle | Phase::Committing { .. } => return,
             Phase::Planning(_) | Phase::Planned { .. } => false,
@@ -328,6 +359,7 @@ impl Workspace {
             Ok(plan) => {
                 let preview = plan.preview();
                 self.multi_edit.phase = Phase::Planned {
+                    request,
                     plan: Arc::new(plan),
                     preview,
                 };
@@ -538,13 +570,7 @@ impl Workspace {
         if leftover.len() > 1 {
             message = format!("{message} (+{} more)", leftover.len() - 1);
         }
-        // 中止した理由などの表示中のエラーは残す。
-        if self.showing_save_error
-            && let Some(current) = self.status_message.take()
-        {
-            message = format!("{current}; {message}");
-        }
-        self.status_message = Some(message);
+        self.report_failure(message);
         self.showing_save_error = true;
         self.cancel_pending_closes();
     }
@@ -629,7 +655,7 @@ impl Workspace {
             Some(path) => format!("{}: {}", shown(path, root), error.reason()),
             None => error.reason(),
         };
-        self.status_message = Some(format!("Edit canceled, nothing changed: {reason}"));
+        self.report_attempt_failure(format!("Edit canceled, nothing changed: {reason}"));
         self.showing_save_error = true;
         self.multi_edit.outcome = Some(MultiFileEditOutcome::Canceled(error));
     }
@@ -645,7 +671,7 @@ impl Workspace {
             message = format!("{message}; {QUIT_CANCELED}");
         }
         if report.failed.is_some() {
-            self.status_message = Some(message);
+            self.report_failure(message);
             self.showing_save_error = true;
             self.cancel_pending_closes();
         } else if !self.showing_save_error {
