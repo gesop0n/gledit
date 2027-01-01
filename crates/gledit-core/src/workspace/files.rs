@@ -458,6 +458,8 @@ impl Workspace {
                 // タブやディスクの状態は変わらない。
                 return;
             }
+            // 置換の適用を接続するまで、Workspaceは照合を要求しない。
+            WorkspaceEvent::SubstituteMatchesFound { .. } => return,
             WorkspaceEvent::SyntaxParsed {
                 request,
                 document,

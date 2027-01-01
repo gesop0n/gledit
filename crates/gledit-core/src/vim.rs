@@ -1,6 +1,7 @@
 use crate::pane::{PaneDirection, SplitAxis};
 use crate::search::SearchDirection;
 use crate::selection::SelectionGranularity;
+use crate::substitute::{SubstituteCommand, SubstituteError, parse_substitute};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct KeyModifiers {
@@ -326,6 +327,8 @@ pub enum ExCommand {
     LspRestart,
     /// `:reload-config`。
     ReloadConfig,
+    /// `:s` / `:%s`。構文が誤っている場合は、その理由。
+    Substitute(Result<SubstituteCommand, SubstituteError>),
     Unknown(String),
 }
 
@@ -1495,6 +1498,10 @@ fn single_key_motion(ch: char) -> Option<Motion> {
 
 fn parse_ex_command(raw: &str) -> ExCommand {
     let command = raw.trim();
+    // 検索語と置換後の文字列は空白を含むため、空白で分ける前に判定する。
+    if let Some(parsed) = parse_substitute(command) {
+        return ExCommand::Substitute(parsed);
+    }
     let (name, path) = match command.split_once(char::is_whitespace) {
         // Everything after the name is the path, so file names may contain spaces.
         Some((name, argument)) => (name, Some(argument.trim_start().to_string())),

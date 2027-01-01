@@ -32,6 +32,15 @@ impl SearchDirection {
     }
 }
 
+/// 大文字と小文字の区別。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaseSensitivity {
+    /// 検索語に大文字がなければ区別せず、あれば区別する。
+    Smart,
+    IgnoreCase,
+    Exact,
+}
+
 /// 固定文字列の検索条件。`pattern` に大文字がなければ、大文字と小文字を区別しない。
 /// 一致は行をまたがない。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,7 +226,7 @@ pub(crate) fn line_content(raw: &str) -> &str {
         .map_or(raw, |line| line.strip_suffix('\r').unwrap_or(line))
 }
 
-/// 固定文字列のスマートケース照合。文書内検索とプロジェクトGrepで共有する。
+/// 固定文字列の照合。文書内検索、プロジェクトGrep、置換で共有する。
 pub(crate) enum Matcher<'a> {
     Exact(&'a str),
     /// 小文字にそろえた検索語。
@@ -225,18 +234,29 @@ pub(crate) enum Matcher<'a> {
 }
 
 impl<'a> Matcher<'a> {
+    /// スマートケースの照合。
     pub(crate) fn new(pattern: &'a str) -> Self {
-        if pattern.chars().any(char::is_uppercase) {
+        Self::with_case(pattern, CaseSensitivity::Smart)
+    }
+
+    pub(crate) fn with_case(pattern: &'a str, case: CaseSensitivity) -> Self {
+        let exact = match case {
+            CaseSensitivity::Smart => pattern.chars().any(char::is_uppercase),
+            CaseSensitivity::IgnoreCase => false,
+            CaseSensitivity::Exact => true,
+        };
+        if exact {
             Self::Exact(pattern)
         } else {
             Self::IgnoreCase(pattern.chars().flat_map(char::to_lowercase).collect())
         }
     }
 
-    /// `line` の `at` バイト目以降にある、最初の一致のバイト範囲。
+    /// `line` の `at` バイト目以降にある、最初の一致のバイト範囲。空の検索語は一致しない。
     pub(crate) fn find_at(&self, line: &str, at: usize) -> Option<Range<usize>> {
         let rest = &line[at..];
         match self {
+            Self::Exact("") => None,
             Self::Exact(pattern) => rest
                 .find(pattern)
                 .map(|start| at + start..at + start + pattern.len()),

@@ -27,6 +27,7 @@ mod register;
 pub mod render;
 pub mod search;
 pub mod selection;
+pub mod substitute;
 mod syntax;
 pub mod vim;
 pub mod virtual_text;
@@ -80,8 +81,14 @@ pub use render::{
     BackgroundHighlight, BackgroundKind, CursorDraw, CursorStyle, Decorations, DiagnosticUnderline,
     DiffLineKind, StyledSpan, TextStyleKind, TokenKind, VisibleLine,
 };
-pub use search::{SEARCH_MATCH_LIMIT, SearchDirection, SearchMatches, SearchQuery};
+pub use search::{
+    CaseSensitivity, SEARCH_MATCH_LIMIT, SearchDirection, SearchMatches, SearchQuery,
+};
 pub use selection::{Selection, SelectionGranularity};
+pub use substitute::{
+    LineAddress, SUBSTITUTE_MATCH_LIMIT, SubstituteCommand, SubstituteError, SubstituteMatchResult,
+    SubstituteRange, SubstituteSpec, find_substitute_matches, parse_substitute,
+};
 pub use vim::{
     Bracket, CommandLineKind, EditorCommand, ExCommand, InsertPosition, InsertStep, KeyCode,
     KeyEvent, KeyModifiers, LastEdit, Motion, Operator, OperatorTarget, Quote, RegisterName,

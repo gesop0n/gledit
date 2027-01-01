@@ -878,6 +878,12 @@ impl Workspace {
             ExCommand::Format => self.format_document(),
             ExCommand::ReloadConfig => self.reload_config(),
             ExCommand::LspRestart => self.restart_language_server(),
+            ExCommand::Substitute(Ok(_)) => {
+                self.status_message = Some("Substitute is not supported yet".to_string());
+            }
+            ExCommand::Substitute(Err(error)) => {
+                self.status_message = Some(error.to_string());
+            }
             ExCommand::Unknown(cmd) => {
                 self.status_message = Some(format!("Unknown command: :{cmd}"));
             }

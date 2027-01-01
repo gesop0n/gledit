@@ -6,6 +6,7 @@
 //! 外部フォーマッタ、`git`、言語サーバーは呼び出し側が実行する。
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -28,6 +29,7 @@ use crate::lsp::{LspCommand, LspEvent};
 use crate::position::ByteOffset;
 use crate::render::DiffLineKind;
 use crate::search::{SearchMatches, SearchQuery, find_matches};
+use crate::substitute::{SubstituteMatchResult, SubstituteSpec, find_substitute_matches};
 use crate::syntax;
 use crate::{DocumentId, DocumentRevision};
 
@@ -54,6 +56,8 @@ pub enum TaskSlot {
     ProjectGrep,
     /// 文書内検索。
     DocumentSearch,
+    /// 置換の対象の照合。
+    Substitute,
     /// 外部フォーマッタでの整形。
     Format(DocumentId),
     /// 構文解析。
@@ -116,6 +120,21 @@ pub enum WorkspaceEffect {
         limit: usize,
         /// 検索欄への入力中の要求。呼び出し側は、短く待ってから実行してよい。
         debounce: bool,
+        /// Workspaceが結果を使わなくなると `true` にする。
+        cancel: Arc<AtomicBool>,
+    },
+    /// 置換の対象になる一致をすべて集め、[`WorkspaceEvent::SubstituteMatchesFound`] で返す
+    /// （ADR-0036）。
+    FindSubstituteMatches {
+        request: RequestId,
+        document: DocumentId,
+        revision: DocumentRevision,
+        snapshot: TextSnapshot,
+        spec: SubstituteSpec,
+        /// 対象の行（0始まり、終端は含まない）。
+        lines: Range<usize>,
+        /// 一致がこの件数を超える場合は、一致を返さない。
+        limit: usize,
         /// Workspaceが結果を使わなくなると `true` にする。
         cancel: Arc<AtomicBool>,
     },
@@ -304,6 +323,13 @@ pub enum WorkspaceEvent {
         revision: DocumentRevision,
         matches: SearchMatches,
     },
+    SubstituteMatchesFound {
+        request: RequestId,
+        document: DocumentId,
+        /// 照合した本文のバージョン。
+        revision: DocumentRevision,
+        result: SubstituteMatchResult,
+    },
     SyntaxParsed {
         request: RequestId,
         document: DocumentId,
@@ -378,6 +404,7 @@ impl WorkspaceEffect {
             | Self::FilterFiles { request, .. }
             | Self::GrepProject { request, .. }
             | Self::SearchDocument { request, .. }
+            | Self::FindSubstituteMatches { request, .. }
             | Self::LoadFile { request, .. }
             | Self::ReloadFile { request, .. }
             | Self::CheckExternalChange { request, .. }
@@ -404,6 +431,7 @@ impl WorkspaceEffect {
             Self::FilterFiles { .. } => Some(TaskSlot::FileFilter),
             Self::GrepProject { .. } => Some(TaskSlot::ProjectGrep),
             Self::SearchDocument { .. } => Some(TaskSlot::DocumentSearch),
+            Self::FindSubstituteMatches { .. } => Some(TaskSlot::Substitute),
             Self::LoadFile { .. } => Some(TaskSlot::OpenFile),
             Self::ReloadFile { document, .. } => Some(TaskSlot::Reload(*document)),
             Self::CheckExternalChange { document, .. } => Some(TaskSlot::ExternalCheck(*document)),
@@ -424,7 +452,7 @@ impl WorkspaceEffect {
         }
     }
 
-    /// ファイルI/O、絞り込み、検索、構文解析を実行して結果を返す。時間がかかるため、UIスレッドの
+    /// ファイルI/O、絞り込み、検索、置換の照合、構文解析を実行して結果を返す。時間がかかるため、UIスレッドの
     /// 外で呼ぶ。[`Self::WriteClipboard`]、[`Self::FormatDocument`]、[`Self::LoadConfig`]、
     /// [`Self::ResolveLspRoot`]、[`Self::Lsp`]、`git` を実行する要求は呼び出し側が実行するため、
     /// `None` を返す。打ち切られた構文解析も `None` を返す。
@@ -478,6 +506,21 @@ impl WorkspaceEffect {
                 document,
                 revision,
                 matches: find_matches(&snapshot, &query, origin, limit, &cancel),
+            },
+            Self::FindSubstituteMatches {
+                request,
+                document,
+                revision,
+                snapshot,
+                spec,
+                lines,
+                limit,
+                cancel,
+            } => WorkspaceEvent::SubstituteMatchesFound {
+                request,
+                document,
+                revision,
+                result: find_substitute_matches(&snapshot, &spec, lines, limit, &cancel),
             },
             Self::ListFiles {
                 request,
