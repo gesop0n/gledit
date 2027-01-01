@@ -57,6 +57,18 @@ pub enum FinalNewline {
     Never,
 }
 
+impl FinalNewline {
+    /// 内容が空か（`empty`）、改行で終わるか（`terminated`）、末尾の改行を除くと空か
+    /// （`rest_empty`）から求める。
+    pub(crate) fn of(empty: bool, terminated: bool, rest_empty: bool) -> Self {
+        match (terminated, rest_empty) {
+            (true, true) => Self::Always,
+            (false, _) if !empty => Self::Never,
+            _ => Self::IfNotEmpty,
+        }
+    }
+}
+
 /// The parts of a file's bytes that the buffer does not keep as they were.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct FileFormat {
@@ -90,11 +102,7 @@ impl FileFormat {
                 text.pop();
             }
         }
-        let final_newline = match (terminated, text.is_empty()) {
-            (true, true) => FinalNewline::Always,
-            (false, _) if !was_empty => FinalNewline::Never,
-            _ => FinalNewline::IfNotEmpty,
-        };
+        let final_newline = FinalNewline::of(was_empty, terminated, text.is_empty());
         Self {
             line_ending,
             final_newline,

@@ -414,6 +414,7 @@ fn hold_line_diffs(ws: &mut Workspace) -> Vec<WorkspaceEvent> {
                     document,
                     path,
                     result: Ok(parse_document_diff(DIFF.as_bytes(), DIFF_LINE_LIMIT)),
+                    head: None,
                 }),
                 effect => {
                     if let Some(event) = effect.run() {

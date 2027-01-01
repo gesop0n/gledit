@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use crate::buffer::TextBuffer;
+use crate::file_io::FileFormat;
 use crate::position::ByteOffset;
 use crate::selection::Selection;
 
@@ -163,6 +164,14 @@ impl Splice {
     }
 }
 
+/// 本文の編集と同じUndo単位で戻す、保存に使うファイルの形式の変更（ADR-0047）。値は
+/// [`crate::Document::format_override`]。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FormatChange {
+    pub(crate) before: Option<FileFormat>,
+    pub(crate) after: Option<FileFormat>,
+}
+
 /// 保存中のテキストを指すための、トランザクション途中の位置。
 ///
 /// 保存が失敗したときにUndo単位が分かれないように、保存が成功するまでは区切らない。
@@ -181,6 +190,7 @@ pub(crate) struct HistoryEntry {
     pub selection_before: Selection,
     pub selection_after: Selection,
     checkpoints: Vec<Checkpoint>,
+    pub format: Option<FormatChange>,
 }
 
 impl HistoryEntry {
@@ -199,6 +209,7 @@ impl HistoryEntry {
             selection_before: checkpoint.selection,
             selection_after: self.selection_after,
             checkpoints: later,
+            format: None,
         };
         self.after_node = checkpoint.node;
         self.selection_after = checkpoint.selection;
@@ -211,6 +222,7 @@ pub(crate) struct OpenTransaction {
     pub selection_before: Selection,
     pub edits: Vec<AppliedEdit>,
     checkpoints: Vec<Checkpoint>,
+    format: Option<FormatChange>,
 }
 
 /// Linear delta-based edit history encapsulated behind [`HistoryNodeId`].
@@ -337,8 +349,20 @@ impl EditHistory {
                 selection_before,
                 edits: Vec::new(),
                 checkpoints: Vec::new(),
+                format: None,
             });
         }
+    }
+
+    /// 開いているトランザクションに、ファイルの形式の変更を含める。本文が変わらず形式だけが
+    /// 変わる場合も、1つのUndo単位になる。
+    pub(crate) fn record_format_change(&mut self, change: FormatChange) {
+        self.redo_stack.clear();
+        let transaction = self
+            .open_transaction
+            .as_mut()
+            .expect("a transaction is open");
+        transaction.format = Some(change);
     }
 
     pub(crate) fn record_applied_edit(
@@ -359,6 +383,7 @@ impl EditHistory {
                 selection_before,
                 selection_after,
                 checkpoints: Vec::new(),
+                format: None,
             };
             self.undo_stack.push(entry);
             self.current_node = after_node;
@@ -369,7 +394,7 @@ impl EditHistory {
         let Some(tx) = self.open_transaction.take() else {
             return false;
         };
-        if tx.edits.is_empty() {
+        if tx.edits.is_empty() && tx.format.is_none() {
             return false;
         }
         self.push_transaction(tx, selection_after);
@@ -393,6 +418,7 @@ impl EditHistory {
             selection_before: tx.selection_before,
             selection_after,
             checkpoints: tx.checkpoints,
+            format: tx.format,
         });
         self.current_node = after_node;
     }
@@ -439,6 +465,7 @@ impl EditHistory {
                 selection_before: tx.selection_before,
                 selection_after: tx.selection_before,
                 checkpoints: std::mem::take(&mut tx.checkpoints),
+                format: tx.format.take(),
             };
             let (done, rest) = open.split(index);
             tx.selection_before = rest.selection_before;

@@ -13,6 +13,7 @@ pub(crate) fn runs_command(effect: &WorkspaceEffect) -> bool {
             | WorkspaceEffect::LoadGitStatus { .. }
             | WorkspaceEffect::LoadGitDiff { .. }
             | WorkspaceEffect::LoadDocumentDiff { .. }
+            | WorkspaceEffect::LoadHunkRevert { .. }
     )
 }
 

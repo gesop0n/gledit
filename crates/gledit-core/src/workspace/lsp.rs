@@ -439,10 +439,12 @@ impl Workspace {
         if own {
             self.flush_lsp_changes(document);
         }
+        let entry = &self.documents[&document];
         LspSave {
-            revision: self.documents[&document].document.revision(),
+            revision: entry.document.revision(),
             snapshot,
-            format,
+            // 差し戻しで変わった形式は、保存の要求にも後から反映する（ADR-0047）。
+            format: entry.document.format_override().unwrap_or(format),
             synced: own.then(|| self.synced_version(document)).flatten(),
         }
     }
@@ -607,10 +609,7 @@ impl Workspace {
 
 /// 言語サーバーを使う文書はファイルを持つ。
 fn format_of(entry: &DocumentEntry) -> FileFormat {
-    entry
-        .file
-        .as_ref()
-        .map_or_else(FileFormat::default, |file| file.format)
+    entry.file_format().unwrap_or_default()
 }
 
 /// 現在の本文を保存するときに、後ろに付ける改行。

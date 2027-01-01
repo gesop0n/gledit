@@ -340,6 +340,8 @@ pub enum EditorCommand {
     },
     /// `<Space>hp`。カーソル行のハンクの変更前の内容をポップアップに表示する（ADR-0037）。
     PreviewHunk,
+    /// `<Space>hr`。カーソル行のハンクを `HEAD` の内容へ差し戻す（ADR-0047）。
+    RevertHunk,
     /// `Ctrl+d`（`down`）と `Ctrl+u`。カーソルと表示位置を `count` 行、指定がなければ表示行数の
     /// 半分だけ移す（ADR-0043）。
     ScrollHalfPage {

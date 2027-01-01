@@ -126,6 +126,7 @@ impl Repo {
                     self.line_diff.as_bytes(),
                     DIFF_LINE_LIMIT,
                 )),
+                head: None,
             },
             effect => panic!("not a git request: {effect:?}"),
         }
@@ -631,6 +632,7 @@ fn only_the_latest_line_diff_of_the_current_file_is_applied() {
         document,
         path: repo.dir.0.join("renamed.txt"),
         result: Ok(DocumentDiff::default()),
+        head: None,
     });
     assert_eq!(marks(&ws).len(), 2);
 }

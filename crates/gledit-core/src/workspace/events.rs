@@ -93,10 +93,17 @@ impl Workspace {
                 document,
                 path,
                 result,
+                head,
             } => {
-                self.on_document_diff_loaded(request, document, &path, result);
+                self.on_document_diff_loaded(request, document, &path, result, head);
                 return;
             }
+            WorkspaceEvent::HunkRevertLoaded {
+                request,
+                document,
+                path,
+                result,
+            } => self.on_hunk_revert_loaded(request, document, &path, result),
             WorkspaceEvent::FilesListed { request, result } => {
                 self.on_files_listed(request, result);
             }

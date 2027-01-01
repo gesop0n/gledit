@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 use super::Workspace;
 use super::editing_tests::{TempDir, type_keys};
+use super::hunk_revert_tests::GitContent;
 use super::lsp_tests::{Started, only_started, request_id, response, started, summary};
 use crate::effect::RequestId;
 use crate::{
@@ -31,6 +32,8 @@ pub(super) struct Session {
     saves: Vec<WorkspaceEffect>,
     /// 最後に起動を指示されたサーバー。
     server: Option<Started>,
+    /// 行の差分とハンクの差し戻しの要求に返す内容。`None` の間は応答しない。
+    pub(super) git: Option<GitContent>,
 }
 
 impl Session {
@@ -43,6 +46,7 @@ impl Session {
             hold_saves: false,
             saves: Vec::new(),
             server: None,
+            git: None,
         }
     }
 
@@ -90,6 +94,38 @@ impl Session {
                     } => self.formats.push((request, document, revision)),
                     effect @ WorkspaceEffect::SaveFile { .. } if self.hold_saves => {
                         self.saves.push(effect);
+                    }
+                    WorkspaceEffect::LoadDocumentDiff {
+                        request,
+                        document,
+                        path,
+                        ..
+                    } if self.git.is_some() => {
+                        let git = self.git.as_ref().expect("checked above");
+                        let event = WorkspaceEvent::DocumentDiffLoaded {
+                            request,
+                            document,
+                            path,
+                            result: Ok(git.diff()),
+                            head: git.head(),
+                        };
+                        self.ws.handle_event(event);
+                    }
+                    WorkspaceEffect::LoadHunkRevert {
+                        request,
+                        document,
+                        path,
+                        hunk,
+                        ..
+                    } if self.git.is_some() => {
+                        let git = self.git.as_ref().expect("checked above");
+                        let result = git.restore(hunk.as_ref());
+                        self.ws.handle_event(WorkspaceEvent::HunkRevertLoaded {
+                            request,
+                            document,
+                            path,
+                            result,
+                        });
                     }
                     effect => {
                         if let Some(event) = effect.run() {

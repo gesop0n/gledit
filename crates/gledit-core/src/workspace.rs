@@ -75,6 +75,8 @@ mod hover_tests;
 #[cfg(test)]
 mod hunk_navigation_tests;
 #[cfg(test)]
+mod hunk_revert_tests;
+#[cfg(test)]
 mod indent_tests;
 #[cfg(test)]
 mod jump_tests;
@@ -123,7 +125,7 @@ use crate::composition::Composition;
 use crate::config::Config;
 use crate::editor::{Editor, clamp_normal_cursor};
 use crate::effect::{LspRequestSlot, RequestId, WorkspaceEffect};
-use crate::file_io::{FileMeta, LineEnding};
+use crate::file_io::{FileFormat, FileMeta, LineEnding};
 use crate::history::Splice;
 use crate::indent::IndentStyle;
 use crate::jump::{JumpDirection, JumpList};
@@ -143,7 +145,7 @@ use crate::{DisplayColumn, Document, DocumentId, EditorView, ViewId};
 use config::Settings;
 use file_tree::FileTreeState;
 use files::{ActiveSave, DiskStatus, PendingReload, SaveKind, SaveRequest, SaveTarget};
-use git::GitState;
+use git::{GitState, PendingRevert};
 use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
 use lsp::LspState;
 use lsp_request::PendingLspRequest;
@@ -218,6 +220,10 @@ struct DocumentEntry {
     parse: Option<ParseRequest>,
     /// 最新の行差分の要求。これより古い結果は破棄する。
     diff_request: Option<RequestId>,
+    /// 表示中の行差分を取得した時点の `HEAD` のコミット。
+    diff_head: Option<String>,
+    /// 応答を待っているハンクの差し戻し。これより古い結果は破棄する。
+    revert: Option<PendingRevert>,
 }
 
 /// `file` の文書に使うインデント方式。
@@ -248,13 +254,20 @@ impl DocumentEntry {
             language: None,
             parse: None,
             diff_request: None,
+            diff_head: None,
+            revert: None,
         }
     }
 
+    /// 現在の本文を保存する形式。ファイルがない文書では `None`。
+    fn file_format(&self) -> Option<FileFormat> {
+        let file = self.file.as_ref()?;
+        Some(self.document.format_override().unwrap_or(file.format))
+    }
+
     fn line_ending(&self) -> LineEnding {
-        self.file
-            .as_ref()
-            .map_or(self.unnamed_line_ending, |file| file.format.line_ending)
+        self.file_format()
+            .map_or(self.unnamed_line_ending, |format| format.line_ending)
     }
 
     fn syntax(&self) -> Syntax {
@@ -450,6 +463,12 @@ impl Workspace {
         self.active_entry().file.as_ref()
     }
 
+    /// アクティブな文書を保存する形式。無名バッファでは `None`。ハンクを差し戻した後は、保存する
+    /// まで [`FileMeta::format`] と異なる場合がある（ADR-0047）。
+    pub fn file_format(&self) -> Option<FileFormat> {
+        self.active_entry().file_format()
+    }
+
     /// アクティブな文書で、ディスクの内容との食い違いを解消していないか。
     pub fn has_external_conflict(&self) -> bool {
         self.active_entry().disk != DiskState::InSync
@@ -542,7 +561,23 @@ impl Workspace {
         if let Some(text) = self.registers.take_clipboard_write() {
             self.effects.push(WorkspaceEffect::WriteClipboard(text));
         }
+        self.apply_format_overrides();
         std::mem::take(&mut self.effects)
+    }
+
+    /// 保存の要求は読み込んだファイルの形式で作るため、差し戻しで変わった形式に置き換える
+    /// （ADR-0047）。保存の完了で読み込んだ形式が古くなっても、後続の保存に反映する。
+    fn apply_format_overrides(&mut self) {
+        for effect in &mut self.effects {
+            if let WorkspaceEffect::SaveFile {
+                document, format, ..
+            } = effect
+                && let Some(entry) = self.documents.get(document)
+                && let Some(changed) = entry.document.format_override()
+            {
+                *format = changed;
+            }
+        }
     }
 
     /// システムクリップボードの現在の内容を渡す。起動時、ウィンドウがフォーカスを得たとき、
@@ -896,6 +931,7 @@ impl Workspace {
                 EditorCommand::OpenDiagnosticsPicker
                     | EditorCommand::GoToHunk { .. }
                     | EditorCommand::PreviewHunk
+                    | EditorCommand::RevertHunk
                     | EditorCommand::OpenSymbolPicker
             )
         {
@@ -950,6 +986,7 @@ impl Workspace {
             EditorCommand::GoToDiagnostic { forward } => self.jump_to_diagnostic(forward),
             EditorCommand::GoToHunk { forward } => self.jump_to_hunk(forward),
             EditorCommand::PreviewHunk => self.preview_hunk(),
+            EditorCommand::RevertHunk => self.request_hunk_revert(),
             EditorCommand::ScrollHalfPage { down, count } => self.scroll_half_page(down, count),
             EditorCommand::AlignCursorLine(alignment) => self.align_cursor_line(alignment),
             EditorCommand::ExecuteExCommand(ex) => {

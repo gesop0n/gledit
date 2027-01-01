@@ -1,13 +1,17 @@
-//! `git` の出力を解釈する純粋な関数とデータモデル（ADR-0016、ADR-0031、ADR-0035）。
+//! `git` の出力を解釈する純粋な関数とデータモデル（ADR-0016、ADR-0031、ADR-0035、ADR-0047）。
 //!
 //! このモジュールは子プロセスを起動しない。`git` は呼び出し側が実行し、標準出力のバイト列を
 //! 渡す（ADR-0009）。
+
+mod revert;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::history::{AppliedEdit, EditHistory, HistoryNodeId, LineShift};
 use crate::render::DiffLineKind;
+
+pub use revert::{HunkRestoration, HunkRevertError};
 
 /// 差分ビューに表示する行数（ハンク見出しを除く）の上限。超える差分は表示を省略する。
 pub const DIFF_LINE_LIMIT: usize = 10_000;

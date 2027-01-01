@@ -1,7 +1,10 @@
 //! リポジトリの状態の保持、Gitの変更一覧と差分ビューの操作、本文のハンクの移動とプレビュー、
-//! `git` を使う要求と結果の反映（ADR-0016、ADR-0031、ADR-0037）。
+//! `git` を使う要求と結果の反映（ADR-0016、ADR-0031、ADR-0037）。ハンクの差し戻しは
+//! [`revert`] が扱う。
 //!
 //! `git` の実行は、[`WorkspaceEffect`] で呼び出し側に任せる（ADR-0009）。
+
+mod revert;
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +20,8 @@ use crate::git::{
 use crate::jump::TargetPosition;
 use crate::selection::Selection;
 use crate::vim::{KeyCode, KeyEvent, VimOutcome};
+
+pub(super) use revert::PendingRevert;
 
 /// 差分ビューの大きさを呼び出し側が渡す前に使う、表示行数と表示列数。
 const DEFAULT_VIEWPORT: (usize, usize) = (20, 80);
@@ -329,6 +334,7 @@ impl Workspace {
         document: DocumentId,
         path: &Path,
         result: Result<DocumentDiff, String>,
+        head: Option<String>,
     ) {
         let Some(entry) = self.documents.get_mut(&document) else {
             return;
@@ -349,7 +355,10 @@ impl Workspace {
         }
         match entry.disk {
             // 失敗は編集を妨げないように知らせず、ハンクと印を消す。
-            DiskState::InSync => entry.document.set_line_diff(result.unwrap_or_default()),
+            DiskState::InSync => {
+                entry.diff_head = head;
+                entry.document.set_line_diff(result.unwrap_or_default());
+            }
             // ディスクの行は本文の行と対応しないため、ディスクに `HEAD` との差分がない場合に
             // 古いハンクと印を消すだけにする。省略した差分は、差分がないとは限らない。
             DiskState::Conflict if result == Ok(DocumentDiff::default()) => {

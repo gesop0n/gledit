@@ -352,6 +352,7 @@ fn slot_is_wanted(workspace: &Workspace, slot: &TaskSlot) -> bool {
         // 取り消した要求の知らせは、Workspaceが無視する。
         TaskSlot::LspRequestTimeout(_) => true,
         TaskSlot::DocumentDiff(document)
+        | TaskSlot::HunkRevert(document)
         | TaskSlot::LspRoot(document)
         | TaskSlot::LspSync(document)
         | TaskSlot::Reload(document)
@@ -456,10 +457,27 @@ fn run_cancellable_effect(
             document,
             root,
             path,
-        } => Some(WorkspaceEvent::DocumentDiffLoaded {
+        } => {
+            // 差分の取得中に `HEAD` が移った場合は、差し戻しを中止できるように、移る前を返す。
+            let head = git::head_commit(env, &root);
+            Some(WorkspaceEvent::DocumentDiffLoaded {
+                request,
+                document,
+                result: git::load_document_diff(env, &root, &path),
+                path,
+                head,
+            })
+        }
+        WorkspaceEffect::LoadHunkRevert {
             request,
             document,
-            result: git::load_document_diff(env, &root, &path),
+            root,
+            path,
+            hunk,
+        } => Some(WorkspaceEvent::HunkRevertLoaded {
+            request,
+            document,
+            result: git::load_hunk_revert(env, &root, &path, hunk.as_ref()),
             path,
         }),
         WorkspaceEffect::LoadConfig { request, path } => Some(WorkspaceEvent::ConfigLoaded {

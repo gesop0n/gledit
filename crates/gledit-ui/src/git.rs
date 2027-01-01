@@ -11,8 +11,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gledit_core::{
-    DIFF_LINE_LIMIT, DocumentDiff, FileDiff, GitDiffKind, GitStatus, new_file_diff,
-    new_file_document_diff, parse_document_diff, parse_git_status, parse_unified_diff,
+    DIFF_LINE_LIMIT, DocumentDiff, DocumentHunk, FileDiff, GitDiffKind, GitStatus, HunkRestoration,
+    HunkRevertError, new_file_diff, new_file_document_diff, parse_document_diff, parse_git_status,
+    parse_unified_diff,
 };
 
 use crate::command_env::CommandEnv;
@@ -23,6 +24,9 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// 読み込む出力と未追跡ファイルの大きさの上限。超える差分は、本文のハンクと印も含めて省略する。
 const OUTPUT_LIMIT: u64 = 32 * 1024 * 1024;
 const ERROR_LIMIT: u64 = 64 * 1024;
+/// `--config-env` で設定を置き換える値を渡す環境変数。
+const EMPTY_VALUE: &str = "GLEDIT_GIT_EMPTY";
+const FALSE_VALUE: &str = "GLEDIT_GIT_FALSE";
 
 /// `root` を含むリポジトリのブランチと変更一覧を取得する。`root` がリポジトリになければ
 /// `fallback` から探す。
@@ -54,6 +58,23 @@ pub(crate) fn load_document_diff(
     Git::new(env, "git").document_diff(directory, path)
 }
 
+/// `directory` を含むリポジトリの `HEAD` のコミット。リポジトリの外やコミットがない場合は
+/// `None`。
+pub(crate) fn head_commit(env: &CommandEnv, directory: &Path) -> Option<String> {
+    Git::new(env, "git").head_commit(directory)
+}
+
+/// 保存済みのファイル `path` の `hunk` の差し戻し（ADR-0047）を組み立てる。`directory` は
+/// `path` の親。
+pub(crate) fn load_hunk_revert(
+    env: &CommandEnv,
+    directory: &Path,
+    path: &Path,
+    hunk: Option<&DocumentHunk>,
+) -> Result<HunkRestoration, HunkRevertError> {
+    Git::new(env, "git").hunk_revert(directory, path, hunk)
+}
+
 /// 作業ツリー内の位置。
 struct Location {
     root: PathBuf,
@@ -74,6 +95,8 @@ struct Git<'a> {
     program: &'a str,
     /// 読み込む出力と未追跡ファイルの、大きさの上限。
     limit: u64,
+    /// 設定を置き換える引数。
+    overrides: Vec<String>,
 }
 
 impl<'a> Git<'a> {
@@ -82,6 +105,7 @@ impl<'a> Git<'a> {
             env,
             program,
             limit: OUTPUT_LIMIT,
+            overrides: Vec::new(),
         }
     }
 
@@ -101,7 +125,10 @@ impl<'a> Git<'a> {
             // `git` のフックやエイリアスから起動した場合に引き継ぐ環境変数は、`-C` より優先される。
             .env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE");
+            .env_remove("GIT_INDEX_FILE")
+            .env(EMPTY_VALUE, "")
+            .env(FALSE_VALUE, "false")
+            .args(&self.overrides);
         command
     }
 
@@ -352,6 +379,184 @@ impl<'a> Git<'a> {
         }
         Ok(parse_document_diff(&diff.stdout, DIFF_LINE_LIMIT))
     }
+
+    fn head_commit(&self, directory: &Path) -> Option<String> {
+        let args = ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"];
+        let head = self
+            .output(directory, args)
+            .ok()
+            .filter(|head| head.status.success())?;
+        Some(String::from_utf8_lossy(&head.stdout).trim().to_string())
+    }
+
+    /// `object` がリポジトリにあるか。
+    fn exists(&self, root: &Path, object: &OsStr) -> Result<bool, String> {
+        let args = ["rev-parse", "--verify", "--quiet"].map(OsStr::new);
+        let found = self.output(root, args.into_iter().chain([object]))?;
+        Ok(found.status.success())
+    }
+
+    /// 設定されたフィルタのコマンドを実行しない `git`。属性を確認した後に属性が変わっても、
+    /// 外部のコマンドを実行しない。
+    fn without_filters(&self, root: &Path) -> Result<Git<'a>, String> {
+        let pattern = r"^filter\.";
+        let listed = self.output(
+            root,
+            ["config", "--null", "--name-only", "--get-regexp", pattern],
+        )?;
+        // 一致する設定がない場合は、終了コード1を返す。
+        if !listed.status.success() && listed.status.code() != Some(1) {
+            return Err(self.failure(&listed));
+        }
+        let overrides = listed
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter_map(|key| {
+                let key = std::str::from_utf8(key).ok()?;
+                let variable = match key.rsplit_once('.')?.1 {
+                    "clean" | "smudge" | "process" => EMPTY_VALUE,
+                    "required" => FALSE_VALUE,
+                    _ => return None,
+                };
+                Some(format!("--config-env={key}={variable}"))
+            })
+            .collect();
+        Ok(Git {
+            env: self.env,
+            program: self.program,
+            limit: self.limit,
+            overrides,
+        })
+    }
+
+    /// `path` に `filter` 属性があるか。
+    fn has_filter(&self, root: &Path, path: &Path) -> Result<bool, String> {
+        let args = ["check-attr", "-z", "filter", "--"].map(OsStr::new);
+        let attribute = self.run(root, args.into_iter().chain([path.as_os_str()]))?;
+        // 出力は、パス、属性名、値の順に並ぶ。
+        let value = attribute.stdout.split(|&byte| byte == 0).nth(2);
+        Ok(!matches!(value, Some(b"unspecified" | b"unset")))
+    }
+
+    fn hunk_revert(
+        &self,
+        directory: &Path,
+        path: &Path,
+        hunk: Option<&DocumentHunk>,
+    ) -> Result<HunkRestoration, HunkRevertError> {
+        let contents = self
+            .revert_contents(directory, path)
+            .map_err(HunkRevertError::Refused)?;
+        let restoration = HunkRestoration::new(
+            contents.head.clone(),
+            &contents.saved,
+            &contents.original,
+            &contents.hunks,
+            hunk,
+        );
+        // 組み立ては全文を走査するため、その間の変更も見つけられるように、結果を返す直前に
+        // 確かめる。組み立てに失敗した理由も、内容が変わった場合は古いため返さない。
+        let changed = |reason: &str| HunkRevertError::Changed(reason.to_string());
+        let saved = self.read_new_file(path).map_err(HunkRevertError::Refused)?;
+        if saved.as_deref() != Some(contents.saved.as_bytes()) {
+            return Err(changed("the file changed while reading"));
+        }
+        if self.head_commit(&contents.root).as_ref() != Some(&contents.head) {
+            return Err(changed("HEAD changed while reading"));
+        }
+        restoration
+    }
+
+    fn revert_contents(&self, directory: &Path, path: &Path) -> Result<RevertContents, String> {
+        let (Some(location), Some(name)) = (self.locate(directory)?, path.file_name()) else {
+            return Err("not in a git repository".to_string());
+        };
+        let root = location.root;
+        let relative = location.prefix.join(name);
+        // 無視しているファイルも含めて、追跡していないファイルはインデックスにない。
+        let indexed = self.run(
+            &root,
+            [
+                OsStr::new("--literal-pathspecs"),
+                OsStr::new("ls-files"),
+                OsStr::new("-z"),
+                OsStr::new("--"),
+                relative.as_os_str(),
+            ],
+        )?;
+        if indexed.stdout.is_empty() {
+            return Err("untracked file".to_string());
+        }
+        // フィルタは外部のコマンドやネットワーク通信を実行するため、差し戻しの対象にしない。
+        let filtered = || "the file uses a git filter".to_string();
+        if self.has_filter(&root, &relative)? {
+            return Err(filtered());
+        }
+        let git = self.without_filters(&root)?;
+        let head = git.head_commit(&root).ok_or("no commit yet")?;
+        let mut blob = OsString::from(format!("{head}:"));
+        blob.push(&relative);
+        let mut renamed = None;
+        if !git.exists(&root, &blob)? {
+            // インデックスで名前を変更したファイルは、`HEAD` に変更前のパスがある。
+            let orig_path = git
+                .renamed_from(&root, OsStr::new(&head), &relative)?
+                .ok_or("file is not in HEAD")?;
+            if git.has_filter(&root, &orig_path)? {
+                return Err(filtered());
+            }
+            blob = OsString::from(format!("{head}:"));
+            blob.push(&orig_path);
+            renamed = Some(orig_path);
+        }
+        // 改行コードの変換などを含めて、チェックアウトした場合と同じ内容にする。
+        let original = git.run(
+            &root,
+            [OsStr::new("cat-file"), OsStr::new("--filters"), &blob],
+        )?;
+
+        let too_large = || "file is too large".to_string();
+        let saved = git.read_new_file(path)?.ok_or_else(too_large)?;
+        let paths: Vec<&Path> = renamed
+            .as_deref()
+            .into_iter()
+            .chain([relative.as_path()])
+            .collect();
+        let diff = git.tracked_diff(&root, "-U0", false, OsStr::new(&head), &paths)?;
+        if original.truncated || diff.truncated {
+            return Err(too_large());
+        }
+        let saved = text_content(saved)?;
+        let original = text_content(original.stdout)?;
+        let DocumentDiff::Hunks(hunks) = parse_document_diff(&diff.stdout, DIFF_LINE_LIMIT) else {
+            return Err("binary or too large diff".to_string());
+        };
+        Ok(RevertContents {
+            root,
+            head,
+            saved,
+            original,
+            hunks,
+        })
+    }
+}
+
+/// 差し戻しの比較に使う、`git` から取得した内容。
+struct RevertContents {
+    root: PathBuf,
+    head: String,
+    saved: String,
+    /// `HEAD` の内容を、作業ツリーへ書き出す場合の形式にしたもの。
+    original: String,
+    hunks: Vec<DocumentHunk>,
+}
+
+/// 本文として扱える内容。扱えない場合は、その理由。
+fn text_content(content: Vec<u8>) -> Result<String, String> {
+    if content.contains(&0) {
+        return Err("binary file".to_string());
+    }
+    String::from_utf8(content).map_err(|_| "file is not valid UTF-8".to_string())
 }
 
 #[cfg(unix)]

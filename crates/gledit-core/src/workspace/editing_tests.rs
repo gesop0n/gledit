@@ -71,6 +71,7 @@ pub(super) fn run_with_line_diff(ws: &mut Workspace, diff: &DocumentDiff) {
                     document,
                     path,
                     result: Ok(diff.clone()),
+                    head: None,
                 }),
                 effect => effect.run(),
             };

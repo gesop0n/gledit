@@ -202,8 +202,8 @@ impl GleditAppView {
         };
         let eol_label = self
             .workspace
-            .file()
-            .map(|f| match f.format.line_ending {
+            .file_format()
+            .map(|format| match format.line_ending {
                 LineEnding::Lf => "LF",
                 LineEnding::Crlf => "CRLF",
             })

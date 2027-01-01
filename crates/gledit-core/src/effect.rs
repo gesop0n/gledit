@@ -21,7 +21,9 @@ use crate::file_operation::{self, FileOperation, FileOperationResult, OpenPath};
 use crate::file_walk::{DirectoryListing, FileListing, list_files, read_directory};
 use crate::formatter::FormatterSpec;
 use crate::fuzzy::{Candidates, FuzzyMatcher};
-use crate::git::{DocumentDiff, FileDiff, GitDiffKind, GitStatus};
+use crate::git::{
+    DocumentDiff, DocumentHunk, FileDiff, GitDiffKind, GitStatus, HunkRestoration, HunkRevertError,
+};
 use crate::grep::{GrepOverlay, GrepResult, grep_project};
 use crate::language::{LanguageDefinition, LanguageId};
 use crate::lsp::{LspCommand, LspEvent};
@@ -80,6 +82,8 @@ pub enum TaskSlot {
     GitDiff,
     /// 本文の行差分の取得。
     DocumentDiff(DocumentId),
+    /// ハンクの差し戻しに使う内容の取得。
+    HunkRevert(DocumentId),
     /// 設定ファイルの読み込み。
     LoadConfig,
     /// LSPプロジェクトルートの解決。
@@ -199,6 +203,16 @@ pub enum WorkspaceEffect {
         document: DocumentId,
         root: PathBuf,
         path: PathBuf,
+    },
+    /// `git` で取得した内容から `hunk` の差し戻し（`<Space>hr`）を組み立てて、
+    /// [`WorkspaceEvent::HunkRevertLoaded`] で返す（ADR-0047）。`root` は `path` の親ディレクトリ。
+    /// 行の差分がハンクを持たない場合、`hunk` は `None`。
+    LoadHunkRevert {
+        request: RequestId,
+        document: DocumentId,
+        root: PathBuf,
+        path: PathBuf,
+        hunk: Option<DocumentHunk>,
     },
     /// システムクリップボードへの書き込み。呼び出し側はすぐに実行する。結果のイベントはない。
     WriteClipboard(String),
@@ -378,6 +392,15 @@ pub enum WorkspaceEvent {
         path: PathBuf,
         /// 保存済みの内容と `HEAD` の差分。リポジトリの外では空。
         result: Result<DocumentDiff, String>,
+        /// 差分を取得した時点の `HEAD` のコミット。リポジトリの外やコミットがない場合は `None`。
+        head: Option<String>,
+    },
+    HunkRevertLoaded {
+        request: RequestId,
+        document: DocumentId,
+        /// 内容を取得したファイル。
+        path: PathBuf,
+        result: Result<HunkRestoration, HunkRevertError>,
     },
     FileLoaded {
         request: RequestId,
@@ -429,6 +452,7 @@ impl WorkspaceEffect {
             | Self::LoadGitStatus { request, .. }
             | Self::LoadGitDiff { request, .. }
             | Self::LoadDocumentDiff { request, .. }
+            | Self::LoadHunkRevert { request, .. }
             | Self::ResolveLspRoot { request, .. }
             | Self::ScheduleLspSync { request, .. }
             | Self::ScheduleLspRequestTimeout { request, .. }
@@ -460,6 +484,7 @@ impl WorkspaceEffect {
             Self::LoadGitStatus { .. } => Some(TaskSlot::GitStatus),
             Self::LoadGitDiff { .. } => Some(TaskSlot::GitDiff),
             Self::LoadDocumentDiff { document, .. } => Some(TaskSlot::DocumentDiff(*document)),
+            Self::LoadHunkRevert { document, .. } => Some(TaskSlot::HunkRevert(*document)),
             Self::LoadConfig { .. } => Some(TaskSlot::LoadConfig),
             Self::ResolveLspRoot { document, .. } => Some(TaskSlot::LspRoot(*document)),
             Self::ScheduleLspSync { document, .. } => Some(TaskSlot::LspSync(*document)),
@@ -491,7 +516,8 @@ impl WorkspaceEffect {
             | Self::FormatDocument { .. }
             | Self::LoadGitStatus { .. }
             | Self::LoadGitDiff { .. }
-            | Self::LoadDocumentDiff { .. } => return None,
+            | Self::LoadDocumentDiff { .. }
+            | Self::LoadHunkRevert { .. } => return None,
             Self::ScheduleLspSync { request, document } => {
                 WorkspaceEvent::LspSyncDue { request, document }
             }

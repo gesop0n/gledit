@@ -183,6 +183,7 @@ impl Editor<'_> {
             | EditorCommand::GoToDiagnostic { .. }
             | EditorCommand::GoToHunk { .. }
             | EditorCommand::PreviewHunk
+            | EditorCommand::RevertHunk
             | EditorCommand::ScrollHalfPage { .. }
             | EditorCommand::AlignCursorLine(_)
             | EditorCommand::EnterSearch { .. }

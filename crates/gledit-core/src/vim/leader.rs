@@ -27,9 +27,13 @@ impl VimState {
 
     pub(super) fn handle_leader_hunk_key(&mut self, key: KeyEvent) -> VimOutcome {
         self.pending.clear();
-        if key.modifiers.ctrl || key.modifiers.meta || key.code != KeyCode::Char('p') {
+        if key.modifiers.ctrl || key.modifiers.meta {
             return VimOutcome::Ignored;
         }
-        VimOutcome::Command(EditorCommand::PreviewHunk)
+        match key.code {
+            KeyCode::Char('p') => VimOutcome::Command(EditorCommand::PreviewHunk),
+            KeyCode::Char('r') => VimOutcome::Command(EditorCommand::RevertHunk),
+            _ => VimOutcome::Ignored,
+        }
     }
 }

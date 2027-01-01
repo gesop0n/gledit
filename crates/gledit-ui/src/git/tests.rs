@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gledit_core::{DiffLineKind, DiffRow, DiffRowKind, GitBranch, KeyEvent, Workspace};
+use gledit_core::{
+    ByteOffset, DiffLineKind, DiffRow, DiffRowKind, GitBranch, KeyCode, KeyEvent, VimOutcome,
+    Workspace, WorkspaceEffect,
+};
 
 use super::*;
 
@@ -76,16 +79,24 @@ fn lines(diff: &FileDiff, kind: DiffRowKind) -> Vec<&str> {
 
 /// `Workspace` の要求を、要求がなくなるまで実行して反映する。
 fn settle(ws: &mut Workspace) {
+    settle_with(ws, &CommandEnv::inherit());
+}
+
+/// [`settle`] のうち、ハンクの差し戻しの読み取りだけを `revert_env` で実行する。
+fn settle_with(ws: &mut Workspace, revert_env: &CommandEnv) {
     loop {
         let effects = ws.take_effects();
         if effects.is_empty() {
             break;
         }
-        for event in effects
-            .into_iter()
-            .filter_map(|effect| crate::effects::run_effect(effect, &CommandEnv::inherit()))
-        {
-            ws.handle_event(event);
+        for effect in effects {
+            let env = match effect {
+                WorkspaceEffect::LoadHunkRevert { .. } => revert_env.clone(),
+                _ => CommandEnv::inherit(),
+            };
+            if let Some(event) = crate::effects::run_effect(effect, &env) {
+                ws.handle_event(event);
+            }
         }
     }
 }
@@ -354,9 +365,8 @@ fn a_diff_that_is_cut_off_or_too_long_is_omitted() {
     // 上限を小さくして、途中で切れた出力を作る。
     let env = CommandEnv::inherit();
     let limited = Git {
-        env: &env,
-        program: "git",
         limit: 1024,
+        ..Git::new(&env, "git")
     };
 
     let marked_lines = |path: &Path| {
@@ -378,4 +388,348 @@ fn a_diff_that_is_cut_off_or_too_long_is_omitted() {
             omitted
         );
     }
+}
+
+/// [`settle`] しながら1キーずつ入力する。`\n` はEnter、`\x1b` はEsc。
+fn press(ws: &mut Workspace, keys: &str) {
+    for ch in keys.chars() {
+        let key = match ch {
+            '\n' => KeyEvent::enter(),
+            '\x1b' => KeyEvent::escape(),
+            _ => KeyEvent::new(KeyCode::Char(ch), Default::default()),
+        };
+        if ws.handle_key(key) == VimOutcome::ExpectTextInput {
+            ws.commit_text_input(&ch.to_string());
+        }
+        settle(ws);
+    }
+}
+
+fn open(path: &Path) -> Workspace {
+    let mut ws = Workspace::new();
+    ws.open_path(path, None, None);
+    settle(&mut ws);
+    ws
+}
+
+/// 利用者とシステムの設定が改行コードの変換を有効にしていても、テストの結果が変わらないように
+/// したリポジトリ。
+fn repository_with_autocrlf(autocrlf: &str) -> Option<TempDir> {
+    let dir = repository()?;
+    git(&dir, &["config", "core.autocrlf", autocrlf]);
+    Some(dir)
+}
+
+#[test]
+fn a_reverted_hunk_saves_the_same_bytes_as_head() {
+    struct Case {
+        autocrlf: &'static str,
+        /// コミットする内容。
+        committed: &'static str,
+        saved: &'static str,
+        goto: &'static str,
+        /// 差し戻して保存した内容。
+        written: &'static str,
+    }
+    let cases = [
+        Case {
+            autocrlf: "false",
+            committed: "one\r\ntwo\r\nthree\r\n",
+            saved: "one\r\nTWO\r\nthree\r\n",
+            goto: "2G",
+            written: "one\r\ntwo\r\nthree\r\n",
+        },
+        Case {
+            autocrlf: "false",
+            committed: "one\ntwo\nthree",
+            saved: "one\n",
+            goto: "",
+            written: "one\ntwo\nthree",
+        },
+        Case {
+            autocrlf: "false",
+            committed: "one\r\ntwo",
+            saved: "one\r\ntwo\r\n",
+            goto: "2G",
+            written: "one\r\ntwo",
+        },
+        // `HEAD` のblobはLFで、作業ツリーはCRLF。
+        Case {
+            autocrlf: "true",
+            committed: "one\ntwo\nthree\n",
+            saved: "one\r\nTWO\r\nthree\r\n",
+            goto: "2G",
+            written: "one\r\ntwo\r\nthree\r\n",
+        },
+    ];
+
+    for case in cases {
+        let Some(dir) = repository_with_autocrlf(case.autocrlf) else {
+            return;
+        };
+        let path = dir.write("sub/a.txt", case.committed);
+        commit(&dir);
+        dir.write("sub/a.txt", case.saved);
+        let index = fs::read(dir.0.join(".git/index")).unwrap();
+        let mut ws = open(&path);
+
+        press(&mut ws, &format!("{} hr", case.goto));
+
+        assert_eq!(
+            ws.status_message(),
+            Some("Reverted hunk (not saved; u to undo)"),
+            "{:?}",
+            case.committed
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), case.saved);
+        press(&mut ws, ":w\n");
+        assert_eq!(fs::read_to_string(&path).unwrap(), case.written);
+        assert_eq!(fs::read(dir.0.join(".git/index")).unwrap(), index);
+    }
+}
+
+#[test]
+fn a_hunk_of_a_renamed_file_is_restored_from_the_old_path() {
+    let Some(dir) = repository_with_autocrlf("false") else {
+        return;
+    };
+    dir.write("old.txt", TEN_LINES);
+    commit(&dir);
+    git(&dir, &["mv", "old.txt", "new.txt"]);
+    let path = dir.write("new.txt", &TEN_LINES.replace("2\n", "two\n"));
+    let mut ws = open(&path);
+
+    press(&mut ws, "3G hr:w\n");
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), TEN_LINES);
+}
+
+#[test]
+fn a_commit_made_after_the_diff_was_loaded_cancels_the_first_revert() {
+    let Some(dir) = repository_with_autocrlf("false") else {
+        return;
+    };
+    let path = dir.write("a.txt", "one\n");
+    commit(&dir);
+    dir.write("a.txt", "ONE\n");
+    let mut ws = open(&path);
+    dir.write("b.txt", "b\n");
+    git(&dir, &["add", "b.txt"]);
+    git(&dir, &["commit", "-q", "-m", "b"]);
+
+    press(&mut ws, " hr");
+    assert_eq!(
+        ws.status_message(),
+        Some("Hunk revert canceled: HEAD changed")
+    );
+
+    press(&mut ws, " hr:w\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "one\n");
+}
+
+fn text(ws: &Workspace) -> String {
+    let buffer = ws.document().buffer();
+    buffer.slice_to_string(ByteOffset::ZERO..buffer.byte_len())
+}
+
+/// `path` を開いてカーソル行の差し戻しを要求し、`reason` を表示して本文とファイルを変えないことを
+/// 確かめる。
+#[track_caller]
+fn assert_not_reverted(path: &Path, reason: &str) {
+    let content = fs::read_to_string(path).unwrap();
+    let mut ws = open(path);
+    let before = text(&ws);
+
+    press(&mut ws, " hr");
+
+    let message = format!("Cannot revert hunk: {reason}");
+    assert_eq!(ws.status_message(), Some(message.as_str()));
+    assert_eq!(text(&ws), before, "{reason}");
+    assert!(!ws.document().is_dirty(), "{reason}");
+    assert_eq!(fs::read_to_string(path).unwrap(), content, "{reason}");
+}
+
+#[test]
+fn files_without_a_text_version_in_head_are_not_reverted() {
+    let Some(dir) = repository_with_autocrlf("false") else {
+        return;
+    };
+    let staged = dir.write("staged.txt", "a\n");
+    git(&dir, &["add", "staged.txt"]);
+    assert_not_reverted(&staged, "no commit yet");
+
+    let binary = dir.write("binary.txt", "a\0\n");
+    let latin1 = dir.0.join("latin1.txt");
+    fs::write(&latin1, b"caf\xe9\n").unwrap();
+    dir.write(".gitignore", "ignored.txt\n");
+    commit(&dir);
+    dir.write("binary.txt", "a\n");
+    dir.write("latin1.txt", "cafe\n");
+    let untracked = dir.write("untracked.txt", "a\n");
+    let ignored = dir.write("ignored.txt", "a\n");
+    let added = dir.write("added.txt", "unlike any other file\n");
+    git(&dir, &["add", "added.txt"]);
+    let outside = TempDir::new();
+    let loose = outside.write("a.txt", "a\n");
+
+    assert_not_reverted(&untracked, "untracked file");
+    assert_not_reverted(&ignored, "untracked file");
+    assert_not_reverted(&added, "file is not in HEAD");
+    assert_not_reverted(&binary, "binary file");
+    assert_not_reverted(&latin1, "file is not valid UTF-8");
+    assert_not_reverted(&loose, "not in a git repository");
+}
+
+/// `HEAD` の内容を書き出すコマンドが実行されると `marker` を作るフィルタ `marker` を、
+/// リポジトリに設定する。`clean` は行差分の取得でも実行されるため、何も作らない。
+fn configure_filter(dir: &TempDir, marker: &Path) {
+    let smudge = format!("touch '{}'; cat", marker.display());
+    git(dir, &["config", "filter.marker.clean", "cat"]);
+    git(dir, &["config", "filter.marker.smudge", &smudge]);
+    git(dir, &["config", "filter.marker.required", "true"]);
+}
+
+#[test]
+fn a_file_with_a_git_filter_is_not_reverted_and_the_filter_is_not_run_on_head() {
+    let Some(dir) = repository_with_autocrlf("false") else {
+        return;
+    };
+    let outside = TempDir::new();
+    let marker = outside.0.join("ran");
+    configure_filter(&dir, &marker);
+    dir.write(".gitattributes", "*.txt filter=marker\n");
+    let path = dir.write("a.txt", "one\n");
+    commit(&dir);
+    dir.write("a.txt", "ONE\n");
+    let mut ws = open(&path);
+
+    press(&mut ws, " hr");
+
+    assert_eq!(
+        ws.status_message(),
+        Some("Cannot revert hunk: the file uses a git filter")
+    );
+    assert!(!ws.document().is_dirty());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "ONE\n");
+    assert!(!marker.exists());
+}
+
+/// 差し戻しを要求し、`env` で読み取った結果を反映する。
+fn revert_with(ws: &mut Workspace, env: &CommandEnv) {
+    press(ws, " h");
+    ws.handle_key(KeyEvent::new(KeyCode::Char('r'), Default::default()));
+    settle_with(ws, env);
+}
+
+/// `condition` を満たす引数の `git` を実行する直前に `script` を実行する環境。読み取りの途中で、
+/// 別のプロセスがリポジトリを変更した状況を作る。`condition` は引数の `$arg` を調べるシェルの
+/// 条件で、`script` は本来の `git` を `"$git"` で実行する。
+fn interrupted_env(dir: &TempDir, condition: &str, script: &str) -> CommandEnv {
+    let found = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap();
+    let git = String::from_utf8(found.stdout).unwrap();
+    let body = format!(
+        "#!/bin/sh\ngit='{}'\nfor arg; do\n  if {condition}; then\n    {script}\n  fi\ndone\n\
+         exec \"$git\" \"$@\"\n",
+        git.trim()
+    );
+    // このプロセスが書き込み用に開くと、並行するテストの `fork` が引き継いで実行に失敗する場合が
+    // あるため、別のプロセスで書く。
+    let status = Command::new("sh")
+        .args(["-c", "printf '%s' \"$1\" > \"$2\" && chmod +x \"$2\"", "sh"])
+        .arg(body)
+        .arg(dir.0.join("git"))
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let directories = std::iter::once(dir.0.clone()).chain(std::env::split_paths(&inherited));
+    let path = std::env::join_paths(directories).unwrap();
+    CommandEnv::new(BTreeMap::from([("PATH".into(), path)]))
+}
+
+#[test]
+fn changes_made_while_the_contents_are_read_cancel_the_revert() {
+    let Some(dir) = repository_with_autocrlf("false") else {
+        return;
+    };
+    let path = dir.write("a.txt", "one\n");
+    commit(&dir);
+    let scripts = TempDir::new();
+    let seen = scripts.0.join("seen");
+    let commit = format!(
+        "\"$git\" -C '{}' -c user.name=gle -c user.email=gle@example.com \
+         -c commit.gpgsign=false commit -q --allow-empty -m moved",
+        dir.0.display()
+    );
+    // `diff` は、保存済みのファイルを読んだ後に実行する。
+    let at_diff = "[ \"$arg\" = diff ]";
+    let at_head = "[ \"$arg\" = 'HEAD^{commit}' ]";
+    // `HEAD` の2回目の参照は、すべての内容を読んだ後の確認。
+    let after_first = format!(
+        "if [ -e '{seen}' ]; then {commit}; fi; : > '{seen}'",
+        seen = seen.display()
+    );
+    let rewrite = format!("printf 'two\\n' > '{}'", path.display());
+
+    for (condition, script, reason) in [
+        (at_diff, &rewrite, "the file changed while reading"),
+        (at_diff, &commit, "HEAD changed while reading"),
+        (at_head, &after_first, "HEAD changed while reading"),
+    ] {
+        dir.write("a.txt", "ONE\n");
+        let mut ws = open(&path);
+
+        revert_with(&mut ws, &interrupted_env(&scripts, condition, script));
+
+        let message = format!("Hunk revert canceled: {reason}");
+        assert_eq!(ws.status_message(), Some(message.as_str()), "{script}");
+        assert_eq!(text(&ws), "ONE", "{script}");
+        assert!(!ws.document().is_dirty(), "{script}");
+    }
+}
+
+#[test]
+fn a_filter_enabled_after_the_attribute_check_is_not_run() {
+    let Some(dir) = repository_with_autocrlf("false") else {
+        return;
+    };
+    let path = dir.write("a.txt", "one\n");
+    commit(&dir);
+    dir.write("a.txt", "ONE\n");
+    let scripts = TempDir::new();
+    let marker = scripts.0.join("ran");
+    configure_filter(&dir, &marker);
+    let mut ws = open(&path);
+    let enable = format!(
+        "printf '*.txt filter=marker\\n' > '{}/.gitattributes'",
+        dir.0.display()
+    );
+
+    revert_with(
+        &mut ws,
+        &interrupted_env(&scripts, "[ \"$arg\" = cat-file ]", &enable),
+    );
+
+    assert_eq!(text(&ws), "one");
+    assert!(dir.0.join(".gitattributes").exists());
+    assert!(!marker.exists());
+}
+
+#[test]
+fn a_final_newline_added_by_saving_is_reverted() {
+    let Some(dir) = repository_with_autocrlf("false") else {
+        return;
+    };
+    let path = dir.write("a.txt", "a");
+    commit(&dir);
+    let mut ws = open(&path);
+    press(&mut ws, "A\n\x1b:w\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a\n");
+
+    press(&mut ws, "gg hr:w\n");
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a");
 }

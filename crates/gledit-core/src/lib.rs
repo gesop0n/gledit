@@ -39,6 +39,8 @@ pub mod workspace;
 
 use std::collections::BTreeMap;
 
+use history::FormatChange;
+
 pub use buffer::{TextBuffer, TextSnapshot};
 pub use cli::{LaunchTarget, parse_launch_args};
 pub use composition::Composition;
@@ -66,8 +68,9 @@ pub use formatter::{FormatterSpec, formatter_input};
 pub use fuzzy::Candidates;
 pub use git::{
     DIFF_LINE_LIMIT, DiffRow, DiffRowKind, DocumentDiff, DocumentHunk, FileDiff, GitBranch,
-    GitDiffKind, GitStatus, GitStatusEntry, HunkKind, HunkTarget, new_file_diff,
-    new_file_document_diff, parse_document_diff, parse_git_status, parse_unified_diff,
+    GitDiffKind, GitStatus, GitStatusEntry, HunkKind, HunkRestoration, HunkRevertError, HunkTarget,
+    new_file_diff, new_file_document_diff, parse_document_diff, parse_git_status,
+    parse_unified_diff,
 };
 pub use grep::{GREP_HIT_LIMIT, GrepHit, GrepOverlay, GrepResult};
 pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};
@@ -160,6 +163,8 @@ pub struct Document {
     lsp_changes: Option<lsp::PendingLspChanges>,
     /// 言語サーバーから届いた最新の診断（ADR-0025）。
     diagnostics: Option<DocumentDiagnostics>,
+    /// ハンクの差し戻しで変わった、保存に使うファイルの形式（ADR-0047）。
+    format_override: Option<FileFormat>,
 }
 
 impl Document {
@@ -183,6 +188,7 @@ impl Document {
             track_splices: false,
             lsp_changes: None,
             diagnostics: None,
+            format_override: None,
         }
     }
 
@@ -250,6 +256,13 @@ impl Document {
         self.history.commit_transaction(selection_after)
     }
 
+    /// ハンクの差し戻しで変わった、保存に使うファイルの形式（ADR-0047）。末尾改行の有無と
+    /// 改行コードは本文に含まれないため、本文の編集と一緒にUndoとRedoで戻る。読み込んだ
+    /// ファイルの形式のままなら `None`。
+    pub(crate) fn format_override(&self) -> Option<FileFormat> {
+        self.format_override
+    }
+
     /// Replaces the whole content with text read from disk, discarding the history.
     ///
     /// The revision keeps increasing so that results computed for the old content stay stale.
@@ -265,6 +278,7 @@ impl Document {
         // 読み込み直した本文では、ビューの位置を行と列で戻す。
         self.splices.clear();
         self.diagnostics = None;
+        self.format_override = None;
         if let Some(changes) = &mut self.lsp_changes {
             changes.replace_all();
         }
@@ -513,8 +527,49 @@ impl Document {
         applied_edits
     }
 
+    /// ハンクの差し戻し（ADR-0047）を1回のUndo単位で適用する。`format` は、保存に使う形式が
+    /// 変わる場合の変更。カーソルは、置き換えた後の本文から `selection_after` で決める。
+    /// 本文も形式も変わらない場合は、何も記録せず `None` を返す。
+    pub(crate) fn apply_restoration(
+        &mut self,
+        edit: TextEdit,
+        format: Option<FormatChange>,
+        selection_before: Selection,
+        selection_after: impl FnOnce(&TextBuffer) -> Selection,
+    ) -> Option<Selection> {
+        self.begin_transaction(selection_before);
+        self.apply_edits([edit], selection_before, selection_before);
+        if let Some(change) = format {
+            self.change_format(change);
+        }
+        let selection = selection_after(&self.buffer);
+        self.commit_transaction(selection).then_some(selection)
+    }
+
+    /// 開いているトランザクションで、保存に使う形式を変更する。
+    fn change_format(&mut self, change: FormatChange) {
+        self.line_diff.rebase_before_edit(&self.history);
+        self.anchors
+            .rebase_before_edit(&self.history, self.saved_node);
+        self.history.record_format_change(change);
+        self.restore_format(change.after);
+        // 本文が変わらない場合も、保存する内容が変わったことをバージョンで区別する。
+        self.revision = self.revision.next();
+    }
+
+    fn restore_format(&mut self, format: Option<FileFormat>) {
+        self.format_override = format;
+        // 末尾の改行は編集の範囲で表せないため、言語サーバーへは全文を送り直す。
+        if let Some(changes) = &mut self.lsp_changes {
+            changes.replace_all();
+        }
+    }
+
     pub fn undo(&mut self) -> Option<UndoRedoOutcome> {
         let entry = self.history.pop_undo()?;
+        if let Some(change) = entry.format {
+            self.restore_format(change.before);
+        }
         let mut applied_edits = Vec::with_capacity(entry.edits.len());
         for edit in entry.edits.iter().rev() {
             let inverse = edit.inverse_edit();
@@ -535,6 +590,9 @@ impl Document {
 
     pub fn redo(&mut self) -> Option<UndoRedoOutcome> {
         let entry = self.history.pop_redo()?;
+        if let Some(change) = entry.format {
+            self.restore_format(change.after);
+        }
         let mut applied_edits = Vec::with_capacity(entry.edits.len());
         for edit in &entry.edits {
             let forward = edit.forward_edit();
