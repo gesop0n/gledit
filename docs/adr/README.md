@@ -47,3 +47,5 @@ Gleditの設計判断を記録するディレクトリである。
 | [0032](./0032-readonly-popup-and-lsp-hover.md) | 本文フォーカス維持の読み取り専用ポップアップとLSPホバー表示（K）を採用する | 採用 | 2027-01-01 |
 | [0033](./0033-file-tree-git-status-and-focus-refresh.md) | ファイルツリーのGit状態表示とフォーカス復帰時の自動リフレッシュを採用する | 採用 | 2027-01-01 |
 | [0034](./0034-open-buffer-diagnostics-picker.md) | 開いている全文書の診断一覧ピッカー（<Space>d）を採用する | 採用 | 2027-01-01 |
+| [0035](./0035-document-hunks-and-gutter-diff.md) | 本文ハンク情報の共通抽出・保持と編集追従を採用する | 採用 | 2027-01-01 |
+| [0036](./0036-literal-substitute-parser-and-matcher.md) | 固定文字列置換（:s / :%s）の構文解析と非同期全件照合エンジンを採用する | 採用 | 2027-01-01 |
