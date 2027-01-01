@@ -12,8 +12,9 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 
+use crate::tab_bar::disk_flag;
 use crate::theme::Theme;
-use crate::{COMMAND_FONT_SIZE_PX, GleditAppView, InputField, disk_flag, input_line_element};
+use crate::{COMMAND_FONT_SIZE_PX, GleditAppView, InputField, input_line_element};
 
 const PANEL_WIDTH_PX: f32 = 640.0;
 const PANEL_BORDER_PX: f32 = 1.0;
