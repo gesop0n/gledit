@@ -20,6 +20,7 @@ mod open_request;
 mod pane_layout;
 mod picker;
 mod popup;
+mod scroll_thumb;
 mod status_bar;
 mod tab_bar;
 mod theme;
@@ -877,6 +878,10 @@ impl Render for GleditAppView {
             self.layout.file_tree_bounds = None;
         }
         let git_view_open = self.workspace.git_view().is_some();
+        if !git_view_open {
+            // 開き直した位置を、閉じる前の位置からのスクロールとして扱わない。
+            self.git_layout.forget_scroll();
+        }
         let status_bar = self.status_bar(window, cx.entity());
         self.layout.popup_bounds = None;
         // 本文を表示している間は、ペインごとのタブ一覧を本文の要素が描画する。

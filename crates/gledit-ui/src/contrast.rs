@@ -1,4 +1,5 @@
-//! Gitの状態を表す文字の色を、背景に対して読める明暗差にする（ADR-0040）。
+//! 色の明暗差（WCAG 2.x）と、Gitの状態を表す文字の色を背景に対して読める明暗差にする調整
+//! （ADR-0040）。
 
 use gledit_core::{ThemeColor, ThemeConfig};
 use gpui::{Rgba, rgba};
@@ -6,7 +7,7 @@ use gpui::{Rgba, rgba};
 use crate::theme::Theme;
 
 /// 本文の大きさの文字が読める明暗差（WCAG 2.x のレベルAA）。
-const MIN_CONTRAST: f32 = 4.5;
+pub const MIN_CONTRAST: f32 = 4.5;
 
 /// 背景の重なり。下から順に並べる。
 type Surface = &'static [ThemeColor];
@@ -70,7 +71,7 @@ pub fn status_text(
 }
 
 /// 不透明な2色の明暗差の比（WCAG 2.x）。
-fn contrast(a: Rgba, b: Rgba) -> f32 {
+pub fn contrast(a: Rgba, b: Rgba) -> f32 {
     let luminance = |color: Rgba| {
         let linear = |channel: f32| {
             if channel <= 0.04045 {

@@ -20,6 +20,7 @@ use crate::git_view::{HEADER_HEIGHT_PX, accent_color, printable, shape_chrome};
 use crate::icons::{IconPack, PlacedIcon};
 use crate::layout::EditorLayout;
 use crate::motion::Reveal;
+use crate::scroll_thumb::{ScrollThumb, ShownLines, Thumb};
 use crate::theme::{Theme, tokens};
 
 /// サイドバーの、フレームをまたいで持つ描画の状態。
@@ -32,6 +33,8 @@ pub struct Sidebar {
     window_size: Option<Size<Pixels>>,
     /// このフレームの本文の幅の変化が、開閉のモーションだけによる。
     moves_editor: bool,
+    /// 一覧のスクロール位置のサム。内容は、一覧の起点の名前で区別する。
+    thumb: ScrollThumb<String>,
 }
 
 impl Sidebar {
@@ -56,6 +59,8 @@ impl Sidebar {
         if let Some(width) = open_width {
             return Some(scaled(width, amount));
         }
+        // 開き直した位置を、閉じる前の位置からのスクロールとして扱わない。
+        self.thumb = ScrollThumb::default();
         if amount <= 0.0 {
             self.last = None;
         }
@@ -105,7 +110,8 @@ pub struct TreePrepaint {
 
 impl Element for FileTreeElement {
     type RequestLayoutState = ();
-    type PrepaintState = Option<Rc<TreePrepaint>>;
+    /// 一覧の描画内容と、その上に重ねるサム。
+    type PrepaintState = Option<(Rc<TreePrepaint>, Option<Thumb>)>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -145,7 +151,7 @@ impl Element for FileTreeElement {
                 .sidebar
                 .last
                 .as_ref()
-                .map(|(_, content)| content.clone());
+                .map(|(_, content)| (content.clone(), None));
         };
         let list_height = (f32::from(bounds.size.height) - HEADER_HEIGHT_PX).max(0.0);
         let capacity = view.layout.visible_line_capacity(px(list_height));
@@ -167,10 +173,20 @@ impl Element for FileTreeElement {
         let full = Bounds::new(bounds.origin, size(px(width), bounds.size.height));
         painter.paint_tree(full, &tree, capacity);
         let content = Rc::new(painter.prepaint);
-        self.view.update(cx, |view, _| {
+        let lines = ShownLines {
+            top: tree.scroll_top,
+            visible: capacity,
+            total: tree.rows.len(),
+        };
+        let header = tree.header;
+        let color = view.theme.color(ThemeColor::ScrollbarThumb);
+        let thumb = self.view.update(cx, |view, cx| {
             view.sidebar.last = Some((width, content.clone()));
+            view.sidebar
+                .thumb
+                .frame(header, lines, content.list_area, color, cx)
         });
-        Some(content)
+        Some((content, thumb))
     }
 
     fn paint(
@@ -183,7 +199,7 @@ impl Element for FileTreeElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let Some(content) = prepaint.take() else {
+        let Some((content, thumb)) = prepaint.take() else {
             return;
         };
         let view = self.view.read(cx);
@@ -209,6 +225,9 @@ impl Element for FileTreeElement {
                 }
                 for (origin, glyphs) in &content.rows {
                     paint_text(glyphs, *origin, line_height, window, cx);
+                }
+                if let Some(thumb) = thumb {
+                    thumb.paint(window);
                 }
             });
             // 区切り線は、内容の幅ではなく、表示している右端に引く。

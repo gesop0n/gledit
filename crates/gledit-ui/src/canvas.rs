@@ -8,7 +8,7 @@ use gledit_core::{
     VisibleLine,
 };
 use gpui::{
-    AnyElement, App, AvailableSpace, BorderStyle, Bounds, ContentMask, Element, ElementId,
+    AnyElement, App, AvailableSpace, BorderStyle, Bounds, ContentMask, Context, Element, ElementId,
     ElementInputHandler, Entity, GlobalElementId, Hsla, IntoElement, LayoutId, PaintQuad, Pixels,
     Point, Rgba, ShapedLine, SharedString, Style, Styled, TextRun, UnderlineStyle, Window, fill,
     outline, point, px, size, underline_y_offset,
@@ -21,6 +21,7 @@ use crate::layout::{
 };
 use crate::pane_layout::{PaneFrame, TAB_BAR_HEIGHT_PX, below_tab_bar, pane_frames};
 use crate::popup::PopupPrepaint;
+use crate::scroll_thumb::{ShownLines, Thumb};
 use crate::theme::Theme;
 use crate::theme::tokens::ACCENT_WIDTH_PX;
 
@@ -45,6 +46,8 @@ struct PanePrepaint {
     glyphs: Vec<(Point<Pixels>, ShapedLine)>,
     underlines: Vec<(Point<Pixels>, Pixels, UnderlineStyle)>,
     cursor: Option<PaintQuad>,
+    /// スクロール位置のサム。本文の上に重ねる。
+    thumb: Option<Thumb>,
     tab_bar: Option<AnyElement>,
     /// アクティブペインを示す線。分割していない場合は引かない。
     accent: Option<Bounds<Pixels>>,
@@ -122,6 +125,7 @@ impl GleditAppView {
             glyphs: Vec::new(),
             underlines: Vec::new(),
             cursor: None,
+            thumb: None,
             tab_bar,
             accent,
         };
@@ -163,6 +167,27 @@ impl GleditAppView {
             });
         }
         Some(prepaint)
+    }
+
+    /// `area` のペインの右端に描くサム。
+    fn pane_thumb(&mut self, area: &PaneArea, cx: &mut Context<Self>) -> Option<Thumb> {
+        let view_id = self.workspace.pane_active_view(area.pane)?;
+        let view = self.workspace.view_by_id(view_id)?;
+        let document = self.workspace.document_by_id(view.document_id())?;
+        let total = document.buffer().line_count();
+        let lines = ShownLines {
+            top: view.scroll_top_line().min(total.saturating_sub(1)),
+            visible: self.layout.visible_line_capacity(area.viewport.size.height),
+            total,
+        };
+        let color = self.theme.color(ThemeColor::ScrollbarThumb);
+        self.layout.pane_thumbs.entry(area.pane).or_default().frame(
+            view_id,
+            lines,
+            area.viewport,
+            color,
+            cx,
+        )
     }
 }
 
@@ -231,6 +256,11 @@ impl Element for EditorCanvasElement {
                 tab_bar.prepaint_as_root(pane.area.bounds.origin, available, window, cx);
             }
         }
+        self.view.update(cx, |view, cx| {
+            for pane in &mut panes {
+                pane.thumb = view.pane_thumb(&pane.area, cx);
+            }
+        });
         let view = self.view.read(cx);
         let popup = panes
             .iter()
@@ -310,6 +340,9 @@ impl Element for EditorCanvasElement {
                         window.paint_quad(cursor);
                     }
                 });
+                if let Some(thumb) = pane.thumb.take() {
+                    thumb.paint(window);
+                }
 
                 if let Some(tab_bar) = &mut pane.tab_bar {
                     tab_bar.paint(window, cx);

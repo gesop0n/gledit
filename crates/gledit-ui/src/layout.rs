@@ -1,11 +1,12 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use gledit_core::{DisplayLine, EditorConfig, Focus, PaneId, Workspace};
+use gledit_core::{DisplayLine, EditorConfig, Focus, PaneId, ViewId, Workspace};
 use gpui::{Bounds, Font, Pixels, Point, ShapedLine, SharedString, point, px};
 
 use crate::pane_layout::pane_at;
 use crate::popup::PopupMotion;
+use crate::scroll_thumb::ScrollThumb;
 
 pub const TEXT_PADDING_LEFT_PX: f32 = 12.0;
 /// ガターの左端にある、差分マーカーを描く帯の幅。
@@ -90,6 +91,8 @@ pub struct EditorLayout {
     pending_scroll: HashMap<Option<PaneId>, PendingScroll>,
     /// サイドバーの、1行に満たない縦のスクロール量。
     pending_tree_y: f32,
+    /// 本文のスクロール位置のサム。
+    pub(crate) pane_thumbs: HashMap<PaneId, ScrollThumb<ViewId>>,
 }
 
 #[derive(Default)]
@@ -133,6 +136,7 @@ impl Default for EditorLayout {
             cell_width: DEFAULT_CELL_WIDTH_PX,
             pending_scroll: HashMap::new(),
             pending_tree_y: 0.0,
+            pane_thumbs: HashMap::new(),
         }
     }
 }
@@ -194,11 +198,13 @@ impl EditorLayout {
         true
     }
 
-    /// 描画したペインを記録し、閉じたペインにためたスクロール量を捨てる。
+    /// 描画したペインを記録し、閉じたペインにためたスクロール量とサムの状態を捨てる。
     pub fn set_panes(&mut self, panes: Vec<PaneArea>) {
         self.pending_scroll.retain(|target, _| {
             target.is_none_or(|pane| panes.iter().any(|area| area.pane == pane))
         });
+        self.pane_thumbs
+            .retain(|&pane, _| panes.iter().any(|area| area.pane == pane));
         self.panes = panes;
     }
 

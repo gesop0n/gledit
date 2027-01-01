@@ -1,6 +1,7 @@
 //! Gitの変更一覧と差分の、2ペインの描画（ADR-0016、ADR-0042）。
 
 use std::ops::Range;
+use std::path::PathBuf;
 
 use gledit_core::{
     DiffLineKind, DiffRow, DiffRowKind, DisplayLine, FILE_TREE_ICON_GAP, FILE_TREE_ICON_SIZE,
@@ -18,6 +19,7 @@ use crate::contrast::{HEADER_SURFACES, ROW_SURFACES, status_text};
 use crate::icons::{IconPack, PlacedIcon};
 use crate::layout::{self, DIFF_STRIP_WIDTH_PX, EditorLayout};
 use crate::pane_layout::TAB_BAR_HEIGHT_PX;
+use crate::scroll_thumb::{ScrollThumb, ShownLines, Thumb};
 use crate::theme::{Theme, tokens};
 use crate::tree_view::fit_framed;
 use crate::{COMMAND_FONT_SIZE_PX, GleditAppView, plain_run};
@@ -80,9 +82,18 @@ pub struct GitViewLayout {
     followed: Option<(usize, usize)>,
     /// 一覧と差分の境界のx座標。
     pub(crate) divider_x: Pixels,
+    list_thumb: ScrollThumb<()>,
+    /// 差分のサム。内容は、表示しているファイルと未追跡かどうかで区別する。
+    diff_thumb: ScrollThumb<Option<(PathBuf, bool)>>,
 }
 
 impl GitViewLayout {
+    /// サムを消し、次に記録する位置をスクロールとして扱わない。
+    pub(crate) fn forget_scroll(&mut self) {
+        self.list_thumb = ScrollThumb::default();
+        self.diff_thumb = ScrollThumb::default();
+    }
+
     /// 一覧の先頭の行を決める。ホイールで動かした位置は、選択が変わるまで保つ。
     fn scroll_list(&mut self, selected: usize, rows: usize, total: usize) -> usize {
         if self.followed != Some((selected, rows)) {
@@ -146,6 +157,8 @@ pub struct GitPrepaint {
     /// 差分の本文の領域。横スクロールした本文が行番号に重ならないように切り抜く。
     text_area: Bounds<Pixels>,
     text_glyphs: Vec<(Point<Pixels>, ShapedLine)>,
+    /// 一覧と差分のスクロール位置のサム。文字の上に重ねる。
+    thumbs: [Option<Thumb>; 2],
     divider_x: Pixels,
     diff_rows: usize,
     diff_columns: usize,
@@ -233,7 +246,40 @@ impl Element for GitViewElement {
         );
         painter.list(list, &state, list_top, list_rows);
         painter.diff(diff, &state, list_rows);
-        painter.prepaint
+        let mut prepaint = painter.prepaint;
+        let list_lines = ShownLines {
+            top: list_top,
+            visible: list_rows,
+            total: state.entries.len(),
+        };
+        let diff_lines = ShownLines {
+            top: state.scroll_top,
+            visible: list_rows,
+            total: diff_rows(&state).len(),
+        };
+        let shown = state
+            .selected
+            .and_then(|index| state.entries.get(index))
+            .map(|entry| (entry.path.clone(), entry.is_untracked()));
+        let color = view.theme.color(ThemeColor::ScrollbarThumb);
+        let below_header = |pane: Bounds<Pixels>| {
+            Bounds::from_corners(
+                point(pane.left(), pane.top() + px(HEADER_HEIGHT_PX)),
+                pane.bottom_right(),
+            )
+        };
+        self.view.update(cx, |view, cx| {
+            let thumbs = &mut view.git_layout;
+            prepaint.thumbs = [
+                thumbs
+                    .list_thumb
+                    .frame((), list_lines, below_header(list), color, cx),
+                thumbs
+                    .diff_thumb
+                    .frame(shown, diff_lines, below_header(diff), color, cx),
+            ];
+        });
+        prepaint
     }
 
     fn paint(
@@ -276,6 +322,9 @@ impl Element for GitViewElement {
                 paint_text(glyphs, *origin, line_height, window, cx);
             }
         });
+        for thumb in prepaint.thumbs.iter_mut().filter_map(Option::take) {
+            thumb.paint(window);
+        }
 
         let (divider_x, rows, columns) = (
             prepaint.divider_x,

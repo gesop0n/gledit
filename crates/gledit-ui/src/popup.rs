@@ -9,11 +9,13 @@ use gledit_core::{
 use gpui::{
     App, BorderStyle, Bounds, BoxShadow, ContentMask, Corners, Font, FontWeight, Hsla,
     Interactivity, PaintQuad, Pixels, Point, Rgba, ShapedLine, SharedString, Size, TextRun, Window,
-    ease_out_quint, fill, point, px, quad, size,
+    fill, point, px, quad, size,
 };
 
 use crate::GleditAppView;
 use crate::canvas::{LinePainter, paint_text};
+use crate::contrast::{MIN_CONTRAST, contrast};
+use crate::motion;
 use crate::pane_layout::below_tab_bar;
 use crate::theme::{Theme, tokens};
 
@@ -32,8 +34,6 @@ const BADGE_INSET_Y_PX: f32 = 2.0;
 /// 注意書きを見出しと同じ行に置くために、文字のほかに見込む表示列数。
 const BADGE_EXTRA_COLUMNS: usize = 3;
 const FADE_OUT: Duration = Duration::from_millis(150);
-/// 本文の大きさの文字が読める明暗差（WCAG 2.x のレベルAA）。
-const MIN_CONTRAST: f32 = 4.5;
 
 /// 大きさ `popup` のポップアップを `area` の中に置く。`anchor` の直下を既定にし、下に収まらなければ
 /// 直上に置く。どちらにも収まらなければ広い側へ寄せる。左端は `anchor` にそろえ、`area` の右端を
@@ -196,30 +196,13 @@ impl PopupMotion {
     ) -> Option<(&PopupScene, f32)> {
         let resized = self.last.as_ref()?.editor.size != editor.size;
         let closed_at = *self.closed_at.get_or_insert(now);
-        let progress =
-            now.saturating_duration_since(closed_at).as_secs_f32() / FADE_OUT.as_secs_f32();
-        if resized || progress >= 1.0 || !animates() {
+        let elapsed = now.saturating_duration_since(closed_at);
+        if resized || elapsed >= FADE_OUT || !animates() {
             self.last = None;
         }
-        let opacity = 1.0 - ease_out_quint()(progress);
+        let opacity = 1.0 - motion::ease_out(elapsed, FADE_OUT);
         self.last.as_ref().map(|scene| (scene, opacity))
     }
-}
-
-/// フェードアウトするかどうか。E2Eは、撮影する画像が時刻で変わらないように、常に即時にする。
-fn animates() -> bool {
-    !cfg!(feature = "e2e") && !reduces_motion()
-}
-
-/// macOSの「視差効果を減らす」の指定。
-#[cfg(target_os = "macos")]
-fn reduces_motion() -> bool {
-    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn reduces_motion() -> bool {
-    false
 }
 
 /// 行の文字の色。
@@ -256,22 +239,6 @@ fn muted_text_color(theme: &Theme) -> Rgba {
         })
         .find(|color| contrast(*color, surface) >= MIN_CONTRAST)
         .unwrap_or(text)
-}
-
-/// 不透明な2色の明暗差（WCAG 2.x のコントラスト比）。
-fn contrast(a: Rgba, b: Rgba) -> f32 {
-    let luminance = |color: Rgba| {
-        let linear = |channel: f32| {
-            if channel <= 0.04045 {
-                channel / 12.92
-            } else {
-                ((channel + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
-    };
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 /// 注意書きのバッジの文字の色。背景を透過させる指定でも、バッジの上では不透明にする。
@@ -366,7 +333,7 @@ impl GleditAppView {
         let Some(popup) = self.workspace.popup() else {
             // Gitビューを表示した後はペインの記録が空で、最後の内容は今の画面と対応しない。
             let (scene, opacity) = motion.fade(Instant::now(), editor, || {
-                !self.layout.panes.is_empty() && animates()
+                !self.layout.panes.is_empty() && !motion::reduces_motion()
             })?;
             return Some(PopupPrepaint {
                 fade: Some(opacity),

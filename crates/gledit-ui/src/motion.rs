@@ -6,59 +6,32 @@ use gpui::ease_out_quint;
 
 /// サイドバーの開閉にかける時間。
 const REVEAL_DURATION: Duration = Duration::from_millis(220);
+/// スクロールが止まってから、位置のサムを薄くし始めるまでの時間。
+pub const SCROLL_HOLD: Duration = Duration::from_millis(1000);
+/// 位置のサムが消えるまで薄くする時間。
+const SCROLL_FADE: Duration = Duration::from_millis(300);
 
 /// モーションを使わない環境か。E2Eでは、撮影する画像が時刻で変わらないように使わない。
 pub fn reduces_motion() -> bool {
     cfg!(feature = "e2e") || system_reduces_motion()
 }
 
-/// システム設定の「視差効果を減らす」が有効か。
+/// システム設定の「視差効果を減らす」が有効か。gpuiは `App::reduce_motion` へ反映しないため、
+/// AppKitに尋ねる。
 #[cfg(target_os = "macos")]
 fn system_reduces_motion() -> bool {
-    use std::ffi::{c_char, c_void};
-
-    type Id = *mut c_void;
-
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn objc_getClass(name: *const c_char) -> Id;
-        fn sel_registerName(name: *const c_char) -> Id;
-        fn objc_msgSend();
-    }
-    #[link(name = "AppKit", kind = "framework")]
-    unsafe extern "C" {}
-
-    let send: unsafe extern "C" fn() = objc_msgSend;
-    // SAFETY: `objc_msgSend` は、呼び出すメソッドの型の関数ポインタとして呼ぶ必要がある。
-    // `+[NSWorkspace sharedWorkspace]` はオブジェクトを、
-    // `-[NSWorkspace accessibilityDisplayShouldReduceMotion]` は `BOOL` を返し、どちらも引数はない。
-    // `BOOL` の定義は `<objc/objc.h>` がアーキテクチャで分けていて、arm64ではCの `bool`（clangが
-    // 出力する戻り値は `zeroext i1`）、x86_64では `signed char`（同じく `signext i8`）である。
-    // 戻り値の型をそれぞれに合わせた関数ポインタで呼ぶ。クラスが見つからない場合の `nil` への
-    // メッセージは0を返し、どちらの型でも偽になる。
-    unsafe {
-        let send_object: unsafe extern "C" fn(Id, Id) -> Id = std::mem::transmute(send);
-        let workspace = send_object(
-            objc_getClass(c"NSWorkspace".as_ptr()),
-            sel_registerName(c"sharedWorkspace".as_ptr()),
-        );
-        let reduces = sel_registerName(c"accessibilityDisplayShouldReduceMotion".as_ptr());
-        #[cfg(target_arch = "aarch64")]
-        {
-            let send_bool: unsafe extern "C" fn(Id, Id) -> bool = std::mem::transmute(send);
-            send_bool(workspace, reduces)
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        {
-            let send_bool: unsafe extern "C" fn(Id, Id) -> i8 = std::mem::transmute(send);
-            send_bool(workspace, reduces) != 0
-        }
-    }
+    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
 #[cfg(not(target_os = "macos"))]
 fn system_reduces_motion() -> bool {
     false
+}
+
+/// `duration` かけて終わる動きの、`elapsed` の時点の進み具合（EaseOutQuint）。0から1。
+/// `duration` は0より長くする。
+pub fn ease_out(elapsed: Duration, duration: Duration) -> f32 {
+    ease_out_quint()((elapsed.as_secs_f32() / duration.as_secs_f32()).min(1.0))
 }
 
 /// 開閉する要素の、開いている度合いの補間。0が閉じた状態、1が開き切った状態。
@@ -95,9 +68,68 @@ impl Reveal {
         let Some((start, from)) = self.moving else {
             return target;
         };
-        let elapsed = now.saturating_duration_since(start).as_secs_f32();
-        let progress = (elapsed / REVEAL_DURATION.as_secs_f32()).min(1.0);
-        from + (target - from) * ease_out_quint()(progress)
+        let elapsed = now.saturating_duration_since(start);
+        from + (target - from) * ease_out(elapsed, REVEAL_DURATION)
+    }
+}
+
+/// [`ScrollFlash`] の、ある時点の表示。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Flash {
+    /// 不透明度を変えずに表示する。次に描き直す時刻は、スクロールから [`SCROLL_HOLD`] の後。
+    Held,
+    /// 薄くしている途中の不透明度。毎フレーム描き直す。
+    Fading(f32),
+}
+
+/// スクロールした直後だけ表示する要素の状態。`K` は、スクロールする内容を区別する値。
+pub struct ScrollFlash<K> {
+    /// 直近に記録した内容と先頭の行。
+    seen: Option<(K, usize)>,
+    /// 直近にスクロールした時刻。
+    scrolled_at: Option<Instant>,
+}
+
+impl<K> Default for ScrollFlash<K> {
+    fn default() -> Self {
+        Self {
+            seen: None,
+            scrolled_at: None,
+        }
+    }
+}
+
+impl<K: PartialEq> ScrollFlash<K> {
+    /// `content` の先頭の行が `top` であることを記録する。同じ内容の先頭の行が前回と違う場合は、
+    /// `now` から表示し直して `true` を返す。内容が変わった場合は、表示を消す。
+    pub fn observe(&mut self, content: K, top: usize, now: Instant) -> bool {
+        let scrolled = match &self.seen {
+            Some((seen, last)) if *seen == content => *last != top,
+            _ => {
+                self.scrolled_at = None;
+                false
+            }
+        };
+        if scrolled {
+            self.scrolled_at = Some(now);
+        }
+        self.seen = Some((content, top));
+        scrolled
+    }
+
+    /// 表示を消す。直近の内容と先頭行の記録は残す。
+    pub fn hide(&mut self) {
+        self.scrolled_at = None;
+    }
+
+    /// `now` の時点の表示。表示しない場合は `None`。`instant` なら、薄くせずに消す。
+    pub fn at(&self, now: Instant, instant: bool) -> Option<Flash> {
+        let elapsed = now.saturating_duration_since(self.scrolled_at?);
+        let Some(fading) = elapsed.checked_sub(SCROLL_HOLD) else {
+            return Some(Flash::Held);
+        };
+        (!instant && fading < SCROLL_FADE)
+            .then(|| Flash::Fading(1.0 - ease_out(fading, SCROLL_FADE)))
     }
 }
 

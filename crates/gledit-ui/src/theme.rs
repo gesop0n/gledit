@@ -8,16 +8,21 @@ use gledit_core::{
 };
 use gpui::{Rgba, rgba};
 
+use crate::contrast::{MIN_CONTRAST, contrast};
+
 /// クロームとポップアップの寸法と書体（ADR-0040）。寸法は論理ピクセル。
 ///
 /// 本文とコードの書体は、設定の `editor.font_family`（モノスペース）を使う。
-#[expect(dead_code, reason = "各UIモジュールが参照するまで、未使用の定数がある")]
 pub mod tokens {
     pub const SPACE_SM_PX: f32 = 4.0;
     pub const SPACE_MD_PX: f32 = 8.0;
     pub const SPACE_LG_PX: f32 = 12.0;
 
     pub const RADIUS_SM_PX: f32 = 4.0;
+    #[expect(
+        dead_code,
+        reason = "ADR-0040の角丸4/6/8pxのうち、6pxを使う要素はまだない"
+    )]
     pub const RADIUS_MD_PX: f32 = 6.0;
     pub const RADIUS_LG_PX: f32 = 8.0;
 
@@ -368,25 +373,6 @@ impl Theme {
         };
         (label, self.color(color))
     }
-}
-
-/// 本文の大きさの文字が読める明暗差（WCAG 2.x のレベルAA）。
-const MIN_CONTRAST: f32 = 4.5;
-
-/// 不透明な2色の明暗差の比（WCAG 2.x）。
-fn contrast(a: Rgba, b: Rgba) -> f32 {
-    let luminance = |color: Rgba| {
-        let linear = |channel: f32| {
-            if channel <= 0.04045 {
-                channel / 12.92
-            } else {
-                ((channel + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
-    };
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 fn token_color(token: TokenKind) -> ThemeColor {
