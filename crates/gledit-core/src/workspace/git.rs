@@ -197,6 +197,20 @@ impl Workspace {
         });
     }
 
+    /// 作業ディレクトリを切り替えた後に呼ぶ。前のディレクトリで取得した変更一覧と差分を捨て、
+    /// 実行中の要求の結果も反映しない。Gitビューを表示していれば、変更一覧を取得し直す。
+    pub(super) fn reset_git_state(&mut self) {
+        self.git = GitState {
+            viewport: self.git.viewport,
+            ..GitState::default()
+        };
+        if self.is_git_view_open() {
+            self.pane_focus = PaneFocus::GitChanges;
+            let (root, fallback) = self.git_start_directories();
+            self.request_git_status(root, fallback);
+        }
+    }
+
     /// Gitビューを表示していれば、変更一覧を取得し直す。結果が届くと差分も取得し直す。
     pub(super) fn refresh_git_view(&mut self) {
         if !self.is_git_view_open() {
@@ -325,7 +339,7 @@ impl Workspace {
                 git.selected = 0;
                 git.diff = DiffPane::default();
                 git.error = Some(message.clone());
-                if self.is_git_view_open() {
+                if self.is_git_view_open() && !self.showing_save_error {
                     self.status_message = Some(message);
                 }
             }

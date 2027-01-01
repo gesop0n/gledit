@@ -6,6 +6,7 @@
 mod config;
 mod definition;
 mod diagnostics;
+mod directory;
 mod file_tree;
 mod files;
 mod focus;
@@ -35,6 +36,8 @@ mod config_tests;
 mod definition_tests;
 #[cfg(test)]
 mod diagnostics_tests;
+#[cfg(test)]
+mod directory_tests;
 #[cfg(test)]
 mod editing_tests;
 #[cfg(test)]

@@ -1,3 +1,4 @@
+mod app_menu;
 #[cfg(target_os = "macos")]
 mod bundle;
 mod canvas;
@@ -11,6 +12,7 @@ mod git;
 mod git_view;
 mod layout;
 mod lsp;
+mod open_dialog;
 mod open_request;
 mod pane_layout;
 mod picker;
@@ -30,8 +32,8 @@ use gledit_core::{
 };
 use gpui::{
     AnyElement, App, AsyncApp, Bounds, Canvas, ClipboardItem, ContentMask, Context, Div, Entity,
-    EntityInputHandler, FocusHandle, Focusable, Font, Hsla, KeyBinding, KeyDownEvent, Pixels,
-    QuitMode, ScrollEvent, ShapedLine, SharedString, Subscription, Task, TextRun, UTF16Selection,
+    EntityInputHandler, FocusHandle, Focusable, Font, Hsla, KeyDownEvent, Pixels, QuitMode,
+    ScrollEvent, ShapedLine, SharedString, Subscription, Task, TextRun, UTF16Selection,
     UnderlineStyle, Window, WindowBounds, WindowHandle, WindowOptions, actions, canvas, div, fill,
     point, prelude::*, px, size,
 };
@@ -51,7 +53,18 @@ use crate::theme::Theme;
 use crate::tree_view::{FileTreeElement, fit_framed};
 
 // OS-level application shortcuts only (ADR-0006). All Vim grammar lives in `gledit-core`.
-actions!(gledit, [Quit, Save, CopySelection, Paste, OpenFilePicker]);
+actions!(
+    gledit,
+    [
+        Quit,
+        Save,
+        CopySelection,
+        Paste,
+        OpenFilePicker,
+        OpenFileDialog,
+        OpenFolderDialog
+    ]
+);
 
 const COMMAND_FONT_SIZE_PX: f32 = 12.0;
 const COMMAND_LINE_HEIGHT_PX: f32 = 18.0;
@@ -88,6 +101,8 @@ struct GleditAppView {
     /// 言語サーバーを起動しない場合は `None`。
     lsp: Option<LspConnection>,
     external: ExternalCommands,
+    /// 表示中の選択ダイアログと、選んだ対象の確認。
+    open_dialog: Option<Task<()>>,
     /// 終了を要求し、言語サーバーの停止を待っている。
     closing: bool,
     _quit_sub: Subscription,
@@ -147,6 +162,7 @@ impl GleditAppView {
             tasks: HashMap::new(),
             lsp,
             external,
+            open_dialog: None,
             closing: false,
             _quit_sub: quit_sub,
             _activation_sub: activation_sub,
@@ -204,15 +220,27 @@ impl GleditAppView {
     /// Workspaceが要求した外部処理をバックグラウンドで実行し、結果をUIスレッドで反映する
     /// （ADR-0009）。
     fn dispatch_effects(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let effects = self.workspace.take_effects();
+        self.run_effects(effects, window, cx);
+    }
+
+    /// Workspaceから受け取った `effects` と、その実行で増えた要求を実行する。
+    fn run_effects(
+        &mut self,
+        mut effects: Vec<WorkspaceEffect>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         loop {
             let mut cancelled = false;
-            for effect in self.workspace.take_effects() {
+            for effect in effects {
                 cancelled |= self.dispatch_effect(effect, window, cx);
             }
             // 保留中のサーバーの起動を取り消すとWorkspaceの状態が変わり、新しい要求が出る。
             if !cancelled {
                 break;
             }
+            effects = self.workspace.take_effects();
         }
         // 閉じた文書の処理は、結果を反映する先がないためキャンセルする。
         self.tasks
@@ -994,6 +1022,8 @@ impl Render for GleditAppView {
             .on_action(cx.listener(Self::on_copy_selection))
             .on_action(cx.listener(Self::on_paste))
             .on_action(cx.listener(Self::on_open_file_picker))
+            .on_action(cx.listener(Self::on_open_file_dialog))
+            .on_action(cx.listener(Self::on_open_folder_dialog))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_scroll(cx.listener(Self::on_scroll))
             .children(git_tab_bar)
@@ -1592,13 +1622,7 @@ pub fn run() {
         let _ = url_sender.try_send(opened);
     });
     app.run(move |cx: &mut App| {
-        cx.bind_keys([
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-s", Save, Some("Gledit")),
-            KeyBinding::new("cmd-c", CopySelection, Some("Gledit")),
-            KeyBinding::new("cmd-v", Paste, Some("Gledit")),
-            KeyBinding::new("cmd-p", OpenFilePicker, Some("Gledit")),
-        ]);
+        app_menu::install(cx);
 
         let bounds = Bounds::centered(None, size(px(960.0), px(680.0)), cx);
         let open_task = cx.open_window(

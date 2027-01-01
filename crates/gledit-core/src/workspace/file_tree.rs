@@ -14,7 +14,7 @@ use crate::file_operation::{
 use crate::file_tree::{FileTree, FileTreeRow, FileTreeRowKind};
 use crate::file_walk::DirectoryListing;
 use crate::pane::SplitAxis;
-use crate::vim::{CommandLineKind, KeyCode, KeyEvent, VimOutcome};
+use crate::vim::{CommandLineKind, KeyCode, KeyEvent, VimMode, VimOutcome};
 
 /// サイドバーの幅の既定値。単位は論理ピクセル。
 pub const FILE_TREE_DEFAULT_WIDTH: f32 = 240.0;
@@ -374,6 +374,25 @@ impl Workspace {
         true
     }
 
+    /// 作業ディレクトリを切り替えた後に呼ぶ。開いていれば新しいルートの一覧を読み、閉じていれば
+    /// 前のルートの一覧を捨てる。
+    pub(super) fn switch_file_tree_root(&mut self) {
+        if !self.file_tree.open {
+            let root = absolute(&self.workspace_root());
+            self.file_tree.tree.take_if(|tree| tree.root() != root);
+        } else if !self.sync_file_tree() {
+            self.reload_file_tree();
+        } else if self.vim.mode() == VimMode::Command
+            && matches!(
+                self.vim.command_line_kind(),
+                CommandLineKind::NewEntry | CommandLineKind::Rename
+            )
+        {
+            // 作成とリネームの入力欄は、前のルートのパスを対象にしている。
+            self.cancel_command_line();
+        }
+    }
+
     fn read_directories(&mut self, paths: Vec<PathBuf>) {
         for path in paths {
             let request = self.alloc_request_id();
@@ -433,8 +452,10 @@ impl Workspace {
                 if !tree.failed(request, path) {
                     return;
                 }
-                self.status_message =
-                    Some(format!("Failed to read {}: {err}", self.tree_label(path)));
+                if !self.showing_save_error {
+                    self.status_message =
+                        Some(format!("Failed to read {}: {err}", self.tree_label(path)));
+                }
             }
         }
         self.file_tree.sync();
