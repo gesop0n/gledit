@@ -15,10 +15,11 @@ use gpui::{
 use crate::GleditAppView;
 use crate::app_menu;
 use crate::command_env::{CommandEnv, CommandEnvSource};
-use crate::git_view::HEADER_HEIGHT_PX;
 use crate::icons::Assets;
 use crate::layout::RenderedLine;
+use crate::pane_layout::header_height;
 use crate::theme::Theme;
+use crate::theme::tokens::TITLEBAR_HEIGHT_PX;
 
 pub(super) struct E2eHarness {
     pub(super) cx: HeadlessAppContext,
@@ -122,6 +123,17 @@ impl E2eHarness {
     }
 
     pub(super) fn press_key(&mut self, key: &str, key_char: Option<&str>, modifiers: Modifiers) {
+        self.press_key_without_settling(key, key_char, modifiers);
+        self.settle();
+    }
+
+    /// バックグラウンドの処理を進めずにキーを送る。外部コマンドの結果を待つ間の表示を撮影する。
+    pub(super) fn press_key_without_settling(
+        &mut self,
+        key: &str,
+        key_char: Option<&str>,
+        modifiers: Modifiers,
+    ) {
         let event = PlatformInput::KeyDown(KeyDownEvent {
             keystroke: Keystroke {
                 modifiers,
@@ -136,7 +148,6 @@ impl E2eHarness {
                 let _ = window.dispatch_event(event, app);
             })
             .expect("dispatch key event");
-        self.settle();
     }
 
     /// テキスト入力を受け付ける状態で文字を打つ。`press_key` と違い、IMEを経由して入力欄へ
@@ -190,6 +201,16 @@ impl E2eHarness {
     pub(super) fn status_position(&self) -> Option<String> {
         self.cx
             .read_entity(&self.view, |view, _| view.layout.status_position.clone())
+    }
+
+    /// ネイティブの全画面との間を切り替える。
+    pub(super) fn toggle_fullscreen(&mut self) {
+        self.cx
+            .update_window(self.window.into(), |_, window, _| {
+                window.toggle_fullscreen()
+            })
+            .expect("toggle fullscreen");
+        self.settle();
     }
 
     /// ほかのウィンドウへ移ってから、このウィンドウへ戻る。
@@ -450,7 +471,8 @@ impl E2eHarness {
             let bounds = view.layout.last_viewport_bounds.expect("painted viewport");
             let scroll_top = view.workspace.git_view().expect("git view").scroll_top;
             let x: f32 = view.git_layout.divider_x.into();
-            let top = f32::from(bounds.top()) + HEADER_HEIGHT_PX;
+            // タブ一覧がある場合、差分ビューの見出しは統合タイトルバー帯より低い。
+            let top = f32::from(bounds.top() + header_height(bounds.top()));
             let offset = (row - scroll_top) as f32 * view.layout.line_height_px;
             (x, top + offset)
         });
@@ -547,7 +569,7 @@ impl E2eHarness {
             let bounds = view.layout.file_tree_bounds.expect("painted file tree");
             let line_height = view.layout.line_height_px;
             let top = f32::from(bounds.top())
-                + HEADER_HEIGHT_PX
+                + TITLEBAR_HEIGHT_PX
                 + line_height * (index - tree.scroll_top) as f32;
             (
                 f32::from(bounds.left()),
@@ -571,7 +593,7 @@ impl E2eHarness {
             let line = tree.selected.expect("selected row") - tree.scroll_top;
             let bounds = view.layout.file_tree_bounds.expect("painted file tree");
             let y = f32::from(bounds.top())
-                + HEADER_HEIGHT_PX
+                + TITLEBAR_HEIGHT_PX
                 + view.layout.line_height_px * line as f32;
             (f32::from(bounds.left()) + 2.0, y + 1.0)
         })

@@ -7,7 +7,7 @@ use super::harness::{
     E2eHarness, committed_repository, git_command, load_mock_go_server, run_git, temp_dir,
     write_mock_server,
 };
-use crate::pane_layout::TAB_BAR_HEIGHT_PX;
+use crate::theme::tokens::{TITLEBAR_HEIGHT_PX, TRAFFIC_LIGHT_RESERVE_PX};
 
 pub(super) const SCENARIOS: &[(&str, fn())] = &[
     ("e2e_pane_keys", e2e_pane_keys),
@@ -643,7 +643,7 @@ fn e2e_tab_badges_remain_in_narrow_tabs() {
         let theme = harness.theme();
         let (_, bounds, _) = harness.panes()[0];
         let top = f32::from(bounds.top());
-        let tab_bar = (0.0, top, 520.0, top + TAB_BAR_HEIGHT_PX);
+        let tab_bar = (0.0, top, 520.0, top + TITLEBAR_HEIGHT_PX);
         for color in [
             ThemeColor::DiffModified,
             ThemeColor::StatusConflict,
@@ -758,7 +758,7 @@ fn e2e_the_badge_of_the_last_tab_is_not_cut_off() {
         let widths = |harness: &mut E2eHarness, width: f32, screenshot: &str| {
             harness.resize(width, 240.0);
             let image = harness.capture(screenshot);
-            let tab_bar = (0.0, 0.0, width, TAB_BAR_HEIGHT_PX);
+            let tab_bar = (0.0, 0.0, width, TITLEBAR_HEIGHT_PX);
             marks
                 .iter()
                 .map(|&mark| harness.painted_width(&image, tab_bar, theme.color(mark)))
@@ -870,10 +870,10 @@ fn e2e_translucent_chrome_is_painted_once() {
     let [(_, bounds, _), _] = harness.panes()[..] else {
         panic!("{:?}", harness.panes());
     };
-    // 選択タブの余白は、本文の何もない位置と同じ色になる。
+    // 選択タブの余白は、本文の何もない位置と同じ色になる。タブは信号ボタンの右から始まる。
     let tab = harness.pixel(
         &image,
-        f32::from(bounds.left()) + 3.0,
+        f32::from(bounds.left()) + TRAFFIC_LIGHT_RESERVE_PX + 3.0,
         f32::from(bounds.top()) + 12.0,
     );
     assert_eq!(tab, harness.pixel(&image, 200.0, 150.0));

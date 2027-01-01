@@ -41,8 +41,8 @@ use gledit_core::{
 use gpui::{
     AnyElement, App, AsyncApp, Bounds, Canvas, ContentMask, Context, Entity, FocusHandle,
     Focusable, Font, Hsla, Pixels, QuitMode, ShapedLine, SharedString, Subscription, Task, TextRun,
-    UnderlineStyle, Window, WindowBounds, WindowHandle, WindowOptions, actions, canvas, div, fill,
-    point, prelude::*, px, size,
+    TitlebarOptions, UnderlineStyle, Window, WindowBounds, WindowHandle, WindowOptions, actions,
+    canvas, div, fill, point, prelude::*, px, size,
 };
 use gpui_platform::application;
 
@@ -59,8 +59,10 @@ use crate::layout::{
     Capacity, DEFAULT_CAPACITY, EditorLayout, INPUT_CURSOR_WIDTH, InputLine, input_scroll,
 };
 use crate::open_request::OpenRequest;
-use crate::pane_layout::{below_tab_bar, pane_frames};
+use crate::pane_layout::{below_header, pane_frames};
+use crate::tab_bar::BadgeWidths;
 use crate::theme::Theme;
+use crate::theme::tokens::{TITLEBAR_HEIGHT_PX, TRAFFIC_LIGHT_X_PX, TRAFFIC_LIGHT_Y_PX};
 use crate::tree_view::{FileTreeElement, Sidebar};
 
 // OS-level application shortcuts only (ADR-0006). All Vim grammar lives in `gledit-core`.
@@ -83,6 +85,9 @@ const COMMAND_LINE_HEIGHT_PX: f32 = 18.0;
 const QUIT_TIMEOUT: Duration = Duration::from_secs(1);
 /// 終了を要求してから、履歴の保存を待つ時間の上限（ADR-0050）。[`QUIT_TIMEOUT`] 以下にする。
 const HISTORY_SAVE_TIMEOUT: Duration = Duration::from_millis(500);
+/// ウィンドウの大きさが変わった後に、全画面の切り替わりを調べる間隔と回数。
+const FULLSCREEN_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+const FULLSCREEN_CHECKS: usize = 20;
 
 struct GleditAppView {
     focus_handle: FocusHandle,
@@ -105,8 +110,14 @@ struct GleditAppView {
     /// 終了を要求し、言語サーバーの停止か履歴の保存を待っている。
     closing: bool,
     history_saving: HistorySaving,
+    badge_widths: BadgeWidths,
+    /// 直近の描画時点で全画面だった。スクロールの追従は、ウィンドウなしで帯の配置を求める。
+    fullscreen: bool,
+    /// 全画面の切り替わりを調べているタスク。
+    fullscreen_watch: Option<Task<()>>,
     _quit_sub: Subscription,
     _activation_sub: Subscription,
+    _bounds_sub: Subscription,
 }
 
 impl GleditAppView {
@@ -134,6 +145,8 @@ impl GleditAppView {
             }
             cx.notify();
         });
+
+        let bounds_sub = cx.observe_window_bounds(window, Self::watch_fullscreen);
 
         // Closing the window drops the workspace, so it needs the same guard as `Cmd+Q`.
         let view = cx.entity().downgrade();
@@ -178,8 +191,12 @@ impl GleditAppView {
             open_dialog: None,
             closing: false,
             history_saving: HistorySaving::default(),
+            fullscreen: window.is_fullscreen(),
+            fullscreen_watch: None,
+            badge_widths: BadgeWidths::measure(window),
             _quit_sub: quit_sub,
             _activation_sub: activation_sub,
+            _bounds_sub: bounds_sub,
         };
         view.apply_appearance(window);
         // 起動前の内容を、起動後の削除より後のコピーとして扱わないように、ここで一度読む。
@@ -231,6 +248,30 @@ impl GleditAppView {
         if self.apply_appearance(window) {
             self.workspace.refit_views();
         }
+    }
+
+    /// AppKitは全画面の開始と終了のアニメーション中に本文の大きさを変えるため、
+    /// `is_fullscreen` はその再描画の後に切り替わることがある。切り替わりは通知されないため、
+    /// 大きさが変わった後はしばらく値を調べ、変わったら描き直す（ADR-0055）。
+    fn watch_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fullscreen = window.is_fullscreen();
+        self.fullscreen_watch = Some(cx.spawn_in(window, async move |this, cx| {
+            for _ in 0..FULLSCREEN_CHECKS {
+                cx.background_executor()
+                    .timer(FULLSCREEN_CHECK_INTERVAL)
+                    .await;
+                match cx.update(|window, _| window.is_fullscreen()) {
+                    Ok(current) if current == fullscreen => {}
+                    Ok(_) => {
+                        // ビューがなくなった場合は、描き直す先がない。
+                        let _ = this.update(cx, |_, cx| cx.notify());
+                        break;
+                    }
+                    // ウィンドウを閉じた後は調べない。
+                    Err(_) => break,
+                }
+            }
+        }));
     }
 
     /// 終了する。言語サーバーの停止と履歴の保存を待つ必要があれば、終えてから終了する。
@@ -416,7 +457,8 @@ impl GleditAppView {
         let (Some(frame), Some(document)) = (frame, document) else {
             return DEFAULT_CAPACITY;
         };
-        let viewport = below_tab_bar(frame.bounds, self.shows_tab_bar(pane));
+        let tabs = self.workspace.pane_tab_summaries(pane).unwrap_or_default();
+        let viewport = below_header(frame.bounds, self.header_layout_for(frame.bounds, &tabs));
         // ガターの幅は文書の行数で変わる。
         self.layout
             .capacity(viewport, document.buffer().line_count())
@@ -457,6 +499,7 @@ impl Render for GleditAppView {
         if self.closing {
             return self.closing_view();
         }
+        self.fullscreen = window.is_fullscreen();
         if self.workspace.file_tree().is_some() {
             let viewport_width: f32 = window.viewport_size().width.into();
             self.workspace.set_file_tree_max_width(viewport_width / 2.0);
@@ -473,8 +516,13 @@ impl Render for GleditAppView {
         let status_bar = self.status_bar(window, cx.entity());
         self.layout.popup_bounds = None;
         // 本文を表示している間は、ペインごとのタブ一覧を本文の要素が描画する。
-        let git_tab_bar = (git_view_open && self.workspace.tabs().len() > 1)
-            .then(|| self.tab_bar(self.workspace.tab_summaries()));
+        // Gitビューのタブ一覧は、ウィンドウの上端に置くため統合タイトルバー帯になる。
+        let git_tab_bar = (git_view_open && self.workspace.tabs().len() > 1).then(|| {
+            let tabs = self.workspace.tab_summaries();
+            let window_area = Bounds::new(point(px(0.0), px(0.0)), window.viewport_size());
+            let header = self.header_layout_for(window_area, &tabs);
+            self.tab_bar(tabs, header, window.is_window_active())
+        });
         let content = if git_view_open {
             GitViewElement { view: cx.entity() }.into_any_element()
         } else {
@@ -792,10 +840,23 @@ pub fn run() {
     app.run(move |cx: &mut App| {
         app_menu::install(cx);
 
-        let bounds = Bounds::centered(None, size(px(960.0), px(680.0)), cx);
+        // 統合タイトルバー帯はウィンドウの内容に含まれるため、その分だけ高くする。
+        let height = px(680.0 + TITLEBAR_HEIGHT_PX);
+        let bounds = Bounds::centered(None, size(px(960.0), height), cx);
         let open_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // ウィンドウの移動はOSの標準のタイトルバー領域に任せ、本文やタブ一覧には
+                // マウスの操作を置かない（ADR-0006、ADR-0055）。
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    // Windowsではこの指定で標準の枠が消えるため、macOSだけにする。
+                    appears_transparent: cfg!(target_os = "macos"),
+                    traffic_light_position: Some(point(
+                        px(TRAFFIC_LIGHT_X_PX),
+                        px(TRAFFIC_LIGHT_Y_PX),
+                    )),
+                }),
                 ..Default::default()
             },
             move |window, cx| {

@@ -5,7 +5,7 @@ use gledit_core::{LocationPickerKind, Overlay, PaneId, ThemeColor, Workspace, fi
 use gpui::{AppContext as _, Bounds, Modifiers, Pixels, Rgba, px};
 
 use super::harness::{E2eHarness, load_mock_go_server, temp_dir, write_mock_server};
-use crate::pane_layout::TAB_BAR_HEIGHT_PX;
+use crate::theme::tokens::TITLEBAR_HEIGHT_PX;
 
 pub(super) const SCENARIOS: &[(&str, fn())] = &[
     (
@@ -719,7 +719,7 @@ fn e2e_lsp_hover() {
         .read_entity(&harness.view, |view, _| view.layout.editor_area)
         .expect("painted editor");
     assert!(popup.left() >= px(8.0) && popup.right() <= px(480.0 - 8.0));
-    assert!(popup.top() >= editor.top() + px(TAB_BAR_HEIGHT_PX));
+    assert!(popup.top() >= editor.top() + px(TITLEBAR_HEIGHT_PX));
     assert!(popup.bottom() <= editor.bottom());
     // 全角の行が、収まる幅でいちばん広い。
     let columns = ((480.0 - 8.0 * 2.0 - INSET.0 * 2.0) / cell_width) as usize;

@@ -18,7 +18,7 @@ use crate::canvas::{LinePainter, paint_text};
 use crate::contrast::{HEADER_SURFACES, ROW_SURFACES, status_text};
 use crate::icons::{IconPack, PlacedIcon};
 use crate::layout::{self, DIFF_STRIP_WIDTH_PX, EditorLayout};
-use crate::pane_layout::TAB_BAR_HEIGHT_PX;
+use crate::pane_layout::{header_height, titlebar_inset};
 use crate::scroll_thumb::{ScrollThumb, ShownLines, Thumb};
 use crate::theme::{Theme, tokens};
 use crate::tree_view::fit_framed;
@@ -27,8 +27,6 @@ use crate::{COMMAND_FONT_SIZE_PX, GleditAppView, plain_run};
 const LIST_WIDTH_RATIO: f32 = 0.3;
 const LIST_MIN_WIDTH_PX: f32 = 220.0;
 const LIST_MAX_WIDTH_PX: f32 = 360.0;
-/// 見出し帯の高さ。タブ一覧とそろえる（ADR-0042）。
-pub(crate) const HEADER_HEIGHT_PX: f32 = TAB_BAR_HEIGHT_PX;
 /// 状態の2文字と、その後の空白。
 const BADGE_COLUMNS: usize = 3;
 const MIN_NUMBER_DIGITS: u32 = 3;
@@ -152,6 +150,8 @@ pub struct GitPrepaint {
     quads: Vec<PaintQuad>,
     /// 見出し帯の文字。位置は帯の上端を指す。
     titles: Vec<(Point<Pixels>, ShapedLine)>,
+    /// 見出し帯の高さ。タブ一覧とそろえる（ADR-0042）。
+    header_height: Pixels,
     icons: Vec<PlacedIcon>,
     glyphs: Vec<(Point<Pixels>, ShapedLine)>,
     /// 差分の本文の領域。横スクロールした本文が行番号に重ならないように切り抜く。
@@ -199,7 +199,9 @@ impl Element for GitViewElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let layout = &self.view.read(cx).layout;
-        let body_height = (f32::from(bounds.size.height) - HEADER_HEIGHT_PX).max(0.0);
+        // タブ一覧がなければ、見出し帯がウィンドウの上端の統合タイトルバー帯を兼ねる。
+        let header_height = header_height(bounds.top());
+        let body_height = f32::from(bounds.size.height - header_height).max(0.0);
         let list_rows = layout.visible_line_capacity(px(body_height));
         let list_top = self.view.update(cx, |view, _| {
             let state = view.workspace.git_view()?;
@@ -233,6 +235,7 @@ impl Element for GitViewElement {
             prepaint: GitPrepaint {
                 divider_x,
                 diff_rows: list_rows,
+                header_height,
                 ..GitPrepaint::default()
             },
         };
@@ -264,7 +267,7 @@ impl Element for GitViewElement {
         let color = view.theme.color(ThemeColor::ScrollbarThumb);
         let below_header = |pane: Bounds<Pixels>| {
             Bounds::from_corners(
-                point(pane.left(), pane.top() + px(HEADER_HEIGHT_PX)),
+                point(pane.left(), pane.top() + header_height),
                 pane.bottom_right(),
             )
         };
@@ -306,7 +309,7 @@ impl Element for GitViewElement {
             window.paint_quad(quad);
         }
         for (origin, glyphs) in &prepaint.titles {
-            paint_text(glyphs, *origin, px(HEADER_HEIGHT_PX), window, cx);
+            paint_text(glyphs, *origin, prepaint.header_height, window, cx);
         }
         for icon in &prepaint.icons {
             icon.paint(window, cx);
@@ -387,7 +390,7 @@ impl Painter<'_> {
         title: &str,
         trailing: &[(String, Hsla)],
     ) {
-        let height = px(HEADER_HEIGHT_PX);
+        let height = self.prepaint.header_height;
         let hairline = px(tokens::HAIRLINE_PX);
         let band = Bounds::new(pane.origin, size(pane.size.width, height));
         self.fill(band, self.theme.color(ThemeColor::PopupHeaderBackground));
@@ -406,14 +409,19 @@ impl Painter<'_> {
             self.theme.color(accent_color(focused, self.window)),
         );
 
+        let inset = titlebar_inset(pane.top(), pane.left(), self.window.is_fullscreen());
+        let left = pane.left() + inset + px(tokens::SPACE_MD_PX);
         let mut right = pane.right() - px(tokens::SPACE_MD_PX);
         for (text, color) in trailing.iter().rev() {
             let glyphs = shape_chrome(self.window, text, *color);
             let x = right - glyphs.width;
+            // 左の余白には信号ボタンがあるため、右端からそろえて収まらない表示は省く。
+            if x < left {
+                break;
+            }
             self.prepaint.titles.push((point(x, pane.top()), glyphs));
             right = x - px(tokens::SPACE_MD_PX);
         }
-        let left = pane.left() + px(tokens::SPACE_MD_PX);
         let color = Hsla::from(self.theme.color(ThemeColor::Text));
         let window = &*self.window;
         let title = fit_framed("", &printable(title), "", |text| {
@@ -433,7 +441,7 @@ impl Painter<'_> {
 
         let left = pane.left() + px(tokens::SPACE_MD_PX);
         let right = pane.right() - px(tokens::SPACE_MD_PX);
-        let body_top = pane.top() + px(HEADER_HEIGHT_PX);
+        let body_top = pane.top() + self.prepaint.header_height;
         if state.entries.is_empty() && !state.loading && state.error.is_none() {
             let origin = point(left, body_top + px(tokens::SPACE_SM_PX));
             self.text("No changes", origin, right, muted);
@@ -528,7 +536,7 @@ impl Painter<'_> {
         });
         self.header(pane, focused, &title, &trailing);
 
-        let body_top = pane.top() + px(HEADER_HEIGHT_PX);
+        let body_top = pane.top() + self.prepaint.header_height;
         if let Some(message) = placeholder(state) {
             let origin = point(
                 pane.left() + px(tokens::SPACE_MD_PX * 2.0),

@@ -15,6 +15,7 @@ mod open;
 mod panes;
 mod picker;
 mod substitute;
+mod titlebar;
 mod tree;
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
@@ -36,6 +37,7 @@ pub fn run_all() {
         git::HUNK_SCENARIOS,
         substitute::SCENARIOS,
         history::SCENARIOS,
+        titlebar::SCENARIOS,
     ];
 
     for (name, case) in groups.into_iter().flatten() {

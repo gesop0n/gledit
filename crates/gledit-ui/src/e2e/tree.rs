@@ -8,7 +8,7 @@ use gpui::{AppContext as _, Modifiers, point, px, rgba};
 
 use super::harness::{E2eHarness, committed_repository, file_tree_project, run_git, temp_dir};
 use crate::config_file;
-use crate::git_view::HEADER_HEIGHT_PX;
+use crate::theme::tokens::TITLEBAR_HEIGHT_PX;
 
 pub(super) const SCENARIOS: &[(&str, fn())] = &[
     (
@@ -582,11 +582,11 @@ fn assert_git_view_chrome(
         is(pane_left + 3.0, top + 0.5, accent(focused && window_active));
         is(
             pane_left + 3.0,
-            top + HEADER_HEIGHT_PX - 0.5,
+            top + TITLEBAR_HEIGHT_PX - 0.5,
             ThemeColor::PanelBorder,
         );
     }
-    let selected_row = top + HEADER_HEIGHT_PX + line_height / 2.0;
+    let selected_row = top + TITLEBAR_HEIGHT_PX + line_height / 2.0;
     let bar = accent(list_focused && window_active);
     is(left + 0.5, selected_row, bar);
     is(left + 1.5, selected_row, bar);
@@ -804,7 +804,7 @@ fn e2e_sidebar_icons_guides_and_git_view() {
     .enumerate()
     {
         let y = f32::from(bounds.top())
-            + HEADER_HEIGHT_PX
+            + TITLEBAR_HEIGHT_PX
             + line_height * row as f32
             + (line_height - FILE_TREE_ICON_SIZE) / 2.0;
         let area = (x, y, x + FILE_TREE_ICON_SIZE, y + FILE_TREE_ICON_SIZE);
@@ -840,7 +840,12 @@ fn e2e_sidebar_icons_guides_and_git_view() {
     );
     let header_is_readable = |harness: &E2eHarness, image: &Image| {
         let right = f32::from(harness.tree_bounds().expect("painted file tree").right());
-        let title = (FILE_TREE_PADDING, 4.0, right - 4.0, HEADER_HEIGHT_PX - 2.0);
+        let title = (
+            FILE_TREE_PADDING,
+            4.0,
+            right - 4.0,
+            TITLEBAR_HEIGHT_PX - 2.0,
+        );
         let ratio = text_contrast(harness, image, title, (right - 3.0, 4.0));
         assert!(ratio >= 4.5, "header: {ratio}");
     };
@@ -891,13 +896,13 @@ fn e2e_sidebar_icons_guides_and_git_view() {
         (left, divider_x - 8.0),
         (divider_x + 1.0, divider_x + 200.0),
     ] {
-        let title = (from + 8.0, top + 4.0, to, top + HEADER_HEIGHT_PX - 2.0);
+        let title = (from + 8.0, top + 4.0, to, top + TITLEBAR_HEIGHT_PX - 2.0);
         let ratio = text_contrast(&harness, &image, title, (from + 3.0, top + 5.0));
         assert!(ratio >= 4.5, "header at {from}: {ratio}");
     }
     // 状態の2文字。0行目は選択行の `M`、2行目は通常の行の `??`。
     for row in [0.0, 2.0] {
-        let y = top + HEADER_HEIGHT_PX + line_height * row;
+        let y = top + TITLEBAR_HEIGHT_PX + line_height * row;
         let badge = (left + 8.0, y, left + 8.0 + cell * 2.0, y + line_height);
         let ratio = text_contrast(&harness, &image, badge, (left + 5.0, y + 1.0));
         assert!(ratio >= 4.5, "row {row}: {ratio}");

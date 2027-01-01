@@ -3,6 +3,8 @@
 use gledit_core::{PaneId, PaneTree};
 use gpui::{Bounds, Pixels, Point, point, px, size};
 
+use crate::theme::tokens::{TITLEBAR_HEIGHT_PX, TRAFFIC_LIGHT_RESERVE_PX};
+
 pub const DIVIDER_WIDTH_PX: f32 = 1.0;
 pub const TAB_BAR_HEIGHT_PX: f32 = 24.0;
 
@@ -49,10 +51,58 @@ pub fn pane_frames(area: Bounds<Pixels>, tree: &PaneTree) -> Vec<PaneFrame> {
         .collect()
 }
 
-/// ペインのうち、ガターと本文を置く領域。`tab_bar` があれば、その下になる。
-pub fn below_tab_bar(pane: Bounds<Pixels>, tab_bar: bool) -> Bounds<Pixels> {
-    let height = px(if tab_bar { TAB_BAR_HEIGHT_PX } else { 0.0 });
-    let top = (pane.top() + height).min(pane.bottom());
+/// 上端が `top` の領域の、上部に置く帯の高さ。ウィンドウの上端に接する帯は、macOSの統合
+/// タイトルバーを兼ねる（ADR-0055）。
+pub fn header_height(top: Pixels) -> Pixels {
+    px(if top <= px(0.0) {
+        TITLEBAR_HEIGHT_PX
+    } else {
+        TAB_BAR_HEIGHT_PX
+    })
+}
+
+/// 左端が `left` の帯で、信号ボタンを避けるために左に空ける幅。信号ボタンは、ウィンドウの
+/// 上端に接する帯にだけ重なる。全画面の表示では、信号ボタンがないため空けない。
+pub fn titlebar_inset(top: Pixels, left: Pixels, fullscreen: bool) -> Pixels {
+    if fullscreen || top > px(0.0) {
+        return px(0.0);
+    }
+    (px(TRAFFIC_LIGHT_RESERVE_PX) - left).max(px(0.0))
+}
+
+/// ペインやタブ一覧の、上部の帯の配置。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeaderLayout {
+    /// 帯を信号ボタンの下に置く場合に、帯の上に空ける高さ。
+    pub spacer: Pixels,
+    /// タブ一覧や見出しの高さ。
+    pub height: Pixels,
+    /// タブ一覧や見出しの左に空ける幅。
+    pub inset: Pixels,
+}
+
+/// `area` の上部の帯の配置。`badge_end` は、タブを縮め切った状態の、帯の左端から最も右の
+/// バッジの右端までの幅。信号ボタンを避けた残りにバッジが収まらない場合は、帯を信号ボタンの
+/// 下に置く（ADR-0040、ADR-0055）。
+pub fn header_layout(area: Bounds<Pixels>, fullscreen: bool, badge_end: Pixels) -> HeaderLayout {
+    let inset = titlebar_inset(area.top(), area.left(), fullscreen);
+    if inset > px(0.0) && badge_end > area.size.width - inset {
+        return HeaderLayout {
+            spacer: px(TITLEBAR_HEIGHT_PX),
+            height: px(TAB_BAR_HEIGHT_PX),
+            inset: px(0.0),
+        };
+    }
+    HeaderLayout {
+        spacer: px(0.0),
+        height: header_height(area.top()),
+        inset,
+    }
+}
+
+/// ペインのうち、ガターと本文を置く領域。上部の帯の下になる。
+pub fn below_header(pane: Bounds<Pixels>, header: HeaderLayout) -> Bounds<Pixels> {
+    let top = (pane.top() + header.spacer + header.height).min(pane.bottom());
     Bounds::from_corners(point(pane.left(), top), pane.bottom_right())
 }
 
@@ -146,14 +196,46 @@ mod tests {
     }
 
     #[test]
-    fn the_tab_bar_takes_the_top_of_a_pane_without_going_below_it() {
-        let pane = rect(10.0, 20.0, 110.0, 120.0);
+    fn the_header_takes_the_top_of_a_pane_without_going_below_it() {
+        let lower = rect(10.0, 20.0, 110.0, 120.0);
+        let uppermost = rect(10.0, 0.0, 110.0, 120.0);
+        let below = |pane| below_header(pane, header_layout(pane, false, px(0.0)));
 
-        assert_eq!(below_tab_bar(pane, false), pane);
-        assert_eq!(below_tab_bar(pane, true), rect(10.0, 44.0, 110.0, 120.0));
+        assert_eq!(below(lower), rect(10.0, 44.0, 110.0, 120.0));
+        assert_eq!(below(uppermost), rect(10.0, 28.0, 110.0, 120.0));
         assert_eq!(
-            below_tab_bar(rect(0.0, 0.0, 100.0, 10.0), true),
+            below(rect(0.0, 0.0, 100.0, 10.0)),
             rect(0.0, 10.0, 100.0, 10.0)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_header_moves_below_the_traffic_lights_when_its_badges_do_not_fit_beside_them() {
+        let pane = rect(0.0, 0.0, 120.0, 300.0);
+        let placed = |fullscreen, badge_end| {
+            let header = header_layout(pane, fullscreen, px(badge_end));
+            (f32::from(header.inset), below_header(pane, header).top())
+        };
+
+        assert_eq!(placed(false, 42.0), (78.0, px(28.0)));
+        assert_eq!(placed(false, 43.0), (0.0, px(52.0)));
+        // 全画面には信号ボタンがない。
+        assert_eq!(placed(true, 43.0), (0.0, px(28.0)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_part_of_the_top_band_under_the_traffic_lights_is_left_empty() {
+        let inset = |top: f32, left: f32, fullscreen| {
+            f32::from(titlebar_inset(px(top), px(left), fullscreen))
+        };
+
+        assert_eq!(inset(0.0, 0.0, false), 78.0);
+        // サイドバーの開閉の途中は、サイドバーが覆っていない分だけを空ける。
+        assert_eq!(inset(0.0, 25.0, false), 53.0);
+        assert_eq!(inset(0.0, 240.0, false), 0.0);
+        assert_eq!(inset(150.0, 0.0, false), 0.0);
+        assert_eq!(inset(0.0, 0.0, true), 0.0);
     }
 }

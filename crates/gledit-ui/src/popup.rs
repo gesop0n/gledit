@@ -16,7 +16,6 @@ use crate::GleditAppView;
 use crate::canvas::{LinePainter, paint_text};
 use crate::contrast::{MIN_CONTRAST, contrast};
 use crate::motion;
-use crate::pane_layout::below_tab_bar;
 use crate::theme::{Theme, tokens};
 
 const PADDING_X_PX: f32 = tokens::SPACE_MD_PX;
@@ -322,17 +321,17 @@ impl PopupPrepaint {
 
 impl GleditAppView {
     /// 表示中のポップアップを、指す位置に合わせて配置する。閉じた直後は、フェードアウトする内容を
-    /// 返す。`body` はアクティブペインの本文、`editor` は全ペインを置く領域。
+    /// 返す。`body` はアクティブペインの本文、`area` はペインの上部の帯より下の領域。
     pub(crate) fn prepaint_popup(
         &self,
         body: Bounds<Pixels>,
-        editor: Bounds<Pixels>,
+        area: Bounds<Pixels>,
         window: &Window,
     ) -> Option<PopupPrepaint> {
         let mut motion = self.layout.popup_motion.borrow_mut();
         let Some(popup) = self.workspace.popup() else {
             // Gitビューを表示した後はペインの記録が空で、最後の内容は今の画面と対応しない。
-            let (scene, opacity) = motion.fade(Instant::now(), editor, || {
+            let (scene, opacity) = motion.fade(Instant::now(), area, || {
                 !self.layout.panes.is_empty() && !motion::reduces_motion()
             })?;
             return Some(PopupPrepaint {
@@ -340,7 +339,7 @@ impl GleditAppView {
                 ..self.paint_scene(scene, window)
             });
         };
-        let scene = self.arrange_popup(popup, body, editor, window);
+        let scene = self.arrange_popup(popup, body, area, window);
         let prepaint = self.paint_scene(&scene, window);
         motion.show(scene);
         Some(prepaint)
@@ -350,17 +349,19 @@ impl GleditAppView {
         &self,
         popup: &ReadOnlyPopup,
         body: Bounds<Pixels>,
-        editor: Bounds<Pixels>,
+        below_headers: Bounds<Pixels>,
         window: &Window,
     ) -> PopupScene {
         let layout = &self.layout;
         let line_height = layout.line_height();
         // 狭いペインで潰れないように、横はウィンドウ全体を使う。
-        let top = below_tab_bar(editor, self.shows_tab_bar(self.workspace.active_pane())).top();
         let margin = px(WINDOW_MARGIN_PX);
         let area = Bounds::from_corners(
-            point(margin, top),
-            point(window.viewport_size().width - margin, editor.bottom()),
+            point(margin, below_headers.top()),
+            point(
+                window.viewport_size().width - margin,
+                below_headers.bottom(),
+            ),
         );
         let (columns, rows) = capacity(area.size, layout.cell_width, line_height);
         let max_width = area.size.width - px(INSET_X_PX * 2.0);
@@ -380,7 +381,7 @@ impl GleditAppView {
         PopupScene {
             bounds: place_popup(self.cell_in_body(popup.anchor, body), wanted, area),
             rows,
-            editor,
+            editor: below_headers,
         }
     }
 

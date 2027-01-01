@@ -16,10 +16,11 @@ use gpui::{
 use crate::GleditAppView;
 use crate::canvas::{LinePainter, paint_text};
 use crate::contrast::{ROW_SURFACES, status_text};
-use crate::git_view::{HEADER_HEIGHT_PX, accent_color, printable, shape_chrome};
+use crate::git_view::{accent_color, printable, shape_chrome};
 use crate::icons::{IconPack, PlacedIcon};
 use crate::layout::EditorLayout;
 use crate::motion::Reveal;
+use crate::pane_layout::{header_height, titlebar_inset};
 use crate::scroll_thumb::{ScrollThumb, ShownLines, Thumb};
 use crate::theme::{Theme, tokens};
 
@@ -101,6 +102,7 @@ pub struct TreePrepaint {
     quads: Vec<PaintQuad>,
     /// 見出しの文字。位置は帯の上端を指す。
     header: Vec<(Point<Pixels>, ShapedLine)>,
+    header_height: Pixels,
     /// 一覧の領域。横スクロールした名前がサイドバーの外に出ないように切り抜く。
     list_area: Bounds<Pixels>,
     guides: Vec<PaintQuad>,
@@ -153,7 +155,8 @@ impl Element for FileTreeElement {
                 .as_ref()
                 .map(|(_, content)| (content.clone(), None));
         };
-        let list_height = (f32::from(bounds.size.height) - HEADER_HEIGHT_PX).max(0.0);
+        let header_height = header_height(bounds.top());
+        let list_height = f32::from(bounds.size.height - header_height).max(0.0);
         let capacity = view.layout.visible_line_capacity(px(list_height));
         self.view.update(cx, |view, _| {
             view.workspace
@@ -167,7 +170,10 @@ impl Element for FileTreeElement {
             theme: &view.theme,
             config: &view.workspace.config().theme,
             window,
-            prepaint: TreePrepaint::default(),
+            prepaint: TreePrepaint {
+                header_height,
+                ..TreePrepaint::default()
+            },
         };
         // 開閉の途中でも内容は開き切った幅で配置し、表示する幅で切り抜く。
         let full = Bounds::new(bounds.origin, size(px(width), bounds.size.height));
@@ -211,7 +217,7 @@ impl Element for FileTreeElement {
                 window.paint_quad(quad.clone());
             }
             for (origin, glyphs) in &content.header {
-                paint_text(glyphs, *origin, px(HEADER_HEIGHT_PX), window, cx);
+                paint_text(glyphs, *origin, content.header_height, window, cx);
             }
             let mask = ContentMask {
                 bounds: content.list_area,
@@ -295,7 +301,7 @@ struct Painter<'a> {
 impl Painter<'_> {
     fn paint_tree(&mut self, bounds: Bounds<Pixels>, tree: &FileTreeView, capacity: usize) {
         let line_height = self.layout.line_height();
-        let header = px(HEADER_HEIGHT_PX);
+        let header = self.prepaint.header_height;
         let right = bounds.right() - px(tokens::HAIRLINE_PX);
         let width = (right - bounds.left()).max(px(0.));
         self.fill(bounds, ThemeColor::PanelBackground);
@@ -346,8 +352,9 @@ impl Painter<'_> {
     }
 
     /// 見出し帯。一覧の起点の名前と、下端の線を置く。フォーカスの有無は、上端の線の色で示す。
+    /// ウィンドウの上端では統合タイトルバー帯を兼ねるため、名前は信号ボタンの右に置く。
     fn header(&mut self, origin: Point<Pixels>, width: Pixels, tree: &FileTreeView) {
-        let height = px(HEADER_HEIGHT_PX);
+        let height = self.prepaint.header_height;
         let hairline = px(tokens::HAIRLINE_PX);
         self.fill(
             Bounds::new(origin, size(width, height)),
@@ -365,13 +372,14 @@ impl Painter<'_> {
             accent_color(tree.focused, self.window),
         );
         let color = self.text_color(ThemeColor::Text);
-        let available = width - px(FILE_TREE_PADDING * 2.0);
+        let inset = titlebar_inset(origin.y, origin.x, self.window.is_fullscreen());
+        let available = (width - inset - px(FILE_TREE_PADDING * 2.0)).max(px(0.0));
         let window = &*self.window;
         let title = fit_framed("", &printable(&tree.header), "", |text| {
             shape_chrome(window, text, color).width <= available
         });
         let glyphs = shape_chrome(window, &title, color);
-        let left = origin.x + px(FILE_TREE_PADDING);
+        let left = origin.x + inset + px(FILE_TREE_PADDING);
         self.prepaint.header.push((point(left, origin.y), glyphs));
     }
 

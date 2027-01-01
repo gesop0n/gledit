@@ -30,6 +30,19 @@ pub mod tokens {
     pub const ACCENT_WIDTH_PX: f32 = 2.0;
     pub const SCROLL_THUMB_WIDTH_PX: f32 = 3.0;
 
+    /// 統合タイトルバー帯の高さ（ADR-0055）。リンクするmacOS 14.4 SDKの標準タイトルバーと
+    /// 同じ高さにして、本文が標準のタイトルバーを表示する場合より狭くならないようにする。
+    pub const TITLEBAR_HEIGHT_PX: f32 = 28.0;
+    /// 信号ボタンの左端の位置。
+    pub const TRAFFIC_LIGHT_X_PX: f32 = 7.0;
+    /// 信号ボタンの上下の余白。GPUIは標準のタイトルバーの高さを「ボタンの高さ＋この値の2倍」に
+    /// するため、SDK 14.4の高さ16pxのボタンでは帯の高さと一致する。
+    pub const TRAFFIC_LIGHT_Y_PX: f32 = (TITLEBAR_HEIGHT_PX - 16.0) / 2.0;
+    /// 信号ボタンを避けるために、帯の左端に空ける幅。macOS 26の外観ではボタンの間隔が広がり、
+    /// 右端が67pxになるため、その先にも余白が残る幅にする。信号ボタンはmacOSにしかないため、
+    /// ほかのOSでは空けない。
+    pub const TRAFFIC_LIGHT_RESERVE_PX: f32 = if cfg!(target_os = "macos") { 78.0 } else { 0.0 };
+
     /// タブや見出しなどのクロームの書体。gpuiがOSのシステムサンセリフへ解決する名前。
     pub const CHROME_FONT_FAMILY: &str = ".SystemUIFont";
 }

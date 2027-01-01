@@ -1,5 +1,5 @@
-//! ペインごとの本文、ガター、タブ一覧の描画（ADR-0012、ADR-0023）と、その上に重ねる読み取り専用
-//! ポップアップの描画（ADR-0032）。
+//! ペインごとの本文、ガター、上部の帯（タブ一覧か見出し）の描画（ADR-0012、ADR-0023、
+//! ADR-0055）と、その上に重ねる読み取り専用ポップアップの描画（ADR-0032）。
 
 use std::ops::Range;
 
@@ -19,7 +19,7 @@ use crate::layout::{
     DELETED_MARKER_WIDTH_PX, DIFF_STRIP_WIDTH_PX, EditorLayout, GUTTER_PADDING_RIGHT_PX, PaneArea,
     RenderedLine, TEXT_PADDING_LEFT_PX, gutter_width,
 };
-use crate::pane_layout::{PaneFrame, TAB_BAR_HEIGHT_PX, below_tab_bar, pane_frames};
+use crate::pane_layout::{PaneFrame, below_header, pane_frames};
 use crate::popup::PopupPrepaint;
 use crate::scroll_thumb::{ShownLines, Thumb};
 use crate::theme::Theme;
@@ -48,7 +48,8 @@ struct PanePrepaint {
     cursor: Option<PaintQuad>,
     /// スクロール位置のサム。本文の上に重ねる。
     thumb: Option<Thumb>,
-    tab_bar: Option<AnyElement>,
+    /// 上部の帯のタブ一覧か見出し。
+    header: Option<AnyElement>,
     /// アクティブペインを示す線。分割していない場合は引かない。
     accent: Option<Bounds<Pixels>>,
 }
@@ -73,8 +74,10 @@ impl GleditAppView {
             .min(line_count.saturating_sub(1));
         let scroll_left = editor_view.scroll_left_column().0;
 
-        let shows_tab_bar = self.shows_tab_bar(frame.pane);
-        let viewport = below_tab_bar(frame.bounds, shows_tab_bar);
+        let tabs = workspace.pane_tab_summaries(frame.pane);
+        let header_layout =
+            self.header_layout_for(frame.bounds, tabs.as_deref().unwrap_or_default());
+        let viewport = below_header(frame.bounds, header_layout);
         let row_count = layout.visible_line_capacity(viewport.size.height) + 1;
         let body = layout.body_bounds(viewport, line_count);
         let text_x = layout.text_origin_x(body.left(), scroll_left);
@@ -93,14 +96,15 @@ impl GleditAppView {
         let number_right = viewport.left() + px(gutter_width(line_count, layout.cell_width))
             - px(GUTTER_PADDING_RIGHT_PX);
 
-        let tab_bar = shows_tab_bar
-            .then(|| workspace.pane_tab_summaries(frame.pane))
-            .flatten()
-            .map(|tabs| {
-                self.tab_bar(tabs)
-                    .w(frame.bounds.size.width)
-                    .into_any_element()
-            });
+        let window_active = window.is_window_active();
+        let header = tabs.map(|tabs| {
+            let header = if self.shows_tab_bar(frame.pane) {
+                self.tab_bar(tabs, header_layout, window_active)
+            } else {
+                self.title_band(tabs.into_iter().next(), header_layout, window_active)
+            };
+            header.w(frame.bounds.size.width).into_any_element()
+        });
         let accent = (frame.pane == workspace.active_pane()
             && workspace.pane_tree().panes().len() > 1)
             .then(|| {
@@ -126,7 +130,7 @@ impl GleditAppView {
             underlines: Vec::new(),
             cursor: None,
             thumb: None,
-            tab_bar,
+            header,
             accent,
         };
         for (row, mut line) in workspace
@@ -248,12 +252,12 @@ impl Element for EditorCanvasElement {
             .collect();
         // 要素の配置はビューを借りたままではできないため、描画内容を作った後で行う。
         for pane in &mut panes {
-            if let Some(tab_bar) = &mut pane.tab_bar {
+            if let Some(header) = &mut pane.header {
                 let available = size(
                     AvailableSpace::Definite(pane.area.bounds.size.width),
-                    AvailableSpace::Definite(px(TAB_BAR_HEIGHT_PX)),
+                    AvailableSpace::Definite(pane.area.viewport.top() - pane.area.bounds.top()),
                 );
-                tab_bar.prepaint_as_root(pane.area.bounds.origin, available, window, cx);
+                header.prepaint_as_root(pane.area.bounds.origin, available, window, cx);
             }
         }
         self.view.update(cx, |view, cx| {
@@ -262,10 +266,19 @@ impl Element for EditorCanvasElement {
             }
         });
         let view = self.view.read(cx);
+        // ポップアップがタブ一覧やバッジに重ならないように、上端に接するペインの帯のうち、
+        // 最も低い下端より下に置く（ADR-0032、ADR-0055）。
+        let popup_top = panes
+            .iter()
+            .filter(|pane| pane.area.bounds.top() == bounds.top())
+            .map(|pane| pane.area.viewport.top())
+            .fold(bounds.top(), Pixels::max);
+        let popup_area =
+            Bounds::from_corners(point(bounds.left(), popup_top), bounds.bottom_right());
         let popup = panes
             .iter()
             .find(|pane| pane.area.pane == view.workspace.active_pane())
-            .and_then(|pane| view.prepaint_popup(pane.area.body, bounds, window));
+            .and_then(|pane| view.prepaint_popup(pane.area.body, popup_area, window));
         CanvasPrepaint { panes, popup }
     }
 
@@ -344,8 +357,8 @@ impl Element for EditorCanvasElement {
                     thumb.paint(window);
                 }
 
-                if let Some(tab_bar) = &mut pane.tab_bar {
-                    tab_bar.paint(window, cx);
+                if let Some(header) = &mut pane.header {
+                    header.paint(window, cx);
                 }
                 if let Some(accent) = pane.accent {
                     window.paint_quad(fill(accent, accent_color));

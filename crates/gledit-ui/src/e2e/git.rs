@@ -8,6 +8,7 @@ use gpui::{AppContext as _, Bounds, Modifiers, Pixels};
 use super::harness::{E2eHarness, git_command, run_git, temp_dir};
 use crate::config_file;
 use crate::popup::row_text_color;
+use crate::theme::tokens::TITLEBAR_HEIGHT_PX;
 
 pub(super) const SCENARIOS: &[(&str, fn())] = &[
     (
@@ -50,7 +51,8 @@ fn e2e_git_changes_diff_view_and_gutter() {
     // 作成したリポジトリを検索ルートにする。
     let mut workspace = Workspace::new();
     workspace.open_launch_file(&path, None, None);
-    let mut harness = E2eHarness::open(workspace, 900.0, 520.0);
+    // 統合タイトルバー帯の分だけ高くして、追加した行まで本文に収める。
+    let mut harness = E2eHarness::open(workspace, 900.0, 520.0 + TITLEBAR_HEIGHT_PX);
 
     let marks = harness.cx.read_entity(&harness.view, |view, _| {
         view.workspace

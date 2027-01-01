@@ -8,8 +8,8 @@ use gledit_core::{
 use gpui::{AppContext as _, EntityInputHandler, Modifiers, point, px};
 
 use super::harness::{E2eHarness, committed_repository, file_tree_project, temp_dir};
-use crate::git_view::HEADER_HEIGHT_PX;
 use crate::layout::gutter_width;
+use crate::theme::tokens::TITLEBAR_HEIGHT_PX;
 
 pub(super) const SCENARIOS: &[(&str, fn())] = &[
     (
@@ -679,7 +679,7 @@ fn scroll_thumb_in_the_file_tree(themed: &impl Fn(Workspace) -> Workspace, name:
     assert_thumb(
         area,
         f32::from(tree.right()) - 1.0,
-        f32::from(tree.top()) + HEADER_HEIGHT_PX,
+        f32::from(tree.top()) + TITLEBAR_HEIGHT_PX,
         tree.bottom().into(),
     );
     assert_eq!(harness.tree_bounds(), Some(tree));
@@ -709,7 +709,7 @@ fn scroll_thumbs_in_the_git_view(themed: &impl Fn(Workspace) -> Workspace, name:
         let bounds = view.layout.last_viewport_bounds.expect("painted git view");
         (view.git_layout.divider_x, bounds)
     });
-    let top = f32::from(bounds.top()) + HEADER_HEIGHT_PX;
+    let top = f32::from(bounds.top()) + TITLEBAR_HEIGHT_PX;
     let bottom = f32::from(bounds.bottom());
 
     harness.scroll_at(point(divider + px(200.0), px(200.0)), 0.0, -220.0);
