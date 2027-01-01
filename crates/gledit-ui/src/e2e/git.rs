@@ -1,9 +1,13 @@
 use std::time::Duration;
 
-use gledit_core::{DiffLineKind, DiffRowKind, PaneFocus, ThemeColor, Workspace};
+use gledit_core::{
+    DiffLineKind, DiffRowKind, PaneFocus, PopupLine, PopupLineKind, ThemeColor, Workspace,
+};
 use gpui::{AppContext as _, Bounds, Modifiers, Pixels};
 
 use super::harness::{E2eHarness, git_command, run_git, temp_dir};
+use crate::config_file;
+use crate::popup::row_text_color;
 
 pub(super) const SCENARIOS: &[(&str, fn())] = &[
     (
@@ -16,7 +20,10 @@ pub(super) const SCENARIOS: &[(&str, fn())] = &[
     ),
 ];
 
-pub(super) const HUNK_SCENARIOS: &[(&str, fn())] = &[("e2e_hunk_preview", e2e_hunk_preview)];
+pub(super) const HUNK_SCENARIOS: &[(&str, fn())] = &[
+    ("e2e_hunk_preview", e2e_hunk_preview),
+    ("e2e_popup_semantic_styling", e2e_popup_semantic_styling),
+];
 
 fn e2e_git_changes_diff_view_and_gutter() {
     let temp = temp_dir("git");
@@ -236,6 +243,75 @@ fn e2e_git_branch_in_the_status_bar() {
     let _ = std::fs::remove_dir_all(&temp);
 }
 
+/// ポップアップの枠と余白の分だけ、内側から内容が始まる。
+const POPUP_INSET: (f32, f32) = (9.0, 5.0);
+
+fn next_hunk(harness: &mut E2eHarness) {
+    harness.press_key("]", Some("]"), Modifiers::none());
+    harness.press_key("c", Some("c"), Modifiers::none());
+}
+
+/// `<Space>hp` を押し、描画したポップアップの範囲と行を返す。
+fn preview_hunk(harness: &mut E2eHarness) -> (Bounds<Pixels>, Vec<PopupLine>) {
+    harness.press_key("space", Some(" "), Modifiers::none());
+    harness.press_key("h", Some("h"), Modifiers::none());
+    harness.press_key("p", Some("p"), Modifiers::none());
+    let bounds = harness.popup_bounds().expect("a hunk preview");
+    let lines = harness.cx.read_entity(&harness.view, |view, _| {
+        view.workspace.popup().expect("a popup").lines.clone()
+    });
+    (bounds, lines)
+}
+
+fn described(lines: &[PopupLine]) -> Vec<(PopupLineKind, &str, Option<&str>)> {
+    lines
+        .iter()
+        .map(|line| (line.kind, line.text.as_str(), line.warning))
+        .collect()
+}
+
+/// ポップアップの `row` 行目の内容を描く領域。
+fn popup_row(harness: &E2eHarness, popup: Bounds<Pixels>, row: usize) -> (f32, f32, f32, f32) {
+    let line_height = harness.line_height();
+    let top = f32::from(popup.top()) + POPUP_INSET.1 + line_height * row as f32;
+    (
+        f32::from(popup.left()) + POPUP_INSET.0,
+        top,
+        f32::from(popup.right()) - POPUP_INSET.0,
+        top + line_height,
+    )
+}
+
+/// 撮影した画像の `row` 行目の帯が種別の色で塗られ、その種別の文字色の画素があるか。
+fn assert_popup_row(
+    harness: &E2eHarness,
+    image: &(u32, u32, Vec<u8>),
+    popup: Bounds<Pixels>,
+    row: usize,
+    kind: PopupLineKind,
+) {
+    let theme = harness.theme();
+    let background = theme.color(ThemeColor::PopupBackground);
+    let band = match kind {
+        PopupLineKind::Header => theme.color(ThemeColor::PopupHeaderBackground),
+        PopupLineKind::Removed => background.blend(theme.color(ThemeColor::DiffRemovedRow)),
+        PopupLineKind::Note | PopupLineKind::Body | PopupLineKind::Omission => background,
+    };
+    let text = row_text_color(&theme, kind);
+    let area = popup_row(harness, popup, row);
+    // 右の余白には文字がない。
+    let (x, y) = (f32::from(popup.right()) - 4.0, (area.1 + area.3) / 2.0);
+    assert!(
+        harness.is_exactly(image, x, y, band),
+        "row {row} ({kind:?}): {:?} is not {band:?}",
+        harness.pixel(image, x, y)
+    );
+    assert!(
+        harness.region_paints(image, area, text),
+        "row {row} ({kind:?}) has no text"
+    );
+}
+
 /// `]c` でハンクへ移り、`<Space>hp` の変更前の内容がカーソル位置のポップアップに描かれる。
 fn e2e_hunk_preview() {
     let temp = temp_dir("hunk_preview");
@@ -255,45 +331,29 @@ fn e2e_hunk_preview() {
     workspace.open_launch_file(&path, None, None);
     let mut harness = E2eHarness::open(workspace, 760.0, 520.0);
 
-    let next_hunk = |harness: &mut E2eHarness| {
-        harness.press_key("]", Some("]"), Modifiers::none());
-        harness.press_key("c", Some("c"), Modifiers::none());
-    };
-    let preview = |harness: &mut E2eHarness| {
-        harness.press_key("space", Some(" "), Modifiers::none());
-        harness.press_key("h", Some("h"), Modifiers::none());
-        harness.press_key("p", Some("p"), Modifiers::none());
-        let bounds = harness.popup_bounds().expect("a hunk preview");
-        let lines = harness.cx.read_entity(&harness.view, |view, _| {
-            view.workspace.popup().expect("a popup").lines.clone()
-        });
-        (bounds, lines)
-    };
-    const INSET: (f32, f32) = (9.0, 5.0);
     let line_height = harness.line_height();
-    let row = |popup: Bounds<Pixels>, row: usize| {
-        let top = f32::from(popup.top()) + INSET.1 + line_height * row as f32;
-        (
-            f32::from(popup.left()) + INSET.0,
-            top,
-            f32::from(popup.right()) - INSET.0,
-            top + line_height,
-        )
-    };
     let theme = harness.theme();
-    let text = theme.color(ThemeColor::Text);
-    let panel = theme.color(ThemeColor::PanelBackground);
+    let header = theme.color(ThemeColor::PopupHeaderBackground);
+    let conflict = theme.color(ThemeColor::StatusConflict);
 
     next_hunk(&mut harness);
     assert_eq!(harness.cursor(), (4, 1));
     assert_eq!(harness.status(), "Hunk 1/2");
 
-    let (popup, shown) = preview(&mut harness);
+    let (popup, shown) = preview_hunk(&mut harness);
     assert_eq!(
-        shown,
+        described(&shown),
         [
-            "Hunk 1/2 (Modified -1 +1) [saved]",
-            "-     value05 := 5 // 変更前の日本語コメント",
+            (
+                PopupLineKind::Header,
+                "Hunk 1/2 (Modified -1 +1) [saved]",
+                None
+            ),
+            (
+                PopupLineKind::Removed,
+                "-     value05 := 5 // 変更前の日本語コメント",
+                None
+            ),
         ]
     );
     // タブの後ろのカーソルは、4表示列目にある。
@@ -305,9 +365,10 @@ fn e2e_hunk_preview() {
         f32::from(popup.right()) - 12.0,
         f32::from(popup.top()) + 3.0,
     );
-    assert!(harness.is_exactly(&image, inside.0, inside.1, panel));
-    assert!(harness.region_paints(&image, row(popup, 0), text));
-    assert!(harness.region_paints(&image, row(popup, 1), text));
+    assert!(harness.is_exactly(&image, inside.0, inside.1, header));
+    assert_popup_row(&harness, &image, popup, 0, PopupLineKind::Header);
+    assert_popup_row(&harness, &image, popup, 1, PopupLineKind::Removed);
+    assert!(!harness.region_paints(&image, popup_row(&harness, popup, 0), conflict));
 
     harness.press_key("escape", None, Modifiers::none());
     assert_eq!(harness.popup_bounds(), None);
@@ -319,17 +380,133 @@ fn e2e_hunk_preview() {
     harness.press_key("a", Some("A"), Modifiers::shift());
     harness.type_text(" // edited");
     harness.press_key("escape", None, Modifiers::none());
-    let (popup, shown) = preview(&mut harness);
+    let (popup, shown) = preview_hunk(&mut harness);
     assert_eq!(
-        shown,
+        described(&shown),
         [
-            "Hunk 2/2 (Deleted -1 +0) [saved; unsaved edits]",
-            "- value20 := 20",
+            (
+                PopupLineKind::Header,
+                "Hunk 2/2 (Deleted -1 +0)",
+                Some("saved; unsaved edits")
+            ),
+            (PopupLineKind::Removed, "- value20 := 20", None),
         ]
     );
     let image = harness.capture("74_hunk_preview_unsaved");
-    assert!(harness.region_paints(&image, row(popup, 0), text));
-    assert!(harness.region_paints(&image, row(popup, 1), text));
+    assert_popup_row(&harness, &image, popup, 0, PopupLineKind::Header);
+    assert_popup_row(&harness, &image, popup, 1, PopupLineKind::Removed);
+    assert!(harness.region_paints(&image, popup_row(&harness, popup, 0), conflict));
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// ハンクの区切り、未保存の注意書き、折り返した削除行の色が、Mocha、Latte、狭いウィンドウで
+/// 保たれる。大きな文字でも、注意書きはポップアップの幅に収まる。
+fn e2e_popup_semantic_styling() {
+    use PopupLineKind::{Header, Removed};
+
+    let temp = temp_dir("popup_styling");
+    let path = temp.join("values.txt");
+    let mut lines: Vec<String> = (1..=10).map(|n| format!("value{n:02} := {n}")).collect();
+    // 72列で3行になる長さ。
+    lines[2] = format!(
+        "summary := \"{}\"",
+        "変更前の長い説明と legacy value ".repeat(5)
+    );
+    std::fs::write(&path, format!("{}\n", lines.join("\n"))).expect("write values.txt");
+    assert!(run_git(&temp, &["init", "-q"]));
+    assert!(run_git(&temp, &["add", "-A"]));
+    assert!(run_git(&temp, &["commit", "-q", "-m", "initial"]));
+    lines[2] = "summary := \"短い説明\"".to_string();
+    lines.remove(6);
+    std::fs::write(&path, format!("{}\n", lines.join("\n"))).expect("change values.txt");
+    let config = temp.join("config.toml");
+    std::fs::write(&config, "").expect("write the config file");
+
+    let mut workspace = Workspace::new();
+    workspace.open_launch_file(&path, None, None);
+    config_file::load_at_startup(&mut workspace, Some(config.clone()));
+    let mut harness = E2eHarness::open(workspace, 760.0, 520.0);
+
+    // 4行目から末尾を削除すると、後ろのハンクが先のハンクと同じ停止行に並ぶ。
+    harness.press_key("4", Some("4"), Modifiers::none());
+    harness.press_key("g", Some("G"), Modifiers::shift());
+    harness.press_key("d", Some("d"), Modifiers::none());
+    harness.press_key("g", Some("G"), Modifiers::shift());
+    assert_eq!(harness.cursor(), (2, 0));
+
+    let conflict_in_headers =
+        |harness: &E2eHarness, image: &(u32, u32, Vec<u8>), popup, rows: &[usize]| {
+            let conflict = harness.theme().color(ThemeColor::StatusConflict);
+            rows.iter()
+                .all(|&row| harness.region_paints(image, popup_row(harness, popup, row), conflict))
+        };
+    let kinds = [Header, Removed, Removed, Removed, Header, Removed];
+    for (name, config_content) in [
+        ("78_popup_semantic_styling", ""),
+        (
+            "78_popup_semantic_styling_latte",
+            "[theme]\npreset = \"catppuccin-latte\"\n",
+        ),
+    ] {
+        std::fs::write(&config, config_content).expect("write the config file");
+        harness.command("reload-config");
+
+        let (popup, shown) = preview_hunk(&mut harness);
+
+        let shown_kinds: Vec<_> = shown.iter().map(|line| line.kind).collect();
+        assert_eq!(shown_kinds, kinds, "{name}: {shown:?}");
+        let image = harness.capture(name);
+        for (row, kind) in kinds.into_iter().enumerate() {
+            assert_popup_row(&harness, &image, popup, row, kind);
+        }
+        assert!(
+            conflict_in_headers(&harness, &image, popup, &[0, 4]),
+            "{name}"
+        );
+    }
+
+    // 狭いウィンドウでは、注意書きを次の行に分け、削除行を折り返し直す。
+    std::fs::write(&config, "").expect("write the config file");
+    harness.command("reload-config");
+    harness.resize(380.0, 520.0);
+    let (popup, _) = preview_hunk(&mut harness);
+    let rows = [
+        Header, Header, Removed, Removed, Removed, Removed, Removed, Header, Header, Removed,
+    ];
+    let height = harness.line_height() * rows.len() as f32 + POPUP_INSET.1 * 2.0;
+    assert!(
+        (f32::from(popup.size.height) - height).abs() < 0.01,
+        "{popup:?}"
+    );
+    let image = harness.capture("78_popup_semantic_styling_narrow");
+    for (row, kind) in rows.into_iter().enumerate() {
+        // 注意書きだけの行には、見出しの文字がない。
+        if kind == Removed || row == 0 || row == 7 {
+            assert_popup_row(&harness, &image, popup, row, kind);
+        }
+    }
+    assert!(conflict_in_headers(&harness, &image, popup, &[1, 8]));
+
+    // 大きな文字では、注意書きだけの行にも元の長さが収まらない。
+    std::fs::write(&config, "[editor]\nfont_size = 40\n").expect("write the config file");
+    harness.command("reload-config");
+    let (popup, _) = preview_hunk(&mut harness);
+    let image = harness.capture("78_popup_semantic_styling_large_font");
+    assert!(f32::from(popup.right()) <= 380.0 - 8.0, "{popup:?}");
+    // 見出しは2行に折り返り、3行目が注意書きになる。バッジは右の余白まで伸びない。
+    assert!(conflict_in_headers(&harness, &image, popup, &[2]));
+    let badge_row = popup_row(&harness, popup, 2);
+    let (x, y) = (
+        f32::from(popup.right()) - 4.0,
+        (badge_row.1 + badge_row.3) / 2.0,
+    );
+    let header = harness.theme().color(ThemeColor::PopupHeaderBackground);
+    assert!(
+        harness.is_exactly(&image, x, y, header),
+        "the badge reaches the edge: {:?}",
+        harness.pixel(&image, x, y)
+    );
 
     let _ = std::fs::remove_dir_all(&temp);
 }

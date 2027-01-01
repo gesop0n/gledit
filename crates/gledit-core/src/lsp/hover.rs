@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::display::PopupRows;
+use crate::display::{PopupLineKind, PopupRows};
 
 /// `contents` の `MarkupContent`、`MarkedString`、`MarkedString[]` を行にする。`null` など、
 /// 表示する文字がない応答では空になる。
@@ -27,9 +27,9 @@ pub(crate) fn parse_hover(result: &Value, tab_width: usize) -> PopupRows {
                 continue;
             }
             if std::mem::take(&mut blank) && rows.count() > 0 {
-                rows.push("", "", tab_width);
+                rows.push(PopupLineKind::Body, "", "", tab_width);
             }
-            rows.push("", line, tab_width);
+            rows.push(PopupLineKind::Body, "", line, tab_width);
         }
     }
     rows

@@ -10,7 +10,7 @@ use super::lifecycle_tests::{status, text, titles};
 use super::lsp_tests::summary;
 use super::picker_tests::write;
 use super::{Focus, PaneFocus, PopupKind};
-use crate::{BackgroundKind, KeyEvent, VimMode, VimOutcome};
+use crate::{BackgroundKind, KeyEvent, PopupLine, PopupLineKind, VimMode, VimOutcome};
 
 const HOVER: &str = "textDocument/hover";
 
@@ -45,7 +45,8 @@ fn showing_hover() -> Session {
 
 #[track_caller]
 fn popup_lines(session: &Session) -> Vec<String> {
-    session.ws.popup().expect("a popup").lines.clone()
+    let popup = session.ws.popup().expect("a popup");
+    popup.lines.iter().map(|line| line.text.clone()).collect()
 }
 
 fn search_highlights(session: &Session) -> Vec<usize> {
@@ -89,7 +90,14 @@ fn k_sends_pending_changes_then_shows_the_hover_at_the_utf16_cursor() {
     let popup = session.ws.popup().expect("a popup");
     assert_eq!(popup.kind, PopupKind::Hover);
     assert_eq!(popup.anchor, session.ws.view().selection().head);
-    assert_eq!(popup.lines, ["func helper()"]);
+    assert_eq!(
+        popup.lines,
+        [PopupLine {
+            kind: PopupLineKind::Body,
+            text: "func helper()".to_string(),
+            warning: None,
+        }]
+    );
     assert_eq!(popup.truncated_lines, 0);
 }
 
@@ -217,6 +225,37 @@ fn long_lines_wrap_within_72_columns_without_splitting_graphemes() {
 }
 
 #[test]
+fn markdown_list_items_in_a_hover_stay_body_text() {
+    let mut session = at_call();
+    let long_item = format!("- {}", "a".repeat(80));
+
+    hover(
+        &mut session,
+        json!({"contents": {"kind": "markdown", "value": format!("Options:\n\n- first\n{long_item}")}}),
+    );
+
+    assert_eq!(
+        popup_lines(&session),
+        [
+            "Options:".to_string(),
+            String::new(),
+            "- first".to_string(),
+            format!("- {}", "a".repeat(70)),
+            "a".repeat(10),
+        ]
+    );
+    let popup = session.ws.popup().expect("a popup");
+    assert!(
+        popup
+            .lines
+            .iter()
+            .all(|line| line.kind == PopupLineKind::Body && line.warning.is_none()),
+        "{:?}",
+        popup.lines
+    );
+}
+
+#[test]
 fn a_hover_over_16_lines_keeps_15_and_counts_the_rest() {
     let numbered = |count: usize| (1..=count).map(|n| n.to_string()).collect::<Vec<_>>();
     for (count, hidden) in [(16, 0), (17, 2), (40, 25)] {
@@ -232,6 +271,12 @@ fn a_hover_over_16_lines_keeps_15_and_counts_the_rest() {
         assert_eq!(popup_lines(&session), expected, "{count}");
         let popup = session.ws.popup().expect("a popup");
         assert_eq!(popup.truncated_lines, hidden, "{count}");
+        let omitted = popup
+            .lines
+            .iter()
+            .filter(|line| line.kind == PopupLineKind::Omission)
+            .count();
+        assert_eq!(omitted, usize::from(hidden > 0), "{count}");
     }
 
     // 折り返した行も、1行ずつ数える。

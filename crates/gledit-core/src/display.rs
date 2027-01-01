@@ -115,25 +115,49 @@ const POPUP_COLUMNS: usize = 72;
 /// 読み取り専用ポップアップの最大行数。省略した行数の案内も含む（ADR-0032）。
 pub(crate) const POPUP_LINES: usize = 16;
 
+/// 読み取り専用ポップアップの行の意味（ADR-0041）。表示する側は、色と帯を種別ごとに決める。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupLineKind {
+    /// ハンクの見出し。
+    Header,
+    /// 削除されて、本文にない行。
+    Removed,
+    /// 内容の代わりに表示する補足。
+    Note,
+    /// ホバーの本文。
+    Body,
+    /// 表示しない行数の案内。
+    Omission,
+}
+
+/// 読み取り専用ポップアップの、表示上の1行。折り返した行は、元の行の種別を引き継ぐ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PopupLine {
+    pub kind: PopupLineKind,
+    pub text: String,
+    /// 見出しに添える注意書き。`text` には含まない。
+    pub warning: Option<&'static str>,
+}
+
 /// 読み取り専用ポップアップに表示する行。先頭の [`POPUP_LINES`] 行だけを保持し、後の行は文字列を
 /// 作らずに数える。削除した行は、圧縮したJSONのように1行がきわめて長い場合がある。
 #[derive(Debug, Default)]
 pub(crate) struct PopupRows {
-    kept: Vec<String>,
+    kept: Vec<PopupLine>,
     count: usize,
 }
 
 impl PopupRows {
     /// `line` を [`POPUP_COLUMNS`] 表示列以下に折り返して追加する。タブ以外の制御文字は置き換え、
     /// タブは `line` の先頭を基準に展開する。`prefix` は最初の行の先頭に付ける。
-    pub(crate) fn push(&mut self, prefix: &str, line: &str, tab_width: usize) {
+    pub(crate) fn push(&mut self, kind: PopupLineKind, prefix: &str, line: &str, tab_width: usize) {
         let replaced = |ch: char| ch.is_control() && ch != '\t';
         let line = if line.contains(replaced) {
             Cow::Owned(line.replace(replaced, "\u{fffd}"))
         } else {
             Cow::Borrowed(line)
         };
-        let mut row = self.open_row(prefix);
+        let mut row = self.open_row(kind, prefix);
         let mut columns = display_width(prefix, 1);
         for (grapheme, _, width) in grapheme_columns(&line, tab_width) {
             // タブは空白にするため、行の境目で分けられる。
@@ -145,16 +169,32 @@ impl PopupRows {
             for _ in 0..cells {
                 if columns > 0 && columns + cell_width > POPUP_COLUMNS {
                     self.close_row(row);
-                    row = self.open_row("");
+                    row = self.open_row(kind, "");
                     columns = 0;
                 }
                 if let Some(row) = &mut row {
-                    row.push_str(cell);
+                    row.text.push_str(cell);
                 }
                 columns += cell_width;
             }
         }
         self.close_row(row);
+    }
+
+    /// 見出しを追加する。`warning` は、折り返した見出しの最後の行に添える。
+    pub(crate) fn push_header(
+        &mut self,
+        title: &str,
+        warning: Option<&'static str>,
+        tab_width: usize,
+    ) {
+        self.push(PopupLineKind::Header, "", title, tab_width);
+        // 保持した行が総数と同じなら、末尾は今追加した見出しの行。
+        if self.kept.len() == self.count
+            && let Some(last) = self.kept.last_mut()
+        {
+            last.warning = warning;
+        }
     }
 
     /// 追加した行の総数。保持していない行も含む。
@@ -163,16 +203,20 @@ impl PopupRows {
     }
 
     /// 保持している先頭の行。
-    pub(crate) fn into_kept(self) -> Vec<String> {
+    pub(crate) fn into_kept(self) -> Vec<PopupLine> {
         self.kept
     }
 
-    /// 次の行を保持する場合は、`prefix` で始まる文字列を返す。
-    fn open_row(&self, prefix: &str) -> Option<String> {
-        (self.kept.len() < POPUP_LINES).then(|| prefix.to_string())
+    /// 次の行を保持する場合は、`prefix` で始まる行を返す。
+    fn open_row(&self, kind: PopupLineKind, prefix: &str) -> Option<PopupLine> {
+        (self.kept.len() < POPUP_LINES).then(|| PopupLine {
+            kind,
+            text: prefix.to_string(),
+            warning: None,
+        })
     }
 
-    fn close_row(&mut self, row: Option<String>) {
+    fn close_row(&mut self, row: Option<PopupLine>) {
         self.count += 1;
         self.kept.extend(row);
     }

@@ -597,7 +597,9 @@ fn e2e_lsp_hover() {
     };
     let popup_lines = |harness: &E2eHarness| {
         harness.cx.read_entity(&harness.view, |view, _| {
-            view.workspace.popup().map(|popup| popup.lines.clone())
+            let popup = view.workspace.popup()?;
+            let lines = popup.lines.iter().map(|line| line.text.clone());
+            Some(lines.collect::<Vec<_>>())
         })
     };
     const INSET: (f32, f32) = (9.0, 5.0);
@@ -704,7 +706,7 @@ fn e2e_lsp_hover() {
     let image = harness.capture("66_hover_truncated_cjk");
     assert!(harness.region_paints(&image, row(popup, line_height, 0), text));
     let note = row(popup, line_height, 15);
-    let muted = theme.color(ThemeColor::GutterForeground);
+    let muted = crate::popup::row_text_color(&theme, gledit_core::PopupLineKind::Omission);
     assert!(harness.region_paints(&image, note, muted));
     assert!(!harness.region_paints(&image, note, text));
 

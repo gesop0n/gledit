@@ -47,7 +47,7 @@ pub use config::{
     IndentOverride, LanguageConfig, LspSpec, ThemeColor, ThemeConfig, ThemePreset, config_path,
     parse_config,
 };
-pub use display::{DisplayCell, DisplayLine, fit_end, fit_path};
+pub use display::{DisplayCell, DisplayLine, PopupLine, PopupLineKind, fit_end, fit_path};
 pub use effect::{
     ConfigFileResult, DirectoryId, LoadResult, RequestId, TaskSlot, WorkspaceEffect, WorkspaceEvent,
 };

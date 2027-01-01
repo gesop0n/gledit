@@ -1,9 +1,11 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use gledit_core::{DisplayLine, EditorConfig, Focus, PaneId, Workspace};
 use gpui::{Bounds, Font, Pixels, Point, ShapedLine, SharedString, point, px};
 
 use crate::pane_layout::pane_at;
+use crate::popup::PopupMotion;
 
 pub const TEXT_PADDING_LEFT_PX: f32 = 12.0;
 /// ガターの左端にある、差分マーカーを描く帯の幅。
@@ -61,6 +63,9 @@ pub struct EditorLayout {
     pub status_branch: Option<String>,
     /// 直近に描画した読み取り専用ポップアップの範囲。表示していない場合は `None`。
     pub popup_bounds: Option<Bounds<Pixels>>,
+    /// 閉じたポップアップのフェードアウト。描画内容を作る間はビューを借りるだけのため、`RefCell`
+    /// に持つ。
+    pub(crate) popup_motion: RefCell<PopupMotion>,
     /// 直近に描画したペイン。Gitビューの表示中は空。
     pub panes: Vec<PaneArea>,
     /// Painted command line, present while in Command mode.
@@ -111,6 +116,7 @@ impl Default for EditorLayout {
             status_path: None,
             status_branch: None,
             popup_bounds: None,
+            popup_motion: RefCell::default(),
             panes: Vec::new(),
             command_line: None,
             picker_query: None,

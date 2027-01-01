@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::{DiskState, Overlay, PaneFocus, Workspace};
 use crate::DocumentId;
-use crate::display::{PopupRows, display_width};
+use crate::display::{PopupLineKind, PopupRows, display_width};
 use crate::editor::clamp_normal_cursor;
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::git::{
@@ -472,10 +472,11 @@ impl Workspace {
         let tab_width = self.tab_width();
         let stops = self.hunk_stop_lines();
         let document = self.document();
-        let saved = if document.is_dirty() {
-            "saved; unsaved edits"
+        // 差分は保存した内容が基準のため、未保存の編集があれば見出しに注意書きを添える。
+        let (saved, warning) = if document.is_dirty() {
+            ("", Some("saved; unsaved edits"))
         } else {
-            "saved"
+            (" [saved]", None)
         };
         let mut rows = PopupRows::default();
         for (index, (hunk, stop)) in document.hunks().iter().zip(&stops).enumerate() {
@@ -487,17 +488,18 @@ impl Workspace {
                 continue;
             }
             let heading = format!(
-                "Hunk {}/{} ({}) [{saved}]",
+                "Hunk {}/{} ({}){saved}",
                 index + 1,
                 stops.len(),
                 change_summary(hunk),
             );
-            rows.push("", &heading, tab_width);
+            rows.push_header(&heading, warning, tab_width);
             if hunk.removed_lines.is_empty() {
-                rows.push("", "(Added lines; no previous content in HEAD)", tab_width);
+                let note = "(Added lines; no previous content in HEAD)";
+                rows.push(PopupLineKind::Note, "", note, tab_width);
             }
             for removed in &hunk.removed_lines {
-                rows.push("- ", removed, tab_width);
+                rows.push(PopupLineKind::Removed, "- ", removed, tab_width);
             }
         }
         if rows.count() == 0 {

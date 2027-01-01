@@ -6,7 +6,7 @@ use super::editing_tests::{TempDir, press, run_with_line_diff, type_keys};
 use super::lifecycle_tests::{status, text};
 use super::{Focus, PaneFocus, PopupKind, Workspace};
 use crate::{
-    DIFF_LINE_LIMIT, KeyEvent, VimMode, VimOutcome, WorkspaceEffect, WorkspaceEvent,
+    DIFF_LINE_LIMIT, KeyEvent, PopupLineKind, VimMode, VimOutcome, WorkspaceEffect, WorkspaceEvent,
     parse_document_diff,
 };
 
@@ -48,8 +48,24 @@ fn cursor(ws: &Workspace) -> (usize, usize) {
 
 #[track_caller]
 fn popup_lines(ws: &Workspace) -> Vec<String> {
-    ws.popup().expect("a popup").lines.clone()
+    let popup = ws.popup().expect("a popup");
+    popup.lines.iter().map(|line| line.text.clone()).collect()
 }
+
+#[track_caller]
+fn popup_kinds(ws: &Workspace) -> Vec<PopupLineKind> {
+    let popup = ws.popup().expect("a popup");
+    popup.lines.iter().map(|line| line.kind).collect()
+}
+
+/// 各行の注意書き。
+#[track_caller]
+fn popup_warnings(ws: &Workspace) -> Vec<Option<&str>> {
+    let popup = ws.popup().expect("a popup");
+    popup.lines.iter().map(|line| line.warning).collect()
+}
+
+const UNSAVED: Option<&str> = Some("saved; unsaved edits");
 
 fn jump_back(ws: &mut Workspace) {
     ws.handle_key(KeyEvent::ctrl_char('o'));
@@ -142,12 +158,15 @@ fn hunks_that_share_a_stop_line_are_visited_together() {
     assert_eq!(
         popup_lines(&ws),
         [
-            "Hunk 1/2 (Deleted -1 +1) [saved; unsaved edits]",
+            "Hunk 1/2 (Deleted -1 +1)",
             "- old a",
-            "Hunk 2/2 (Deleted -1 +0) [saved; unsaved edits]",
+            "Hunk 2/2 (Deleted -1 +0)",
             "- gone",
         ]
     );
+    use PopupLineKind::{Header, Removed};
+    assert_eq!(popup_kinds(&ws), [Header, Removed, Header, Removed]);
+    assert_eq!(popup_warnings(&ws), [UNSAVED, None, UNSAVED, None]);
 }
 
 #[test]
@@ -196,8 +215,13 @@ fn hunk_commands_keep_a_save_failure_on_screen() {
 
 #[test]
 fn space_hp_shows_what_the_hunk_at_the_cursor_replaced() {
-    let cases: [(&str, [&str; 2]); 3] = [
-        ("3G", ["Hunk 1/4 (Modified -1 +1) [saved]", "- old a"]),
+    use PopupLineKind::{Header, Note, Removed};
+    let cases: [(&str, [&str; 2], [PopupLineKind; 2]); 3] = [
+        (
+            "3G",
+            ["Hunk 1/4 (Modified -1 +1) [saved]", "- old a"],
+            [Header, Removed],
+        ),
         // 追加ハンクは、範囲内のどの行からも表示できる。
         (
             "6G",
@@ -205,16 +229,23 @@ fn space_hp_shows_what_the_hunk_at_the_cursor_replaced() {
                 "Hunk 2/4 (Added -0 +2) [saved]",
                 "(Added lines; no previous content in HEAD)",
             ],
+            [Header, Note],
         ),
-        ("7G", ["Hunk 3/4 (Deleted -1 +0) [saved]", "- gone"]),
+        (
+            "7G",
+            ["Hunk 3/4 (Deleted -1 +0) [saved]", "- gone"],
+            [Header, Removed],
+        ),
     ];
-    for (keys, expected) in cases {
+    for (keys, expected, kinds) in cases {
         let (_dir, mut ws) = opened(DIFF);
         press(&mut ws, keys);
 
         press(&mut ws, " hp");
 
         assert_eq!(popup_lines(&ws), expected, "{keys:?}");
+        assert_eq!(popup_kinds(&ws), kinds, "{keys:?}");
+        assert_eq!(popup_warnings(&ws), [None, None], "{keys:?}");
         let popup = ws.popup().expect("a popup");
         assert_eq!(popup.kind, PopupKind::GitHunk);
         assert_eq!(popup.anchor, ws.view().selection().head);
@@ -258,19 +289,15 @@ fn a_preview_follows_unsaved_edits_and_says_that_the_diff_is_of_the_saved_file()
     let (_dir, mut ws) = opened(DIFF);
 
     press(&mut ws, "ggOx\x1b4G hp");
-    assert_eq!(
-        popup_lines(&ws),
-        [
-            "Hunk 1/4 (Modified -1 +1) [saved; unsaved edits]",
-            "- old a"
-        ]
-    );
+    assert_eq!(popup_lines(&ws), ["Hunk 1/4 (Modified -1 +1)", "- old a"]);
+    assert_eq!(popup_warnings(&ws), [UNSAVED, None]);
 
     press(&mut ws, "\x1bu3G hp");
     assert_eq!(
         popup_lines(&ws),
         ["Hunk 1/4 (Modified -1 +1) [saved]", "- old a"]
     );
+    assert_eq!(popup_warnings(&ws), [None, None]);
 }
 
 /// 先頭の行より前にあった `removed` を削除したハンクだけの差分。
@@ -311,6 +338,8 @@ fn removed_lines_are_expanded_and_wrapped_within_72_columns() {
             "- ".to_string(),
         ]
     );
+    // 行頭に `- ` がない折り返した行も、削除した行。
+    assert_eq!(popup_kinds(&ws)[1..], [PopupLineKind::Removed; 9]);
 }
 
 #[test]
@@ -320,11 +349,12 @@ fn a_preview_over_16_rows_counts_the_rows_left_out() {
 
     press(&mut ws, " hp");
 
-    let popup = ws.popup().expect("a popup");
-    assert_eq!(popup.lines.len(), 16);
-    assert_eq!(popup.lines[14], "- 14");
-    assert_eq!(popup.lines[15], "… (6 more lines)");
-    assert_eq!(popup.truncated_lines, 6);
+    let lines = popup_lines(&ws);
+    assert_eq!(lines.len(), 16);
+    assert_eq!(lines[14], "- 14");
+    assert_eq!(lines[15], "… (6 more lines)");
+    assert_eq!(popup_kinds(&ws)[15], PopupLineKind::Omission);
+    assert_eq!(ws.popup().expect("a popup").truncated_lines, 6);
 }
 
 #[test]
@@ -338,15 +368,15 @@ fn a_single_very_long_removed_line_keeps_15_rows_and_counts_the_rest() {
 
         press(&mut ws, " hp");
 
-        let popup = ws.popup().expect("a popup");
         let mut expected = vec![
             "Hunk 1/1 (Deleted -1 +0) [saved]".to_string(),
             format!("- {first_row}"),
         ];
         expected.resize(15, next_row);
         expected.push(format!("… ({hidden} more lines)"));
-        assert_eq!(popup.lines, expected);
-        assert_eq!(popup.truncated_lines, hidden);
+        assert_eq!(popup_lines(&ws), expected);
+        assert_eq!(popup_kinds(&ws)[1..15], [PopupLineKind::Removed; 14]);
+        assert_eq!(ws.popup().expect("a popup").truncated_lines, hidden);
     }
 }
 

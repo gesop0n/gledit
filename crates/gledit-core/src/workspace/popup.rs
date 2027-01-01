@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::Workspace;
 use super::lsp_request::Origin;
 use crate::ByteOffset;
-use crate::display::{POPUP_LINES, PopupRows};
+use crate::display::{POPUP_LINES, PopupLine, PopupLineKind, PopupRows};
 use crate::lsp::{LspServerId, ServerGeneration, parse_hover};
 
 /// ポップアップに表示する内容の種類。
@@ -25,7 +25,7 @@ pub struct ReadOnlyPopup {
     /// 表示位置の基準にする、表示中の文書内の位置。
     pub anchor: ByteOffset,
     /// 表示する行。上限を超えた場合の最終行は、表示しない行数の案内。
-    pub lines: Vec<String>,
+    pub lines: Vec<PopupLine>,
     /// 上限を超えたため表示しない行数。
     pub truncated_lines: usize,
 }
@@ -46,7 +46,11 @@ impl ReadOnlyPopup {
         if count > Self::MAX_LINES {
             truncated_lines = count - (Self::MAX_LINES - 1);
             lines.truncate(Self::MAX_LINES - 1);
-            lines.push(Self::omission_note(truncated_lines));
+            lines.push(PopupLine {
+                kind: PopupLineKind::Omission,
+                text: Self::omission_note(truncated_lines),
+                warning: None,
+            });
         }
         Self {
             kind,
