@@ -9,6 +9,7 @@ pub mod effect;
 pub mod file_io;
 mod file_operation;
 mod file_tree;
+mod file_tree_git;
 mod file_walk;
 pub mod formatter;
 mod fuzzy;
@@ -54,6 +55,7 @@ pub use file_io::{
 };
 pub use file_operation::{EntryKind, FileOperation, FileOperationResult, OpenPath, Renamed};
 pub use file_tree::{FileTreeRow, FileTreeRowKind};
+pub use file_tree_git::FileTreeGitStatus;
 pub use file_walk::{DirectoryEntry, DirectoryEntryKind, DirectoryListing, FileListing};
 pub use formatter::{FormatterSpec, formatter_input};
 pub use fuzzy::Candidates;

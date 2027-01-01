@@ -2,12 +2,14 @@
 //!
 //! ディレクトリは読み込まず、読み込むディレクトリを呼び出し側へ返す。
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::display::display_width;
 use crate::effect::{DirectoryId, RequestId};
+use crate::file_tree_git::{FileTreeGitStatus, GitMarks};
 use crate::file_walk::{DirectoryEntry, DirectoryEntryKind, DirectoryListing};
 use crate::{FILE_TREE_INDENT, FILE_TREE_MARKER_COLUMNS};
 
@@ -27,10 +29,22 @@ pub struct FileTreeRow {
     pub name: String,
     pub depth: usize,
     pub kind: FileTreeRowKind,
+    /// Gitの変更状態。ディレクトリでは配下の変更をまとめる（ADR-0033）。
+    pub git: Option<FileTreeGitStatus>,
     /// 連結表示した行の先頭のディレクトリ。それ以外は `path` と同じ。
     pub(crate) head: PathBuf,
     /// `path` がシンボリックリンク。
     pub(crate) symlink: bool,
+}
+
+impl FileTreeRow {
+    /// 行に表示する文字列。変更があれば、名前の後ろに種別の1文字を添える。
+    pub fn label(&self) -> Cow<'_, str> {
+        match self.git {
+            Some(status) => Cow::Owned(format!("{} {}", self.name, status.mark())),
+            None => Cow::Borrowed(&self.name),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -54,6 +68,7 @@ pub(crate) struct FileTree {
     rows: Vec<FileTreeRow>,
     /// 最も右まで伸びる行の `(表示列の幅, 右端)`。行を組み立て直すまで保持する。
     widest: Option<(f32, f32)>,
+    git: GitMarks,
     next_id: u64,
 }
 
@@ -65,6 +80,7 @@ impl FileTree {
             directories: HashMap::new(),
             rows: Vec::new(),
             widest: None,
+            git: GitMarks::default(),
             next_id: 1,
         };
         tree.directory_mut(&root).expanded = true;
@@ -94,7 +110,7 @@ impl FileTree {
             .rows
             .iter()
             .map(|row| {
-                let columns = FILE_TREE_MARKER_COLUMNS + display_width(&row.name, 1);
+                let columns = FILE_TREE_MARKER_COLUMNS + display_width(&row.label(), 1);
                 row.depth as f32 * FILE_TREE_INDENT + columns as f32 * cell_width
             })
             .fold(0.0, f32::max);
@@ -147,6 +163,27 @@ impl FileTree {
         let mut paths: Vec<PathBuf> = self.directories.keys().cloned().collect();
         paths.sort();
         paths
+    }
+
+    /// 読み込み済みか、展開しているディレクトリ。親を先に並べる。
+    pub(crate) fn loaded_directories(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = self
+            .directories
+            .iter()
+            .filter(|(_, directory)| directory.entries.is_some() || directory.expanded)
+            .map(|(path, _)| path.clone())
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    pub(crate) fn set_git_marks(&mut self, git: GitMarks) {
+        self.git = git;
+        self.mark_rows();
+    }
+
+    pub(crate) fn has_git_marks(&self) -> bool {
+        !self.git.is_empty()
     }
 
     /// `path` の読み込みを要求したことを記録する。
@@ -302,7 +339,39 @@ impl FileTree {
         let mut rows = Vec::new();
         self.append_rows(&self.top, 0, &mut rows);
         self.rows = rows;
+        self.mark_rows();
+    }
+
+    fn mark_rows(&mut self) {
+        let mut rows = std::mem::take(&mut self.rows);
+        for row in &mut rows {
+            row.git = self.git_status_of(row);
+        }
+        self.rows = rows;
         self.widest = None;
+    }
+
+    /// `git` が出力するパスは実パスのため、親ディレクトリのリンクを解決した表記で照合する。
+    fn git_status_of(&self, row: &FileTreeRow) -> Option<FileTreeGitStatus> {
+        if self.git.is_empty() {
+            return None;
+        }
+        match row.kind {
+            FileTreeRowKind::File => self.git.file(&self.canonical(&row.path)?),
+            FileTreeRowKind::Directory { .. } => {
+                // 連結表示した下の階層は、先頭の配下にある。先頭がシンボリックリンクなら、配下は
+                // 解決した先のパスになるため、そちらも調べる。
+                let head = self.canonical(&row.head);
+                let target = (row.head != row.path)
+                    .then(|| self.directories.get(&row.head)?.canonical.as_deref())
+                    .flatten();
+                [head.as_deref(), target]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|path| self.git.directory(path))
+                    .max()
+            }
+        }
     }
 
     fn append_rows(&self, directory: &Path, depth: usize, rows: &mut Vec<FileTreeRow>) {
@@ -323,6 +392,7 @@ impl FileTree {
                     name,
                     depth,
                     kind: FileTreeRowKind::File,
+                    git: None,
                     head,
                     symlink: entry.kind == DirectoryEntryKind::SymlinkFile,
                 });
@@ -342,6 +412,7 @@ impl FileTree {
                 name,
                 depth,
                 kind: FileTreeRowKind::Directory { expanded },
+                git: None,
                 head,
                 symlink,
             });

@@ -1,8 +1,8 @@
 //! 左サイドバーのファイルツリーの描画（ADR-0026）。
 
 use gledit_core::{
-    DisplayLine, FILE_TREE_INDENT, FILE_TREE_MARKER_COLUMNS, FILE_TREE_PADDING, FileTreeRow,
-    FileTreeRowKind, FileTreeView, ThemeColor, fit_path,
+    DisplayLine, FILE_TREE_INDENT, FILE_TREE_MARKER_COLUMNS, FILE_TREE_PADDING, FileTreeGitStatus,
+    FileTreeRow, FileTreeRowKind, FileTreeView, ThemeColor, fit_path,
 };
 use gpui::{
     App, Bounds, ContentMask, Element, ElementId, Entity, GlobalElementId, Hsla, LayoutId,
@@ -146,6 +146,16 @@ pub(crate) fn fit_framed(
     framed(fitting)
 }
 
+/// 変更のある行の、名前と末尾の印の色（ADR-0033）。
+fn git_color(status: FileTreeGitStatus) -> ThemeColor {
+    match status {
+        FileTreeGitStatus::Conflict => ThemeColor::DiagnosticError,
+        FileTreeGitStatus::Deleted => ThemeColor::DiffDeleted,
+        FileTreeGitStatus::Modified => ThemeColor::DiffModified,
+        FileTreeGitStatus::Added | FileTreeGitStatus::Untracked => ThemeColor::DiffAdded,
+    }
+}
+
 struct Painter<'a> {
     layout: &'a EditorLayout,
     theme: &'a Theme,
@@ -246,8 +256,8 @@ impl Painter<'_> {
             origin.x + self.layout.column_x(FILE_TREE_MARKER_COLUMNS),
             origin.y,
         );
-        let color = self.text_color(ThemeColor::Text);
-        let glyphs = self.shape(&row.name, name_origin, right, color);
+        let color = self.text_color(row.git.map_or(ThemeColor::Text, git_color));
+        let glyphs = self.shape(&row.label(), name_origin, right, color);
         self.prepaint.rows.extend(glyphs);
     }
 

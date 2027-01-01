@@ -5,7 +5,7 @@
 //! 環境変数 `GLEDIT_E2E_SCREENSHOT_DIR` を指定すると描画結果の PNG を保存する。
 
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -477,6 +477,42 @@ impl E2eHarness {
         })
     }
 
+    /// サイドバーの各行の、Gitの印を含む表示。
+    fn tree_labels(&self) -> Vec<String> {
+        self.cx.read_entity(&self.view, |view, _| {
+            view.workspace
+                .file_tree()
+                .expect("file tree")
+                .rows
+                .iter()
+                .map(|row| row.label().into_owned())
+                .collect()
+        })
+    }
+
+    /// サイドバーの、`label` の行を描画した領域の `(左, 上, 右, 下)`。区切り線は含まない。
+    fn tree_row_area(&self, label: &str) -> (f32, f32, f32, f32) {
+        let index = self
+            .tree_labels()
+            .iter()
+            .position(|row| row == label)
+            .unwrap_or_else(|| panic!("no row {label:?} in {:?}", self.tree_labels()));
+        self.cx.read_entity(&self.view, |view, _| {
+            let tree = view.workspace.file_tree().expect("file tree");
+            let bounds = view.layout.file_tree_bounds.expect("painted file tree");
+            let line_height = view.layout.line_height_px;
+            let top = f32::from(bounds.top())
+                + header_height(&view.layout)
+                + line_height * (index - tree.scroll_top) as f32;
+            (
+                f32::from(bounds.left()),
+                top,
+                f32::from(bounds.right()) - 2.0,
+                top + line_height,
+            )
+        })
+    }
+
     /// 描画したサイドバーの領域。
     fn tree_bounds(&self) -> Option<Bounds<Pixels>> {
         self.cx
@@ -725,7 +761,7 @@ fn rendered(view: &GleditAppView, line: usize) -> &RenderedLine {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 37] = [
+    let cases: [(&str, fn()); 39] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -829,6 +865,8 @@ pub fn run_all() {
             "e2e_file_tree_deep_folders_and_file_operations",
             e2e_file_tree_deep_folders_and_file_operations,
         ),
+        ("e2e_file_tree_git_status", e2e_file_tree_git_status),
+        ("e2e_file_tree_focus_refresh", e2e_file_tree_focus_refresh),
         (
             "e2e_menu_bar_and_open_dialogs",
             e2e_menu_bar_and_open_dialogs,
@@ -3610,6 +3648,164 @@ fn e2e_file_tree_deep_folders_and_file_operations() {
     );
     harness.cancel_composition();
     harness.press_key("escape", None, Modifiers::none());
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// `repository` で `git` を実行する。マージの競合のような失敗は、呼び出し側が確かめる。
+fn run_git(repository: &Path, args: &[&str]) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-c", "user.name=gle", "-c", "user.email=gle@example.com"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .expect("run git")
+        .status
+        .success()
+}
+
+/// `files` をコミットした `main` ブランチのリポジトリを作る。
+fn committed_repository(name: &str, files: &[&str]) -> PathBuf {
+    let temp = std::env::temp_dir().join(format!("gledit_e2e_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    for file in files {
+        let path = temp.join(file);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        std::fs::write(path, format!("// {file}\n")).expect("write file");
+    }
+    assert!(run_git(&temp, &["init", "-q"]));
+    assert!(run_git(&temp, &["symbolic-ref", "HEAD", "refs/heads/main"]));
+    assert!(run_git(&temp, &["add", "-A"]));
+    assert!(run_git(&temp, &["commit", "-q", "-m", "initial"]));
+    temp
+}
+
+fn e2e_file_tree_git_status() {
+    let long = "z_a_very_long_file_name_that_does_not_fit_in_the_sidebar.rs";
+    let temp = committed_repository(
+        "tree_git",
+        &[
+            "docs/a.md",
+            "src/core/gone.rs",
+            "src/core/lib.rs",
+            "clean.txt",
+            "conflict.txt",
+            "modified.txt",
+            "removed.txt",
+            long,
+        ],
+    );
+    let write = |name: &str, content: &str| {
+        let path = temp.join(name);
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create directory");
+        std::fs::write(path, content).expect("write file");
+    };
+    assert!(run_git(&temp, &["checkout", "-q", "-b", "other"]));
+    write("conflict.txt", "theirs\n");
+    assert!(run_git(&temp, &["commit", "-q", "-am", "theirs"]));
+    assert!(run_git(&temp, &["checkout", "-q", "main"]));
+    write("conflict.txt", "ours\n");
+    assert!(run_git(&temp, &["commit", "-q", "-am", "ours"]));
+    assert!(!run_git(&temp, &["merge", "-q", "other"]));
+
+    write("modified.txt", "changed\n");
+    write(long, "changed\n");
+    write("added.txt", "added\n");
+    assert!(run_git(&temp, &["add", "added.txt"]));
+    assert!(run_git(&temp, &["rm", "-q", "--cached", "removed.txt"]));
+    write("notes/new.md", "new\n");
+    write("untracked.txt", "untracked\n");
+    std::fs::remove_file(temp.join("src/core/gone.rs")).expect("delete gone.rs");
+
+    let mut harness = E2eHarness::open(Workspace::new_in_directory(&temp), 900.0, 520.0);
+    harness.toggle_tree();
+    let long_label = format!("{long} M");
+    assert_eq!(
+        harness.tree_labels(),
+        [
+            "docs",
+            "notes ?",
+            "src M",
+            "added.txt A",
+            "clean.txt",
+            "conflict.txt U",
+            "modified.txt M",
+            "removed.txt D",
+            "untracked.txt ?",
+            long_label.as_str(),
+        ]
+    );
+    let image = harness.capture("67_file_tree_git_status");
+    let theme = harness.theme();
+    for (label, color) in [
+        ("notes ?", ThemeColor::DiffAdded),
+        ("src M", ThemeColor::DiffModified),
+        ("added.txt A", ThemeColor::DiffAdded),
+        ("conflict.txt U", ThemeColor::DiagnosticError),
+        ("modified.txt M", ThemeColor::DiffModified),
+        ("removed.txt D", ThemeColor::DiffDeleted),
+        ("untracked.txt ?", ThemeColor::DiffAdded),
+        ("clean.txt", ThemeColor::Text),
+    ] {
+        assert!(
+            harness.region_paints(&image, harness.tree_row_area(label), theme.color(color)),
+            "{label} is not painted with {color:?}"
+        );
+    }
+    let clean = harness.tree_row_area("clean.txt");
+    for color in [
+        ThemeColor::DiffAdded,
+        ThemeColor::DiffModified,
+        ThemeColor::DiffDeleted,
+    ] {
+        assert!(!harness.region_paints(&image, clean, theme.color(color)));
+    }
+
+    // 展開して連結した行にも、削除したファイルの分の印が付く。
+    harness.select_in_tree("src/");
+    harness.press_key("enter", None, Modifiers::none());
+    assert_eq!(harness.tree_labels()[2..4], ["src/core M", "lib.rs"]);
+
+    // 右端まで横へスクロールすると、長い名前の末尾の印が見える。
+    harness.scroll_at(point(px(100.0), px(200.0)), -2000.0, 0.0);
+    let image = harness.capture("67_file_tree_git_status_scrolled");
+    let (_, top, right, bottom) = harness.tree_row_area(&long_label);
+    let cell = harness.metrics().3;
+    let mark_left = right - gledit_core::FILE_TREE_PADDING - cell;
+    assert!(harness.region_paints(
+        &image,
+        (mark_left, top, right, bottom),
+        theme.color(ThemeColor::DiffModified)
+    ));
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn e2e_file_tree_focus_refresh() {
+    let temp = committed_repository("tree_refresh", &["docs/a.md", "docs/b.md", "z.txt"]);
+    let mut harness = E2eHarness::open(Workspace::new_in_directory(&temp), 900.0, 420.0);
+    harness.toggle_tree();
+    harness.press_key("enter", None, Modifiers::none());
+    harness.select_in_tree("docs/b.md");
+    assert_eq!(harness.tree_labels(), ["docs", "a.md", "b.md", "z.txt"]);
+
+    // 別のアプリが変更した後にウィンドウへ戻ると、`r` を押さなくても一覧と印が変わる。
+    std::fs::write(temp.join("docs/a.md"), "changed\n").expect("change a.md");
+    std::fs::write(temp.join("docs/added.md"), "added\n").expect("write added.md");
+    std::fs::remove_file(temp.join("z.txt")).expect("delete z.txt");
+    assert_eq!(harness.tree_labels(), ["docs", "a.md", "b.md", "z.txt"]);
+    harness.refocus();
+
+    assert_eq!(
+        harness.tree_labels(),
+        ["docs M", "a.md M", "added.md ?", "b.md"]
+    );
+    assert_eq!(harness.tree_selected_path(), "docs/b.md");
+    harness.capture("68_file_tree_focus_refresh");
 
     let _ = std::fs::remove_dir_all(&temp);
 }

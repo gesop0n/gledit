@@ -370,8 +370,15 @@ impl Workspace {
     }
 
     /// Checks for external disk changes (called on window focus gain, ADR-0007).
-    /// 別のアプリでの変更やブランチの切り替えを反映するため、Gitの状態も取得し直す（ADR-0031）。
+    /// 別のアプリでの変更やブランチの切り替えを反映するため、Gitの状態も取得し直し（ADR-0031）、
+    /// 開いているファイルツリーの一覧を読み直す（ADR-0033）。
     pub fn check_external_changes(&mut self) {
+        self.check_disk_changes();
+        self.refresh_file_tree();
+    }
+
+    /// 開いている文書、Gitの状態、Grepの結果を、ディスクの現在の内容に合わせる。
+    pub(super) fn check_disk_changes(&mut self) {
         for document in self.document_ids() {
             self.check_document(document);
         }
@@ -478,6 +485,7 @@ impl Workspace {
             } => self.on_document_formatted(request, document, revision, result),
             WorkspaceEvent::GitStatusLoaded { request, result } => {
                 self.on_git_status_loaded(request, result);
+                self.sync_file_tree_git_marks();
                 return;
             }
             WorkspaceEvent::GitDiffLoaded { request, result } => {

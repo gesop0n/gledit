@@ -2,6 +2,7 @@
 //! （ADR-0026）。
 
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use super::{PaneFocus, Workspace, absolute, indent_for};
@@ -12,6 +13,7 @@ use crate::file_operation::{
     EntryKind, FileOperation, FileOperationResult, OpenPath, Renamed, rebase,
 };
 use crate::file_tree::{FileTree, FileTreeRow, FileTreeRowKind};
+use crate::file_tree_git::GitMarks;
 use crate::file_walk::DirectoryListing;
 use crate::pane::SplitAxis;
 use crate::vim::{CommandLineKind, KeyCode, KeyEvent, VimMode, VimOutcome};
@@ -118,9 +120,14 @@ impl Default for FileTreeState {
 }
 
 impl FileTreeState {
+    /// 入力途中のキー列を取り消す。
+    pub(super) fn drop_pending_keys(&mut self) {
+        self.pending = None;
+    }
+
     /// 入力途中のキー列と、削除の確認を取り消す。
     pub(super) fn drop_pending(&mut self) {
-        self.pending = None;
+        self.drop_pending_keys();
         self.confirm = None;
     }
 
@@ -354,6 +361,16 @@ impl Workspace {
         if !self.file_tree.open {
             return false;
         }
+        // 作業ディレクトリの切り替えなどで状態を捨てた後は、取得し直すまで前の印を残さない。
+        if self.git_status().is_none()
+            && self
+                .file_tree
+                .tree
+                .as_ref()
+                .is_some_and(FileTree::has_git_marks)
+        {
+            self.sync_file_tree_git_marks();
+        }
         let root = absolute(&self.workspace_root());
         if self
             .file_tree
@@ -371,8 +388,45 @@ impl Workspace {
         state.scroll_left = 0.0;
         state.confirm = None;
         state.input = None;
+        // 開く前に取得したリポジトリの状態も、新しい一覧に反映する。
+        self.sync_file_tree_git_marks();
         self.read_directories(vec![root]);
         true
+    }
+
+    /// 共有しているリポジトリの状態を、ツリーの行へ反映する（ADR-0033）。
+    pub(super) fn sync_file_tree_git_marks(&mut self) {
+        if self.file_tree.tree.is_none() {
+            return;
+        }
+        let marks = self.git_status().map(GitMarks::new).unwrap_or_default();
+        if let Some(tree) = &mut self.file_tree.tree {
+            tree.set_git_marks(marks);
+            self.file_tree.clamp_scroll();
+        }
+    }
+
+    /// 開いているツリーの、読み込み済みと展開中のディレクトリを読み直す（ADR-0033）。削除の
+    /// 確認中と、作成やリネームの入力中は、操作の対象が変わらないように読み直さない。
+    pub(super) fn refresh_file_tree(&mut self) {
+        let state = &self.file_tree;
+        if !state.open || state.confirm.is_some() || self.is_entering_tree_input() {
+            return;
+        }
+        let Some(tree) = &state.tree else {
+            return;
+        };
+        let directories = tree.loaded_directories();
+        self.read_directories(directories);
+    }
+
+    /// 作成かリネームの名前を、コマンド欄で入力している。
+    fn is_entering_tree_input(&self) -> bool {
+        self.vim.mode() == VimMode::Command
+            && matches!(
+                self.vim.command_line_kind(),
+                CommandLineKind::NewEntry | CommandLineKind::Rename
+            )
     }
 
     /// 作業ディレクトリを切り替えた後に呼ぶ。開いていれば新しいルートの一覧を読み、閉じていれば
@@ -383,18 +437,18 @@ impl Workspace {
             self.file_tree.tree.take_if(|tree| tree.root() != root);
         } else if !self.sync_file_tree() {
             self.reload_file_tree();
-        } else if self.vim.mode() == VimMode::Command
-            && matches!(
-                self.vim.command_line_kind(),
-                CommandLineKind::NewEntry | CommandLineKind::Rename
-            )
-        {
+        } else if self.is_entering_tree_input() {
             // 作成とリネームの入力欄は、前のルートのパスを対象にしている。
             self.cancel_command_line();
         }
     }
 
     fn read_directories(&mut self, paths: Vec<PathBuf>) {
+        // 閉じている間は走査しない（ADR-0033）。保存の完了や、閉じる前に始めた読み込みとファイル
+        // 操作の結果からも呼ばれる。開き直すと、読み込んだことのあるディレクトリを読み直す。
+        if !self.file_tree.open {
+            return;
+        }
         for path in paths {
             let request = self.alloc_request_id();
             let Some(tree) = &mut self.file_tree.tree else {
@@ -450,10 +504,15 @@ impl Workspace {
                 self.read_directories(load);
             }
             Err(err) => {
+                // 外部で削除されたディレクトリは、親の読み直しで一覧から消えるため知らせない。
+                let removed = matches!(&err, FileIoError::Io(err) if matches!(
+                    err.kind(),
+                    ErrorKind::NotFound | ErrorKind::NotADirectory
+                )) && tree.is_loading_above(path);
                 if !tree.failed(request, path) {
                     return;
                 }
-                if !self.showing_save_error {
+                if !removed && !self.showing_save_error {
                     self.status_message =
                         Some(format!("Failed to read {}: {err}", self.tree_label(path)));
                 }
@@ -950,7 +1009,7 @@ impl Workspace {
                     | FileOperation::CreateDirectory { path } => shown = Some(path),
                 }
             }
-            Err(FileIoError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(FileIoError::Io(err)) if err.kind() == ErrorKind::AlreadyExists => {
                 self.status_message = Some(format!("Failed to {verb} {label}: already exists"));
             }
             Err(err) => {
@@ -965,8 +1024,8 @@ impl Workspace {
             self.reissue_pending_open();
         }
         self.reload_changed(&changed, shown.map(PathBuf::as_path));
-        // 削除したファイルのタブは、削除されたことを示す。
-        self.check_external_changes();
+        // 削除したファイルのタブは、削除されたことを示す。一覧は上で読み直している。
+        self.check_disk_changes();
     }
 
     /// `changed` を含むディレクトリのうち、読み込んだことのあるものを読み直す。`shown` があれば、

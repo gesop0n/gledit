@@ -44,6 +44,8 @@ mod editing_tests;
 #[cfg(test)]
 mod external_open_tests;
 #[cfg(test)]
+mod file_tree_git_tests;
+#[cfg(test)]
 mod file_tree_tests;
 #[cfg(test)]
 mod focus_tests;
@@ -526,11 +528,11 @@ impl Workspace {
     }
 
     /// ウィンドウがフォーカスを失ったときに呼ぶ。入力途中のキー列だけを破棄し、
-    /// オーバーレイ、Gitビュー、Insertモードは保つ。
+    /// オーバーレイ、Gitビュー、Insertモード、ファイルツリーの削除の確認は保つ。
     pub fn on_focus_lost(&mut self) {
         self.vim.on_focus_lost();
         self.git.drop_pending();
-        self.file_tree.drop_pending();
+        self.file_tree.drop_pending_keys();
     }
 
     /// Scrolls the viewport without moving the cursor (ADR-0006).
