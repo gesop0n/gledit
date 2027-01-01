@@ -247,6 +247,28 @@ impl E2eHarness {
         self.press_key("enter", None, Modifiers::none());
     }
 
+    /// [`Self::command`] と同じ入力をするが、背景の処理を進めない。外部処理が終わる前の操作を
+    /// 調べる。
+    pub(super) fn command_without_settling(&mut self, command: &str) {
+        let keystroke = |key: &str, key_char: Option<String>| Keystroke {
+            modifiers: Modifiers::none(),
+            key: key.to_string(),
+            key_char,
+        };
+        let typed = std::iter::once(':').chain(command.chars());
+        let keystrokes = typed
+            .map(|ch| keystroke(&ch.to_string(), Some(ch.to_string())))
+            .chain([keystroke("enter", None)]);
+        for keystroke in keystrokes {
+            self.cx
+                .update_window(self.window.into(), |_, window, app| {
+                    window.dispatch_keystroke(keystroke, app);
+                })
+                .expect("type command");
+            self.draw();
+        }
+    }
+
     /// 反映中の配色。
     pub(super) fn theme(&self) -> Theme {
         self.cx

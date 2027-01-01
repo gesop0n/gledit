@@ -159,6 +159,8 @@ pub enum WorkspaceEffect {
         revision: DocumentRevision,
         snapshot: TextSnapshot,
         formatter: FormatterSpec,
+        /// 保存前の整形か（ADR-0049）。保存を完了させるため、後の要求で置き換えない。
+        for_save: bool,
     },
     /// 本文を解析して、構文ハイライトに使う構文木を作る（ADR-0015）。
     ParseSyntax {
@@ -437,7 +439,8 @@ impl WorkspaceEffect {
         }
     }
 
-    /// 置き換えの単位。保存とファイル操作は最後まで実行する必要があるため `None` を返す。
+    /// 置き換えの単位。保存（保存前の整形を含む）とファイル操作は最後まで実行する必要があるため
+    /// `None` を返す。
     pub fn slot(&self) -> Option<TaskSlot> {
         match self {
             Self::ListFiles { .. } => Some(TaskSlot::FileIndex),
@@ -448,7 +451,11 @@ impl WorkspaceEffect {
             Self::LoadFile { .. } => Some(TaskSlot::OpenFile),
             Self::ReloadFile { document, .. } => Some(TaskSlot::Reload(*document)),
             Self::CheckExternalChange { document, .. } => Some(TaskSlot::ExternalCheck(*document)),
-            Self::FormatDocument { document, .. } => Some(TaskSlot::Format(*document)),
+            Self::FormatDocument {
+                document,
+                for_save: false,
+                ..
+            } => Some(TaskSlot::Format(*document)),
             Self::ParseSyntax { document, .. } => Some(TaskSlot::SyntaxParse(*document)),
             Self::LoadGitStatus { .. } => Some(TaskSlot::GitStatus),
             Self::LoadGitDiff { .. } => Some(TaskSlot::GitDiff),
@@ -461,6 +468,7 @@ impl WorkspaceEffect {
             }
             Self::ReadDirectory { directory, .. } => Some(TaskSlot::ReadDirectory(*directory)),
             Self::SaveFile { .. }
+            | Self::FormatDocument { for_save: true, .. }
             | Self::FileOperation { .. }
             | Self::WriteClipboard(_)
             | Self::Lsp(_) => None,

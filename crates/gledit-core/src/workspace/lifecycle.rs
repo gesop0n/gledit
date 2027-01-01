@@ -212,7 +212,7 @@ impl Workspace {
     }
 
     /// `:wq` / `:x`。保存が成功した後に、`:q` と同じ閉じ方をする。
-    pub(super) fn write_and_close(&mut self, path: Option<&str>, force: bool) {
+    pub(super) fn write_and_close(&mut self, path: Option<&str>, force: bool, skip_format: bool) {
         let document = self.view().document_id();
         let view = self.active_view_id();
         let entry = self.entry_mut(document);
@@ -229,7 +229,7 @@ impl Workspace {
             view,
             revision: entry.document.revision(),
         });
-        if !self.write_active(path, force) {
+        if !self.write_active(path, force, skip_format) {
             self.entry_mut(document).close_after_save = None;
         }
     }
@@ -241,7 +241,7 @@ impl Workspace {
             .into_iter()
             .map(|id| (id, self.documents[&id].document.revision()))
             .collect();
-        if self.write_all(force) {
+        if self.write_all(force, false) {
             self.quit_after_save = Some(QuitAfterSave { force, revisions });
             self.quit_if_all_saved();
         }
@@ -264,6 +264,28 @@ impl Workspace {
         // `:wq <path>` で別のファイルへ書き出した場合は、元の文書が未保存のまま残る。
         if !entry.document.is_dirty() {
             self.close_or_quit(intent.view);
+        }
+    }
+
+    /// 保存前の整形で `document` のバージョンが `before` から変わった場合に、`:wq` と `:wqa` の
+    /// 終了の判定を整形後のバージョンに合わせる（ADR-0049）。
+    pub(super) fn follow_formatting(&mut self, document: DocumentId, before: DocumentRevision) {
+        let after = self.documents[&document].document.revision();
+        // 整形の前に利用者が編集していた場合は、終了しない判定を保つ。
+        let follow = |revision: &mut DocumentRevision| {
+            if *revision == before {
+                *revision = after;
+            }
+        };
+        if let Some(intent) = &mut self.entry_mut(document).close_after_save {
+            follow(&mut intent.revision);
+        }
+        if let Some(revision) = self
+            .quit_after_save
+            .as_mut()
+            .and_then(|quit| quit.revisions.get_mut(&document))
+        {
+            follow(revision);
         }
     }
 

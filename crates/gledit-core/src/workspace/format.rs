@@ -1,9 +1,9 @@
 //! `:fmt` の要求と、整形結果の反映（ADR-0014、ADR-0009）。
 
-use super::{Workspace, format_diff};
+use super::{ActiveSave, Workspace, format_diff};
+use crate::buffer::TextSnapshot;
 use crate::editor::{clamp_normal_cursor, with_line_breaks};
 use crate::effect::{RequestId, WorkspaceEffect};
-use crate::file_io::LineEnding;
 use crate::history::TextEdit;
 use crate::position::ByteOffset;
 use crate::selection::Selection;
@@ -14,6 +14,11 @@ impl Workspace {
     /// `:fmt`。アクティブな文書の整形を要求する。
     pub(super) fn format_document(&mut self) {
         let document = self.view().document_id();
+        // 保存前の整形中に本文を整形すると、バージョンが変わって保存を中止することになる。
+        if matches!(self.active_entry().save, Some(ActiveSave::Formatting(_))) {
+            self.status_message = Some("Save in progress; format after it finishes".to_string());
+            return;
+        }
         let Some(file) = &self.active_entry().file else {
             self.status_message =
                 Some("No formatter for an unnamed buffer (:w <path> first)".to_string());
@@ -38,6 +43,7 @@ impl Workspace {
             revision,
             snapshot,
             formatter,
+            for_save: false,
         });
     }
 
@@ -48,6 +54,10 @@ impl Workspace {
         revision: DocumentRevision,
         result: Result<String, String>,
     ) {
+        if let Some(save) = self.take_formatting_save(document, request) {
+            self.on_formatted_for_save(document, save, revision, result);
+            return;
+        }
         let composing = self.is_composing(document);
         let Some(entry) = self.documents.get_mut(&document) else {
             return;
@@ -68,19 +78,24 @@ impl Workspace {
             self.report_unless_save_failed(document, "Format canceled while composing text");
             return;
         }
-        match result {
-            Ok(formatted) => self.apply_formatted(document, &formatted),
-            Err(err) => self.report_unless_save_failed(document, &err),
-        }
+        let blank_input = is_blank(&entry.document.snapshot());
+        let outcome = result.and_then(|formatted| {
+            check_formatted(&formatted, blank_input)?;
+            Ok(self.apply_formatted(document, &formatted))
+        });
+        let message = match outcome {
+            Ok(true) => "Formatted".to_string(),
+            Ok(false) => "Already formatted".to_string(),
+            Err(err) => err,
+        };
+        self.report_unless_save_failed(document, &message);
     }
 
-    /// 整形結果との差分を、1回のUndoで戻せる編集として適用する。
-    fn apply_formatted(&mut self, document: DocumentId, formatted: &str) {
+    /// [`check_formatted`] を通った整形結果との差分を、1回のUndoで戻せる編集として適用する。
+    /// 本文を変更した場合は `true`。
+    pub(super) fn apply_formatted(&mut self, document: DocumentId, formatted: &str) -> bool {
         let entry = &self.documents[&document];
-        let eol = entry
-            .file
-            .as_ref()
-            .map_or_else(LineEnding::default, |file| file.format.line_ending);
+        let eol = entry.line_ending();
         // 本文はファイル末尾の改行を持たない。
         let formatted = formatted
             .strip_suffix('\n')
@@ -88,15 +103,8 @@ impl Workspace {
         let new = with_line_breaks(formatted, eol.as_str());
         let before = entry.document.buffer().clone();
         let old = before.slice_to_string(ByteOffset::ZERO..before.byte_len());
-        // 確認だけをする引数（`gofmt -l` など）を指定すると、成功しても何も出力しないことがある。
-        // 反映すると本文が消える。
-        if new.trim().is_empty() && !old.trim().is_empty() {
-            self.report_unless_save_failed(document, "Formatter returned empty output");
-            return;
-        }
         if old == new {
-            self.report_unless_save_failed(document, "Already formatted");
-            return;
+            return false;
         }
         let hunks = format_diff::hunks(&old, &new);
         let tab_width = entry.indent.width();
@@ -174,6 +182,25 @@ impl Workspace {
         if inserting {
             entry.document.begin_transaction(selection_after);
         }
-        self.report_unless_save_failed(document, "Formatted");
+        true
     }
+}
+
+/// 本文へ反映できない整形結果であれば、理由を返す。`blank_input` は、整形に渡した本文が空白
+/// だけだったか。
+pub(super) fn check_formatted(formatted: &str, blank_input: bool) -> Result<(), &'static str> {
+    // NULを含むファイルはバイナリとして拒否するため、保存すると次に開けない。
+    if formatted.contains('\0') {
+        return Err("Formatter returned a NUL byte");
+    }
+    // 確認だけをする引数（`gofmt -l` など）を指定すると、成功しても何も出力しないことがある。
+    // 反映すると本文が消える。
+    if !blank_input && formatted.trim().is_empty() {
+        return Err("Formatter returned empty output");
+    }
+    Ok(())
+}
+
+pub(super) fn is_blank(snapshot: &TextSnapshot) -> bool {
+    snapshot.chunks().all(|chunk| chunk.trim().is_empty())
 }

@@ -33,7 +33,7 @@ use std::ops::Range;
 use std::time::Duration;
 
 use gledit_core::{
-    CommandLineKind, CursorStyle, DEFAULT_FONT_FAMILY, LaunchTarget, PaneId, RequestId,
+    CommandLineKind, CursorStyle, DEFAULT_FONT_FAMILY, DocumentId, LaunchTarget, PaneId, RequestId,
     SearchDirection, TaskSlot, TextStyleKind, ThemeColor, ThemeConfig, Workspace, WorkspaceEffect,
     parse_launch_args,
 };
@@ -48,6 +48,7 @@ use gpui_platform::application;
 use crate::canvas::EditorCanvasElement;
 use crate::command_env::CommandEnvSource;
 use crate::effects::{ExternalCommands, LspConnection};
+use crate::formatter::FormatterGuard;
 // e2eのシナリオは、仮想時計を進める時間をクレート直下の名前で参照する。
 #[cfg(feature = "e2e")]
 use crate::effects::{LSP_EVENT_YIELD, LSP_REQUEST_TIMEOUT, LSP_SYNC_DEBOUNCE};
@@ -90,6 +91,8 @@ struct GleditAppView {
     applied_config_revision: u64,
     /// 置き換え可能な外部処理の、実行中のタスク。破棄するとキャンセルされる。
     tasks: HashMap<TaskSlot, (RequestId, Task<()>)>,
+    /// 文書ごとに最後に起動したフォーマッタ。取り除くと打ち切る。
+    formatters: HashMap<DocumentId, FormatterGuard>,
     /// 言語サーバーを起動しない場合は `None`。
     lsp: Option<LspConnection>,
     external: ExternalCommands,
@@ -139,6 +142,7 @@ impl GleditAppView {
         // 停止を待たずに終了する場合は、残っているプロセスを強制終了する。
         let quit_sub = cx.on_app_quit(|this, _| {
             this.external.abandon();
+            this.formatters.clear();
             if let Some(lsp) = &mut this.lsp {
                 lsp.host.kill_all();
             }
@@ -156,6 +160,7 @@ impl GleditAppView {
             theme: Theme::new(&ThemeConfig::default()),
             applied_config_revision: 0,
             tasks: HashMap::new(),
+            formatters: HashMap::new(),
             lsp,
             external,
             open_dialog: None,
@@ -234,6 +239,7 @@ impl GleditAppView {
             }
         }
         self.external.abandon();
+        self.formatters.clear();
         if self.lsp.is_none() || !self.workspace.has_running_language_servers() {
             return false;
         }

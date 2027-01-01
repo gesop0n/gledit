@@ -317,6 +317,7 @@ mod tests {
             VimOutcome::Command(EditorCommand::ExecuteExCommand(ExCommand::WriteAndQuit {
                 force: false,
                 path: None,
+                skip_format: false,
             }))
         );
         assert_eq!(vim.mode(), VimMode::Normal);

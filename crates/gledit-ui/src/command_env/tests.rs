@@ -398,7 +398,7 @@ fn formatter_git_and_language_server_are_found_on_the_command_path() {
         args: Vec::new(),
     };
     assert_eq!(
-        crate::formatter::run(&env, &formatter, "input"),
+        crate::formatter::run(&env, &formatter, "input", &Default::default()),
         Ok("formatted\n".to_string())
     );
     assert_eq!(

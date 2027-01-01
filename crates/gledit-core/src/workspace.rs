@@ -61,6 +61,8 @@ mod file_tree_tests;
 #[cfg(test)]
 mod focus_tests;
 #[cfg(test)]
+mod format_on_save_tests;
+#[cfg(test)]
 mod format_tests;
 #[cfg(test)]
 mod git_tests;
@@ -140,7 +142,7 @@ use crate::{DisplayColumn, Document, DocumentId, EditorView, ViewId};
 
 use config::Settings;
 use file_tree::FileTreeState;
-use files::{DiskStatus, InFlightSave, PendingReload, SaveKind, SaveRequest, SaveTarget};
+use files::{ActiveSave, DiskStatus, PendingReload, SaveKind, SaveRequest, SaveTarget};
 use git::GitState;
 use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
 use lsp::LspState;
@@ -193,8 +195,8 @@ struct DocumentEntry {
     document: Document,
     file: Option<FileMeta>,
     disk: DiskState,
-    /// 実行中の保存。1つの文書につき同時に1件だけにする（ADR-0009）。
-    save: Option<InFlightSave>,
+    /// 実行中の保存（保存前の整形を含む）。1つの文書につき同時に1件だけにする（ADR-0009）。
+    save: Option<ActiveSave>,
     /// `save` や、同じファイルへの別の保存を待っている保存。最後の1件だけを残す。
     queued_save: Option<SaveRequest>,
     close_after_save: Option<CloseIntent>,
@@ -208,7 +210,7 @@ struct DocumentEntry {
     indent: IndentStyle,
     /// ファイルがない文書の改行コード。
     unnamed_line_ending: LineEnding,
-    /// 最新の整形要求。これより古い結果は破棄する。
+    /// 最新の `:fmt` の要求。これより古い結果は破棄する。
     format: Option<RequestId>,
     /// ファイル名で決まる構文ハイライトの言語。
     language: Option<Arc<LanguageDefinition>>,
@@ -269,7 +271,7 @@ impl DocumentEntry {
     /// 無名バッファが実行中または待っている保存で名前にするパス。
     fn name_being_taken(&self) -> Option<&Path> {
         match &self.save {
-            Some(save) => (save.kind == SaveKind::TakeName).then_some(save.path.as_path()),
+            Some(save) => (save.kind() == SaveKind::TakeName).then_some(save.path()),
             None => self.queued_save.as_ref().and_then(SaveRequest::path),
         }
     }
@@ -1000,11 +1002,15 @@ impl Workspace {
     /// `visual_lines` は、`'<,'>` が指す行。
     fn execute_ex_command(&mut self, ex: ExCommand, visual_lines: Option<Range<usize>>) {
         match ex {
-            ExCommand::Write { force, path } => {
-                self.write_active(path.as_deref(), force);
+            ExCommand::Write {
+                force,
+                path,
+                skip_format,
+            } => {
+                self.write_active(path.as_deref(), force, skip_format);
             }
-            ExCommand::WriteAll { force } => {
-                self.write_all(force);
+            ExCommand::WriteAll { force, skip_format } => {
+                self.write_all(force, skip_format);
             }
             ExCommand::Quit { force } => self.quit_tab(force),
             ExCommand::QuitAll { force } => self.quit_all(force),
@@ -1013,7 +1019,11 @@ impl Workspace {
                 self.split_pane(axis, path.as_deref().map(Path::new))
             }
             ExCommand::Only { force } => self.close_other_panes(force),
-            ExCommand::WriteAndQuit { force, path } => self.write_and_close(path.as_deref(), force),
+            ExCommand::WriteAndQuit {
+                force,
+                path,
+                skip_format,
+            } => self.write_and_close(path.as_deref(), force, skip_format),
             ExCommand::WriteAllAndQuit { force } => self.write_all_and_quit(force),
             ExCommand::Reload { force } => self.reload(force),
             ExCommand::Edit { force, path } => self.edit_path(Path::new(&path), force),

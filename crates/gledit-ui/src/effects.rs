@@ -11,6 +11,7 @@ use gpui::{ClipboardItem, Context, Task, Window};
 
 use crate::command_env::{CommandEnv, CommandEnvSource, ShellGuard};
 use crate::command_queue::{CommandQueue, runs_command};
+use crate::formatter::{FormatterGuard, FormatterProcess};
 use crate::lsp::LspHost;
 use crate::{GleditAppView, config_file, formatter, git};
 
@@ -61,6 +62,8 @@ impl GleditAppView {
         // 閉じた文書の処理は、結果を反映する先がないためキャンセルする。
         self.tasks
             .retain(|slot, _| slot_is_wanted(&self.workspace, slot));
+        self.formatters
+            .retain(|document, _| self.workspace.is_open(*document));
         if let ExternalCommands::Waiting { queue, .. } = &mut self.external {
             queue.retain_slots(|slot| slot_is_wanted(&self.workspace, slot));
         }
@@ -130,6 +133,20 @@ impl GleditAppView {
             WorkspaceEffect::ScheduleLspRequestTimeout { .. } => Some(LSP_REQUEST_TIMEOUT),
             _ => None,
         };
+        let formatter = match &effect {
+            WorkspaceEffect::FormatDocument { document, .. } => {
+                // 起動環境を待つ間に閉じた文書は、整形しない。
+                if !self.workspace.is_open(*document) {
+                    return;
+                }
+                let guard = FormatterGuard::default();
+                let process = guard.process();
+                // 同じ文書の前の整形は結果を使わないため、置き換えて打ち切る。
+                self.formatters.insert(*document, guard);
+                process
+            }
+            _ => Default::default(),
+        };
         let env = self.external.env();
         let executor = cx.background_executor().clone();
         // 待っている間に次の要求が来ると、タスクごと破棄されて実行されない。
@@ -137,7 +154,7 @@ impl GleditAppView {
             if let Some(delay) = delay {
                 executor.timer(delay).await;
             }
-            run_effect(effect, &env)
+            run_cancellable_effect(effect, &env, &formatter)
         });
         let task = cx.spawn_in(window, async move |this, cx| {
             let Some(event) = work.await else {
@@ -389,10 +406,20 @@ pub(crate) fn event_batch(
     std::iter::once(first).chain(rest).collect()
 }
 
+/// テストが、UIと同じ外部処理を打ち切らずに実行する。
+#[cfg(test)]
+pub(crate) fn run_effect(effect: WorkspaceEffect, env: &CommandEnv) -> Option<WorkspaceEvent> {
+    run_cancellable_effect(effect, env, &FormatterProcess::default())
+}
+
 /// 外部処理を実行する。子プロセスを起動する整形と `git`、設定ファイルの読み込み、LSP
 /// プロジェクトルートの解決はここで、それ以外はコアが実行する。言語サーバーは常駐するため、
-/// [`LspHost`] が実行する。
-pub(crate) fn run_effect(effect: WorkspaceEffect, env: &CommandEnv) -> Option<WorkspaceEvent> {
+/// [`LspHost`] が実行する。整形は `formatter` を使って打ち切れる。
+fn run_cancellable_effect(
+    effect: WorkspaceEffect,
+    env: &CommandEnv,
+    formatter: &FormatterProcess,
+) -> Option<WorkspaceEvent> {
     match effect {
         WorkspaceEffect::FormatDocument {
             request,
@@ -400,11 +427,12 @@ pub(crate) fn run_effect(effect: WorkspaceEffect, env: &CommandEnv) -> Option<Wo
             revision,
             snapshot,
             formatter: spec,
+            ..
         } => Some(WorkspaceEvent::DocumentFormatted {
             request,
             document,
             revision,
-            result: formatter::run(env, &spec, &formatter_input(&snapshot)),
+            result: formatter::run(env, &spec, &formatter_input(&snapshot), formatter),
         }),
         WorkspaceEffect::LoadGitStatus {
             request,

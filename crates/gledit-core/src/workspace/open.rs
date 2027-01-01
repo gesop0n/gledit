@@ -493,6 +493,13 @@ impl Workspace {
         });
     }
 
+    /// 読み込み中のファイルを開いた後も、保存の失敗の表示を残す。
+    pub(super) fn keep_save_error_through_pending_open(&mut self) {
+        if let Some(open) = &mut self.pending_open {
+            open.keeps_save_error = true;
+        }
+    }
+
     /// 保存の完了後に、保存を待っている要求や、保存前の内容を読んだ可能性のある要求を
     /// 出し直す。保存先を開いている文書があれば、読み込み結果は使わないため出し直さない。
     pub(super) fn retry_pending_open(&mut self, written_by_open_document: bool) {

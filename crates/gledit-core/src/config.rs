@@ -44,6 +44,8 @@ pub struct EditorConfig {
     pub line_height: f32,
     /// 言語の慣習がないファイルと、無名バッファのインデント。
     pub indent: IndentOverride,
+    /// 保存する前に整形するか（ADR-0049）。言語の指定があれば、そちらを優先する。
+    pub format_on_save: bool,
 }
 
 impl Default for EditorConfig {
@@ -53,6 +55,7 @@ impl Default for EditorConfig {
             font_size: DEFAULT_FONT_SIZE,
             line_height: DEFAULT_LINE_HEIGHT,
             indent: IndentOverride::default(),
+            format_on_save: false,
         }
     }
 }
@@ -122,6 +125,8 @@ impl CommandOverride {
 pub struct LanguageConfig {
     pub indent: IndentOverride,
     pub formatter: CommandOverride,
+    /// 保存する前に整形するか。`None` は `[editor]` の指定を使う（ADR-0049）。
+    pub format_on_save: Option<bool>,
     pub lsp: CommandOverride,
     /// 行コメントの記号。`None` は組み込みの定義を使い、空文字列は組み込みの定義があっても
     /// 使わない。
@@ -312,6 +317,15 @@ impl Config {
         Some(FormatterSpec { program, args })
     }
 
+    /// `path` のファイルを保存する前に整形するか。`[languages.<id>]`、`[editor]` の順に優先する。
+    /// 整形するコマンドがない場合（[`Self::formatter_for_path`] が `None`）は、整形せずに保存する。
+    pub fn format_on_save_for_path(&self, path: &Path) -> bool {
+        language_key_for_path(path)
+            .and_then(|key| self.languages.get(key))
+            .and_then(|language| language.format_on_save)
+            .unwrap_or(self.editor.format_on_save)
+    }
+
     /// `path` のファイルの行コメントの記号。組み込みも指定もないか、無効にした場合は `None`。
     pub fn comment_prefix_for_path(&self, path: &Path) -> Option<&str> {
         let key = language_key_for_path(path)?;
@@ -476,6 +490,7 @@ impl Validator {
             |value| number_in(&value, &LINE_HEIGHT_RANGE),
         );
         let indent = self.indent(&mut table, PATH);
+        let format_on_save = self.boolean(&mut table, PATH, "format_on_save");
         self.unknown_keys(PATH, &table);
 
         let font_size = font_size.unwrap_or(default.font_size);
@@ -500,7 +515,12 @@ impl Validator {
             font_size,
             line_height,
             indent,
+            format_on_save: format_on_save.unwrap_or(default.format_on_save),
         }
+    }
+
+    fn boolean(&mut self, table: &mut toml::Table, path: &str, key: &str) -> Option<bool> {
+        self.field(table, path, key, "true or false", |value| value.as_bool())
     }
 
     /// `parent` の `indent`。
@@ -580,6 +600,7 @@ impl Validator {
                 "formatter",
                 builtin_formatter(&key).is_some(),
             );
+            let format_on_save = self.boolean(&mut table, &path, "format_on_save");
             let lsp = self.command(&mut table, &path, "lsp", builtin_lsp(&key).is_some());
             let comment_prefix = self.field(
                 &mut table,
@@ -594,6 +615,7 @@ impl Validator {
                 LanguageConfig {
                     indent,
                     formatter,
+                    format_on_save,
                     lsp,
                     comment_prefix,
                 },
@@ -615,9 +637,7 @@ impl Validator {
         let specified = !table.is_empty();
         let program = self.field(&mut table, &path, "program", "a command name", text);
         let args = self.field(&mut table, &path, "args", "an array of strings", strings);
-        let enabled = self.field(&mut table, &path, "enabled", "true or false", |value| {
-            value.as_bool()
-        });
+        let enabled = self.boolean(&mut table, &path, "enabled");
         self.unknown_keys(&path, &table);
         if specified && !builtin && program.is_none() && enabled != Some(false) {
             self.warn(format!("{path}.program is required"));

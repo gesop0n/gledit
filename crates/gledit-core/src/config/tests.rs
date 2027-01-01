@@ -551,3 +551,35 @@ fn the_config_path_prefers_the_variable_over_the_xdg_and_home_directories() {
     );
     assert_eq!(resolve(&[]), None);
 }
+
+#[test]
+fn format_on_save_prefers_the_language_setting_over_the_editor_setting() {
+    let resolve = |input: &str, name: &str| valid(input).format_on_save_for_path(Path::new(name));
+
+    assert!(!resolve("", "main.go"));
+    assert!(resolve("[editor]\nformat_on_save = true", "main.go"));
+    assert!(resolve("[editor]\nformat_on_save = true", "notes.txt"));
+    assert!(resolve("[languages.go]\nformat_on_save = true", "main.go"));
+    assert!(!resolve("[languages.go]\nformat_on_save = true", "lib.rs"));
+    let disabled_for_go = "[editor]\nformat_on_save = true\n[languages.go]\nformat_on_save = false";
+    assert!(!resolve(disabled_for_go, "main.go"));
+    assert!(resolve(disabled_for_go, "lib.rs"));
+    // 言語の指定がない項目は、`[editor]` の指定を使う。
+    let only_indent = "[editor]\nformat_on_save = true\n[languages.go]\nindent = { width = 2 }";
+    assert!(resolve(only_indent, "main.go"));
+}
+
+#[test]
+fn a_non_boolean_format_on_save_is_reported_and_ignored() {
+    let (config, warnings) =
+        loaded("[editor]\nformat_on_save = 1\n[languages.go]\nformat_on_save = \"yes\"");
+
+    assert!(!config.format_on_save_for_path(Path::new("main.go")));
+    assert_eq!(
+        warnings,
+        [
+            "editor.format_on_save must be true or false",
+            "languages.go.format_on_save must be true or false",
+        ]
+    );
+}

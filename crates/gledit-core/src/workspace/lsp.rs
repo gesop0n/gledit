@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use super::diagnostics::SelectedDiagnostic;
-use super::files::SaveKind;
+use super::files::ActiveSave;
 use super::{DocumentEntry, Workspace};
 use crate::config::LspSpec;
 use crate::effect::{RequestId, WorkspaceEffect};
@@ -327,8 +327,9 @@ impl Workspace {
     }
 
     /// 未送信の変更がある文書に、送信の時期を知らせるように要求する。本文が変わるたびに要求し
-    /// 直すため、連続する入力の間は送らない。文書自身のファイルへ保存している間は要求せず、
-    /// 保存中の変更を `didSave` より後に送る。
+    /// 直すため、連続する入力の間は送らない。文書自身のファイルへ書き込んでいる間は要求せず、
+    /// 書き込み中の変更を `didSave` より後に送る。保存前の整形中はまだ書き込んでいないため、
+    /// 要求する。
     fn schedule_lsp_syncs(&mut self) {
         let unscheduled: Vec<(DocumentId, DocumentRevision)> = self
             .document_ids()
@@ -338,7 +339,7 @@ impl Workspace {
                 if entry
                     .save
                     .as_ref()
-                    .is_some_and(|save| save.kind == SaveKind::Own)
+                    .is_some_and(ActiveSave::is_writing_own_file)
                 {
                     return None;
                 }

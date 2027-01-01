@@ -2,7 +2,7 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use super::{Workspace, absolute};
+use super::{ActiveSave, Workspace, absolute};
 use crate::file_io::FileMeta;
 use crate::jump::TargetPosition;
 use crate::pane::PaneId;
@@ -221,6 +221,9 @@ impl Workspace {
                 pane.jumps.detach(removed.document_id(), |anchor| {
                     entry.document.anchored_saved_line(anchor)
                 });
+            }
+            if let Some(ActiveSave::Formatting(save)) = entry.save {
+                self.cancel_save_of_closed_document(save);
             }
         }
     }

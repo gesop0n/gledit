@@ -7,6 +7,8 @@ pub enum ExCommand {
     Write {
         force: bool,
         path: Option<String>,
+        /// `:wnf`。保存前の整形を省略する（ADR-0049）。
+        skip_format: bool,
     },
     Quit {
         force: bool,
@@ -15,6 +17,8 @@ pub enum ExCommand {
     WriteAndQuit {
         force: bool,
         path: Option<String>,
+        /// `:wqnf`。
+        skip_format: bool,
     },
     Reload {
         force: bool,
@@ -27,6 +31,8 @@ pub enum ExCommand {
     /// `:wa` / `:wa!`。
     WriteAll {
         force: bool,
+        /// `:wanf`。
+        skip_format: bool,
     },
     /// `:qa` / `:qa!`。
     QuitAll {
@@ -81,12 +87,23 @@ pub(super) fn parse_ex_command(raw: &str) -> ExCommand {
     };
     let force = name.ends_with('!');
     match (name, path) {
-        ("w" | "w!", path) => ExCommand::Write { force, path },
-        ("wq" | "wq!" | "x" | "x!", path) => ExCommand::WriteAndQuit { force, path },
+        ("w" | "w!" | "wnf" | "wnf!", path) => ExCommand::Write {
+            force,
+            path,
+            skip_format: name.starts_with("wnf"),
+        },
+        ("wq" | "wq!" | "x" | "x!" | "wqnf", path) => ExCommand::WriteAndQuit {
+            force,
+            path,
+            skip_format: name == "wqnf",
+        },
         ("q" | "q!", None) => ExCommand::Quit { force },
         ("e" | "e!", None) => ExCommand::Reload { force },
         ("e" | "e!", Some(path)) => ExCommand::Edit { force, path },
-        ("wa" | "wa!", None) => ExCommand::WriteAll { force },
+        ("wa" | "wa!" | "wanf", None) => ExCommand::WriteAll {
+            force,
+            skip_format: name == "wanf",
+        },
         ("qa" | "qa!", None) => ExCommand::QuitAll { force },
         ("wqa" | "wqa!" | "xa" | "xa!", None) => ExCommand::WriteAllAndQuit { force },
         ("bd" | "bd!", None) => ExCommand::CloseTab { force },
@@ -124,6 +141,7 @@ mod tests {
                 ExCommand::Write {
                     force: false,
                     path: None,
+                    skip_format: false,
                 },
             ),
             (
@@ -131,6 +149,7 @@ mod tests {
                 ExCommand::Write {
                     force: true,
                     path: path("my notes.txt"),
+                    skip_format: false,
                 },
             ),
             (
@@ -138,6 +157,7 @@ mod tests {
                 ExCommand::WriteAndQuit {
                     force: false,
                     path: path("out.txt"),
+                    skip_format: false,
                 },
             ),
             (
@@ -145,6 +165,7 @@ mod tests {
                 ExCommand::WriteAndQuit {
                     force: true,
                     path: path("out.txt"),
+                    skip_format: false,
                 },
             ),
             ("q!", ExCommand::Quit { force: true }),

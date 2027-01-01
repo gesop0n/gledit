@@ -242,6 +242,17 @@ fn an_empty_result_does_not_erase_a_buffer_with_content() {
 }
 
 #[test]
+fn a_result_with_a_nul_byte_is_rejected() {
+    let (_dir, _path, mut ws) = go_file("x:=1\n");
+
+    format_as(&mut ws, "x := 1\0\n");
+
+    assert_eq!(text(&ws), "x:=1");
+    assert_eq!(status(&ws), "Formatter returned a NUL byte");
+    assert!(!ws.document().is_dirty());
+}
+
+#[test]
 fn a_blank_buffer_accepts_an_empty_result() {
     let (_dir, _path, mut ws) = go_file("  \n\n");
 

@@ -313,10 +313,10 @@ fn kill(process: &Mutex<ShellProcess>) {
     }
 }
 
-/// シェルと、同じプロセスグループのプロセスを強制終了して、シェルを回収する。
-fn kill_group(mut child: Child) {
+/// 専用のプロセスグループで起動した `child` を、同じグループのプロセスごと強制終了して回収する。
+pub(crate) fn kill_group(mut child: Child) {
     // 標準ライブラリにはプロセスグループへシグナルを送る手段がないため、`sh` の `kill` を使う。
-    // 回収する前のシェルのPIDは再利用されないため、別のグループには届かない。
+    // 回収する前の子プロセスのPIDは再利用されないため、別のグループには届かない。
     let _ = Command::new("/bin/sh")
         .args(["-c", "kill -9 \"-$1\"", "sh"])
         .arg(child.id().to_string())
@@ -324,7 +324,7 @@ fn kill_group(mut child: Child) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    // 上の実行に失敗しても、シェルは終了させる。
+    // 上の実行に失敗しても、子プロセスは終了させる。
     let _ = child.kill();
     let _ = child.wait();
 }

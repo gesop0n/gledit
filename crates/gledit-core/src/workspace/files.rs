@@ -1,13 +1,15 @@
-//! 保存、再読み込み、外部変更確認（ADR-0007、ADR-0009）。
+//! 保存、再読み込み、外部変更確認（ADR-0007、ADR-0009、ADR-0049）。
 
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use super::format::{check_formatted, is_blank};
 use super::lsp::LspSave;
-use super::{DiskState, Workspace, absolute};
+use super::{DiskState, DocumentEntry, Workspace, absolute};
 use crate::effect::{LoadResult, RequestId, WorkspaceEffect};
 use crate::file_io::{ExternalChange, FileFormat, FileIoError, FileMeta};
 use crate::file_operation::OpenPath;
+use crate::formatter::FormatterSpec;
 use crate::history::HistoryNodeId;
 use crate::selection::Selection;
 use crate::vim::VimMode;
@@ -45,6 +47,8 @@ pub(super) struct SaveRequest {
     /// `None` は文書自身のパス。
     path: Option<PathBuf>,
     force: bool,
+    /// `:wnf` などで、保存前の整形を省略する。
+    skip_format: bool,
 }
 
 impl SaveRequest {
@@ -63,12 +67,53 @@ pub(super) enum SaveKind {
     Copy,
 }
 
+/// 実行中の保存。保存前に整形する場合は、整形を終えてから書き込みへ進む。どちらの段階でも、
+/// 保存先は [`SaveTarget`] で予約する（ADR-0049）。
+#[derive(Debug)]
+pub(super) enum ActiveSave {
+    Formatting(FormattingSave),
+    Writing(InFlightSave),
+}
+
+impl ActiveSave {
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::Formatting(save) => &save.path,
+            Self::Writing(save) => &save.path,
+        }
+    }
+
+    pub(super) fn kind(&self) -> SaveKind {
+        match self {
+            Self::Formatting(save) => save.kind,
+            Self::Writing(save) => save.kind,
+        }
+    }
+
+    /// 文書自身のファイルへ書き込んでいるか。
+    pub(super) fn is_writing_own_file(&self) -> bool {
+        matches!(self, Self::Writing(save) if save.kind == SaveKind::Own)
+    }
+}
+
+/// 整形の結果を待っている保存。
+#[derive(Debug)]
+pub(super) struct FormattingSave {
+    request: RequestId,
+    path: PathBuf,
+    kind: SaveKind,
+    force: bool,
+    /// 整形に渡した本文が空白だけだったか。
+    blank_input: bool,
+}
+
+/// 書き込みの結果を待っている保存。
 #[derive(Debug)]
 pub(super) struct InFlightSave {
     request: RequestId,
     node: HistoryNodeId,
-    pub(super) path: PathBuf,
-    pub(super) kind: SaveKind,
+    path: PathBuf,
+    kind: SaveKind,
     lsp: LspSave,
 }
 
@@ -147,26 +192,43 @@ pub(super) struct PendingReload {
     after_check: bool,
 }
 
+/// 保存を始める前のディスクを読んだ結果は反映せず、保存後に確認し直す。
+fn defer_disk_reads(entry: &mut DocumentEntry) {
+    let reload = entry.reload.take();
+    let check = entry.check.take();
+    entry.pending_check |= reload.is_some() || check.is_some();
+}
+
 impl Workspace {
     /// アクティブな文書を保存する（`Cmd+S`）。
     pub fn save(&mut self, force: bool) {
         let canceled = self.cancel_waiting_quit();
         self.clear_status();
-        self.write_active(None, force);
+        self.write_active(None, force, false);
         if canceled {
             self.report_canceled_quit();
         }
     }
 
     /// `:w [path]`。保存を始めるか予約できた場合は `true` を返す。
-    pub(super) fn write_active(&mut self, path: Option<&str>, force: bool) -> bool {
+    pub(super) fn write_active(
+        &mut self,
+        path: Option<&str>,
+        force: bool,
+        skip_format: bool,
+    ) -> bool {
         let path = path.map(|path| self.resolve_path(Path::new(path)));
         let document = self.view().document_id();
-        self.request_save(document, SaveRequest { path, force })
+        let save = SaveRequest {
+            path,
+            force,
+            skip_format,
+        };
+        self.request_save(document, save)
     }
 
     /// `:wa`。名前のない未保存バッファがある場合は、どの文書も保存しない。
-    pub(super) fn write_all(&mut self, force: bool) -> bool {
+    pub(super) fn write_all(&mut self, force: bool, skip_format: bool) -> bool {
         let needs_name = |document: DocumentId| {
             let entry = &self.documents[&document];
             entry.document.is_dirty() && entry.file.is_none() && !entry.is_saving()
@@ -195,7 +257,12 @@ impl Workspace {
         let mut accepted = true;
         for document in self.document_ids() {
             if self.documents[&document].document.is_dirty() {
-                accepted &= self.request_save(document, SaveRequest { path: None, force });
+                let save = SaveRequest {
+                    path: None,
+                    force,
+                    skip_format,
+                };
+                accepted &= self.request_save(document, save);
             }
         }
         accepted
@@ -231,8 +298,185 @@ impl Workspace {
             self.entry_mut(document).queued_save = Some(save);
             return true;
         }
-        self.dispatch_save(document, path, kind, target, save.force);
+        match self.save_formatter(&path).filter(|_| !save.skip_format) {
+            Some(formatter) => {
+                self.dispatch_format(document, path, kind, target, save.force, formatter)
+            }
+            None => self.dispatch_save(document, path, kind, target, save.force),
+        }
         true
+    }
+
+    /// `path` へ保存する前に実行するフォーマッタ。保存前に整形しない場合は `None`。言語は、
+    /// 書き込むファイルの名前で決める。
+    fn save_formatter(&self, path: &Path) -> Option<FormatterSpec> {
+        let config = self.settings.config();
+        config
+            .format_on_save_for_path(path)
+            .then(|| config.formatter_for_path(path))
+            .flatten()
+    }
+
+    /// 保存先を予約して、書き込む前の整形を要求する。
+    fn dispatch_format(
+        &mut self,
+        document: DocumentId,
+        path: PathBuf,
+        kind: SaveKind,
+        target: SaveTarget,
+        force: bool,
+        formatter: FormatterSpec,
+    ) {
+        let request = self.alloc_request_id();
+        let entry = self.entry_mut(document);
+        // 手動の `:fmt` の結果を整形中に反映すると、本文が変わって保存を中止することになる。
+        entry.format = None;
+        let revision = entry.document.revision();
+        let snapshot = entry.document.snapshot();
+        entry.save = Some(ActiveSave::Formatting(FormattingSave {
+            request,
+            path,
+            kind,
+            force,
+            blank_input: is_blank(&snapshot),
+        }));
+        defer_disk_reads(entry);
+
+        self.saves_in_flight.insert(request, target);
+        self.effects.push(WorkspaceEffect::FormatDocument {
+            request,
+            document,
+            revision,
+            snapshot,
+            formatter,
+            for_save: true,
+        });
+    }
+
+    /// `request` の整形の結果を待っている保存を取り出す。
+    pub(super) fn take_formatting_save(
+        &mut self,
+        document: DocumentId,
+        request: RequestId,
+    ) -> Option<FormattingSave> {
+        let entry = self.documents.get_mut(&document)?;
+        match entry.save.take()? {
+            ActiveSave::Formatting(save) if save.request == request => Some(save),
+            other => {
+                entry.save = Some(other);
+                None
+            }
+        }
+    }
+
+    /// `request` の書き込みの結果を待っている保存を取り出す。
+    fn take_writing_save(
+        &mut self,
+        document: DocumentId,
+        request: RequestId,
+    ) -> Option<InFlightSave> {
+        let entry = self.documents.get_mut(&document)?;
+        match entry.save.take()? {
+            ActiveSave::Writing(save) if save.request == request => Some(save),
+            other => {
+                entry.save = Some(other);
+                None
+            }
+        }
+    }
+
+    /// 保存前の整形の結果を反映する。整形した本文を書き込み、整形できなければ本文を変更せずに
+    /// 保存と予約した終了を中止する。
+    pub(super) fn on_formatted_for_save(
+        &mut self,
+        document: DocumentId,
+        save: FormattingSave,
+        revision: DocumentRevision,
+        result: Result<String, String>,
+    ) {
+        let target = self
+            .saves_in_flight
+            .remove(&save.request)
+            .expect("a formatting save reserves its destination");
+        let accepted = result.and_then(|formatted| {
+            check_formatted(&formatted, save.blank_input)?;
+            Ok(formatted)
+        });
+        match accepted {
+            // 整形できない本文は、編集後でも整形し直さず、理由を知らせて中止する。
+            Err(err) => {
+                let message = format!("Save canceled: {err} (:wnf to save without formatting)");
+                self.abort_formatting_save(document, &message);
+            }
+            // 変換中の文字列は文書の外にあるため、本文を変更すると差し込む位置がずれる。
+            Ok(_) if self.is_composing(document) => {
+                self.abort_formatting_save(document, "Save canceled while composing text");
+            }
+            Ok(_) if self.documents[&document].document.revision() != revision => {
+                self.replace_stale_save(document, save);
+            }
+            Ok(formatted) => {
+                self.apply_formatted(document, &formatted);
+                self.follow_formatting(document, revision);
+                self.dispatch_save(document, save.path, save.kind, target, save.force);
+                return;
+            }
+        }
+        self.resume_after_released_save();
+    }
+
+    /// 整形中に本文が変わった保存は書き込まない。後から指示された保存があれば、最新の本文で
+    /// 実行する。
+    fn replace_stale_save(&mut self, document: DocumentId, stale: FormattingSave) {
+        let entry = self.entry_mut(document);
+        let Some(mut queued) = entry.queued_save.take() else {
+            let message = "Save canceled: the buffer changed while formatting";
+            self.abort_formatting_save(document, message);
+            return;
+        };
+        // 無名バッファに付ける予定の名前は引き継ぐ。強制上書きは、後の保存の指定に従う。
+        if entry.file.is_none() && queued.path.is_none() {
+            queued.path = Some(stale.path.clone());
+        }
+        let own = entry.file.as_ref().map(|file| &file.path);
+        let destination = queued.path.as_ref().or(own);
+        // 後の保存が別のファイルへ書き込む場合、古い保存先はどの保存でも書き込まれない。
+        if destination.is_none_or(|path| absolute(path) != absolute(&stale.path)) {
+            let message = format!(
+                "Save to {} canceled: the buffer changed while formatting",
+                stale.path.display()
+            );
+            // 警告を読む前に閉じないように、予定していた終了とタブを閉じる操作も取り消す。
+            self.abandon_pending_close(document);
+            self.report_save_error(document, &message);
+        }
+        self.start_queued_save(document, queued);
+    }
+
+    /// 整形できなかった保存と、その保存を待っていた保存と終了を取りやめる。
+    fn abort_formatting_save(&mut self, document: DocumentId, message: &str) {
+        self.entry_mut(document).queued_save = None;
+        self.abandon_pending_close(document);
+        self.report_save_error(document, message);
+    }
+
+    /// 整形中に閉じた文書は、整形した本文を書き込めないため保存を取りやめる。
+    pub(super) fn cancel_save_of_closed_document(&mut self, save: FormattingSave) {
+        self.saves_in_flight.remove(&save.request);
+        self.cancel_pending_quit();
+        self.status_message = Some(format!(
+            "Save canceled: closed while formatting {}",
+            save.path.display()
+        ));
+        self.showing_save_error = true;
+        self.resume_after_released_save();
+    }
+
+    /// 書き込まずに保存先の予約を解放した後に、解放を待っていた保存とファイルを開く操作を進める。
+    fn resume_after_released_save(&mut self) {
+        self.start_waiting_saves();
+        self.keep_save_error_through_pending_open();
+        self.retry_pending_open(true);
     }
 
     /// 保存要求の書き込み先を決める。保存できない場合は、理由を表示して `None` を返す。
@@ -318,17 +562,14 @@ impl Workspace {
         let lsp = self.prepare_lsp_save(document, kind == SaveKind::Own, snapshot.clone(), format);
 
         let entry = self.entry_mut(document);
-        entry.save = Some(InFlightSave {
+        entry.save = Some(ActiveSave::Writing(InFlightSave {
             request,
             node,
             path: path.clone(),
             kind,
             lsp,
-        });
-        // 保存前のディスクを読んだ結果は反映せず、保存後に確認し直す。
-        let reload = entry.reload.take();
-        let check = entry.check.take();
-        entry.pending_check |= reload.is_some() || check.is_some();
+        }));
+        defer_disk_reads(entry);
 
         self.saves_in_flight.insert(request, target);
         self.effects.push(WorkspaceEffect::SaveFile {
@@ -393,10 +634,7 @@ impl Workspace {
         if saved {
             self.refresh_tree_for_saved_file(&path);
         }
-        let save = self
-            .documents
-            .get_mut(&document)
-            .and_then(|entry| entry.save.take_if(|save| save.request == request));
+        let save = self.take_writing_save(document, request);
         let written_by_open_document = save
             .as_ref()
             .is_some_and(|save| save.kind != SaveKind::Copy);
