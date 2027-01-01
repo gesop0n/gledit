@@ -62,6 +62,8 @@ mod git_tests;
 #[cfg(test)]
 mod grep_tests;
 #[cfg(test)]
+mod history_tests;
+#[cfg(test)]
 mod hover_tests;
 #[cfg(test)]
 mod hunk_navigation_tests;
@@ -102,6 +104,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::command_history::{CommandHistory, HistoryStep};
 use crate::composition::Composition;
 use crate::config::Config;
 use crate::editor::{Editor, clamp_normal_cursor};
@@ -282,6 +285,8 @@ pub struct Workspace {
     settings: Settings,
     /// IME preedit of the command line. The document's preedit lives on [`EditorView`].
     command_composition: Option<Composition>,
+    /// Exコマンドと検索の履歴。起動している間だけ保持する（ADR-0046）。
+    history: CommandHistory,
     pane_focus: PaneFocus,
     picker: Option<Picker>,
     git: GitState,
@@ -351,6 +356,7 @@ impl Workspace {
             languages: LanguageRegistry::builtin(),
             settings,
             command_composition: None,
+            history: CommandHistory::default(),
             pane_focus: PaneFocus::default(),
             picker: None,
             git: GitState::default(),
@@ -769,7 +775,7 @@ impl Workspace {
         let idle_escape = key.code == KeyCode::Escape
             && self.vim.mode() == VimMode::Normal
             && !self.vim.has_pending();
-        let outcome = self.vim.handle_key(key, has_comp);
+        let outcome = self.handle_vim_key(key, has_comp);
         if idle_escape {
             self.clear_search_highlight();
         }
@@ -792,6 +798,43 @@ impl Workspace {
         // 移動して戻る操作でも取り消せるように、キーごとに確かめる。
         self.cancel_stale_lsp_request();
         outcome
+    }
+
+    /// Vimへキーを渡し、コマンドラインの操作を履歴へ反映する（ADR-0046）。
+    fn handle_vim_key(&mut self, key: KeyEvent, has_composition: bool) -> VimOutcome {
+        if self.vim.mode() != VimMode::Command {
+            return self.vim.handle_key(key, has_composition);
+        }
+        // 確定するとコマンドラインが空になるため、先に内容を控える。
+        let submitted = (!has_composition && key.code == KeyCode::Enter)
+            .then(|| self.vim.command_buffer().to_string());
+        let outcome = self.vim.handle_key(key, has_composition);
+        match outcome {
+            VimOutcome::Command(_) => {
+                if let Some(line) = submitted {
+                    self.history.record(self.vim.command_line_kind(), &line);
+                }
+            }
+            VimOutcome::Pending if key.code == KeyCode::Backspace => self.history.stop_browsing(),
+            // 変換中のキーは `PassToIme` になるため、履歴を呼び出さない。
+            VimOutcome::Ignored => {
+                if let Some(step) = HistoryStep::from_key(key) {
+                    self.recall_history(step);
+                    return VimOutcome::Consumed;
+                }
+            }
+            _ => {}
+        }
+        outcome
+    }
+
+    fn recall_history(&mut self, step: HistoryStep) {
+        let current = self.vim.command_buffer();
+        let end = current.len();
+        let kind = self.vim.command_line_kind();
+        if let Some(line) = self.history.recall(kind, step, current) {
+            self.vim.replace_command_text(0..end, &line);
+        }
     }
 
     /// 保存待ちの強制終了を取り消さないコマンドか。コマンド欄の開閉と、強制終了の繰り返しが
@@ -833,13 +876,17 @@ impl Workspace {
         // 結果を待っている移動は、後の操作を追い越さないように取り消す。
         let waiting_jump = self.take_search_jump();
         match cmd {
-            EditorCommand::EnterCommand => self.command_composition = None,
+            EditorCommand::EnterCommand => {
+                self.command_composition = None;
+                self.history.stop_browsing();
+            }
             EditorCommand::ExitCommand => {
                 self.command_composition = None;
                 self.cancel_search_input();
             }
             EditorCommand::EnterSearch { direction, count } => {
                 self.command_composition = None;
+                self.history.stop_browsing();
                 self.begin_search(direction, count);
             }
             EditorCommand::ConfirmSearch { direction, pattern } => {

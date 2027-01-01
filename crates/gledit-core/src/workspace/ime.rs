@@ -142,6 +142,7 @@ impl Workspace {
             InputTarget::PickerQuery => self.replace_picker_query(range, &replacement.text),
             InputTarget::CommandLine => {
                 self.vim.replace_command_text(range, &replacement.text);
+                self.history.stop_browsing();
                 self.sync_search_input();
             }
             InputTarget::Document => {

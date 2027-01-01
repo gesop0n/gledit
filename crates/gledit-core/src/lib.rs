@@ -1,6 +1,7 @@
 mod anchor;
 pub mod buffer;
 pub mod cli;
+mod command_history;
 pub mod composition;
 pub mod config;
 pub mod display;
