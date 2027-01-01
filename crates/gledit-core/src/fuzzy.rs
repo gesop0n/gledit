@@ -78,6 +78,25 @@ impl FuzzyMatcher {
         matches.into_iter().map(|(_, _, index)| index).collect()
     }
 
+    /// 一致した候補の添字を、順位を付けずに元の順で返す。`query` が空白だけの場合は、すべて
+    /// 一致する。
+    pub(crate) fn filter<'a>(
+        &mut self,
+        query: &str,
+        candidates: impl Iterator<Item = &'a Candidate>,
+    ) -> Vec<usize> {
+        let pattern = pattern(query);
+        candidates
+            .enumerate()
+            .filter(|(_, candidate)| {
+                pattern
+                    .score(candidate.haystack.slice(..), &mut self.0)
+                    .is_some()
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
     /// `query` に一致した文字の位置を、`candidate` の文字（`char`）単位で昇順に返す。
     pub(crate) fn positions(&mut self, query: &str, candidate: &Candidate) -> Vec<usize> {
         let mut indices = Vec::new();

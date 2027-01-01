@@ -1,11 +1,12 @@
-//! ファイル名検索、タブ一覧、プロジェクトGrep、位置の候補で共通のピッカー（ADR-0010、ADR-0011、
-//! ADR-0019、ADR-0024、ADR-0030）。
+//! ファイル名検索、タブ一覧、プロジェクトGrep、位置の候補、診断の一覧で共通のピッカー
+//! （ADR-0010、ADR-0011、ADR-0019、ADR-0024、ADR-0030、ADR-0034）。
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::diagnostics_picker::{DiagnosticsStamp, ListedDiagnostic};
 use super::{DiskState, LocationPickerKind, Overlay, PaneFocus, Workspace, absolute};
 use crate::composition::Composition;
 use crate::display::fit_path;
@@ -15,7 +16,7 @@ use crate::file_walk::FileListing;
 use crate::fuzzy::{Candidates, FuzzyMatcher};
 use crate::grep::{GREP_HIT_LIMIT, GrepHit, GrepOverlay, GrepResult};
 use crate::jump::TargetPosition;
-use crate::lsp::LocationTarget;
+use crate::lsp::{DiagnosticSeverity, LocationTarget};
 use crate::vim::{KeyCode, KeyEvent, VimOutcome};
 use crate::{DocumentId, DocumentRevision, ViewId, VirtualText};
 
@@ -44,7 +45,8 @@ pub struct PickerState {
     pub loading: bool,
     /// 現在の検索語の絞り込みかGrepの結果を待っている。候補の行は直前の結果のままになる。
     pub filtering: bool,
-    /// ファイル数、Grepの一致、位置の候補の上限に達して、残りを列挙、検索、保持していない。
+    /// ファイル数、Grepの一致、位置の候補、診断の上限に達して、残りを列挙、検索、保持して
+    /// いない。
     pub truncated: bool,
     pub error: Option<String>,
 }
@@ -59,6 +61,16 @@ pub struct PickerRow {
     pub dirty: bool,
     pub external_conflict: bool,
     pub deleted: bool,
+    /// 診断の一覧の行だけが持つ。
+    pub diagnostic: Option<PickerDiagnostic>,
+}
+
+/// 診断の一覧の行が、`label`（`パス:行番号  メッセージ`）とは別に持つ情報。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PickerDiagnostic {
+    pub severity: DiagnosticSeverity,
+    /// `label` の先頭にある `パス:行番号` の文字（`char`）数。
+    pub location_chars: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +79,7 @@ enum Target {
     Tab(ViewId),
     Hit(GrepHit),
     Location(LocationTarget),
+    Diagnostic(ListedDiagnostic),
 }
 
 /// 実行中のファイル列挙。破棄すると走査を打ち切らせる。
@@ -127,6 +140,8 @@ pub(super) struct Picker {
     grep: Option<GrepRun>,
     /// 最新のGrepを要求した時点の、開いている文書の本文のバージョン。
     searched: Vec<(DocumentId, DocumentRevision)>,
+    /// 診断の一覧を最後に作った時点の状態。
+    pub(super) diagnostics_stamp: Option<DiagnosticsStamp>,
     deferred: Deferred,
     truncated: bool,
     error: Option<String>,
@@ -147,6 +162,7 @@ impl Picker {
             filter: None,
             grep: None,
             searched: Vec::new(),
+            diagnostics_stamp: None,
             deferred: Deferred::default(),
             truncated: false,
             error: None,
@@ -209,7 +225,11 @@ impl Picker {
 
     /// その場で絞り込む。実行中の絞り込みの結果は使わなくなる。
     fn refilter_now(&mut self) {
-        self.matches = self.matcher.rank(&self.query, self.candidates.iter());
+        self.matches = match self.kind {
+            // 重要度の順を保つ。
+            Overlay::DiagnosticsPicker => self.matcher.filter(&self.query, self.candidates.iter()),
+            _ => self.matcher.rank(&self.query, self.candidates.iter()),
+        };
         self.selected = 0;
         self.filter = None;
     }
@@ -282,6 +302,35 @@ impl Picker {
             })
             .unwrap_or(0);
     }
+
+    /// 診断の一覧の候補を差し替える。選択していた診断が残っていれば選び直し、なくなっていれば
+    /// 一覧の同じ順番の候補を選ぶ。候補が減ってその順番がなければ、末尾を選ぶ。
+    pub(super) fn replace_diagnostics(
+        &mut self,
+        items: Vec<(String, ListedDiagnostic)>,
+        truncated: bool,
+    ) {
+        let previous = match self.selected_target() {
+            Some(Target::Diagnostic(diagnostic)) => Some(diagnostic.clone()),
+            _ => None,
+        };
+        let row = self.selected;
+        self.set_items(
+            items
+                .into_iter()
+                .map(|(label, diagnostic)| (label, Target::Diagnostic(diagnostic)))
+                .collect(),
+        );
+        self.truncated = truncated;
+        self.refilter_now();
+        self.selected = previous
+            .and_then(|previous| {
+                self.matches.iter().position(|&index| {
+                    matches!(&self.targets[index], Target::Diagnostic(d) if d.is_same(&previous))
+                })
+            })
+            .unwrap_or_else(|| row.min(self.matches.len().saturating_sub(1)));
+    }
 }
 
 impl Workspace {
@@ -339,6 +388,7 @@ impl Workspace {
             Overlay::GrepPicker => {}
             // 候補は [`Self::open_location_picker`] が設定する。
             Overlay::LocationPicker(_) => {}
+            Overlay::DiagnosticsPicker => self.refresh_diagnostics_picker(),
         }
     }
 
@@ -431,7 +481,7 @@ impl Workspace {
     }
 
     /// 検索語か候補が変わった後に絞り込み直す。ファイルは件数が多いため、UIスレッドの外で
-    /// 絞り込む（ADR-0009）。タブと位置の候補の一覧はその場で絞り込む。
+    /// 絞り込む（ADR-0009）。タブ、位置の候補、診断の一覧はその場で絞り込む。
     fn refilter_picker(&mut self) {
         let request = self.alloc_request_id();
         let Some(picker) = &mut self.picker else {
@@ -440,7 +490,7 @@ impl Workspace {
         // 検索語が空なら全候補が並ぶだけなので、結果を待たせない。
         if matches!(
             picker.kind,
-            Overlay::BufferPicker | Overlay::LocationPicker(_)
+            Overlay::BufferPicker | Overlay::LocationPicker(_) | Overlay::DiagnosticsPicker
         ) || picker.query.trim().is_empty()
             || picker.candidates.is_empty()
         {
@@ -679,6 +729,11 @@ impl Workspace {
             return;
         };
         self.close_picker();
+        if let Target::Diagnostic(diagnostic) = &target
+            && !self.documents.contains_key(&diagnostic.document())
+        {
+            return;
+        }
         self.clear_status();
         // 選んだタブやファイルを表示するため、Gitビューからは本文へ戻る。
         self.pane_focus = PaneFocus::Editor;
@@ -701,6 +756,7 @@ impl Workspace {
                 self.open_existing(hit.path, Some(position));
             }
             Target::Location(target) => self.jump_to_location(target),
+            Target::Diagnostic(diagnostic) => self.jump_to_listed_diagnostic(&diagnostic),
         }
     }
 
@@ -742,12 +798,17 @@ impl Workspace {
         (range.start.min(end)..end)
             .map(|row| {
                 let index = picker.matches[row];
+                let mut diagnostic = None;
                 let entry = match &picker.targets[index] {
                     Target::Tab(view) => self
                         .views
                         .get(view)
                         .map(|view| &self.documents[&view.document_id()]),
                     Target::File(_) | Target::Location(_) => None,
+                    Target::Diagnostic(listed) => {
+                        diagnostic = Some(listed.row);
+                        None
+                    }
                     Target::Hit(hit) => return hit_row(hit, row == picker.selected),
                 };
                 let candidate = picker.candidates.get(index);
@@ -758,6 +819,7 @@ impl Workspace {
                     dirty: entry.is_some_and(|entry| entry.document.is_dirty()),
                     external_conflict: entry.is_some_and(|entry| entry.disk != DiskState::InSync),
                     deleted: entry.is_some_and(|entry| entry.disk == DiskState::Deleted),
+                    diagnostic,
                 }
             })
             .collect()
@@ -778,5 +840,6 @@ fn hit_row(hit: &GrepHit, selected: bool) -> PickerRow {
         dirty: false,
         external_conflict: false,
         deleted: false,
+        diagnostic: None,
     }
 }

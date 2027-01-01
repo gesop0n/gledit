@@ -761,7 +761,7 @@ fn rendered(view: &GleditAppView, line: usize) -> &RenderedLine {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 39] = [
+    let cases: [(&str, fn()); 40] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -879,6 +879,7 @@ pub fn run_all() {
             "e2e_open_file_dialog_leaves_directories_out",
             e2e_open_file_dialog_leaves_directories_out,
         ),
+        ("e2e_diagnostics_picker", e2e_diagnostics_picker),
     ];
 
     for (name, case) in cases {
@@ -4050,4 +4051,121 @@ fn e2e_open_file_dialog_leaves_directories_out() {
 
     harness.cx.quit();
     let _ = std::fs::remove_dir_all(&project);
+}
+
+/// `<Space>d` の一覧が開いている全文書の診断を描画し、幅の狭いウィンドウでもメッセージを残す。
+fn e2e_diagnostics_picker() {
+    let temp = std::env::temp_dir().join(format!(
+        "gledit_e2e_diagnostics_picker_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&temp);
+    let nested = "internal/persistence/repository/user_account_repository.go";
+    std::fs::create_dir_all(temp.join("internal/persistence/repository"))
+        .expect("create temp project");
+    let temp = temp.canonicalize().expect("canonical temp project");
+    let source = "package main\n\nfunc main() {\n\thelper(x)\n\ty := 1\n}\n";
+    std::fs::write(temp.join("go.mod"), "module example\n").expect("write go.mod");
+    std::fs::write(temp.join("main.go"), source).expect("write main.go");
+    std::fs::write(temp.join(nested), source).expect("write the nested file");
+    let mock = temp.join("mock_server.sh");
+    let log = temp.join("received.log");
+    std::fs::write(&mock, include_str!("lsp/mock_server.sh")).expect("write the mock server");
+    let diagnostic = |line: usize, severity: u8, message: &str| {
+        let position = |character| format!(r#"{{"line":{line},"character":{character}}}"#);
+        format!(
+            r#"{{"range":{{"start":{},"end":{}}},"severity":{severity},"message":"{message}"}}"#,
+            position(1),
+            position(2)
+        )
+    };
+    std::fs::write(
+        temp.join("received.log.diagnostics"),
+        format!(
+            "[{},{},{},{}]",
+            diagnostic(3, 1, "undefined: helper"),
+            diagnostic(
+                4,
+                2,
+                "declared and not used: y is never read after this assignment"
+            ),
+            diagnostic(2, 3, "main could be simplified"),
+            diagnostic(0, 4, "package comment is missing")
+        ),
+    )
+    .expect("write the diagnostics");
+
+    let mut workspace = Workspace::new_in_directory(&temp);
+    workspace.load_startup_config(Ok(Some(format!(
+        "[languages.go]\nlsp = {{ program = 'sh', args = ['{}', '{}'] }}\n",
+        mock.display(),
+        log.display()
+    ))));
+    workspace.open_path(&temp.join("main.go"), None, None);
+    let mut harness = E2eHarness::launch(workspace, true, 760.0, 360.0, None);
+    harness.cx.allow_parking();
+    harness.command(&format!("e {nested}"));
+    harness.command("e main.go");
+    let published = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            view.workspace.diagnostics_revision()
+        })
+    };
+    // サーバーの出力は別のスレッドから届くため、実時間で待つ。
+    for _ in 0..1000 {
+        if published(&harness) == 2 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        harness.cx.advance_clock(crate::LSP_EVENT_YIELD);
+        harness.settle();
+    }
+    assert_eq!(published(&harness), 2, "{}", harness.status());
+
+    let open_list = |harness: &mut E2eHarness| {
+        harness.press_key("space", Some(" "), Modifiers::none());
+        harness.press_key("d", Some("d"), Modifiers::none());
+    };
+    let listed = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            let overlay = view.workspace.overlay();
+            let total = view.workspace.picker().map(|state| state.total);
+            (overlay, total)
+        })
+    };
+    open_list(&mut harness);
+    assert_eq!(
+        listed(&harness),
+        (Some(Overlay::DiagnosticsPicker), Some(8))
+    );
+    let image = harness.capture("69_diagnostics_picker");
+    let theme = harness.theme();
+    // 幅760pxではパネルが中央の640pxになる。行の先頭の重要度の文字だけを調べる。
+    let severity_column = (73.0, 60.0, 82.0, 300.0);
+    for color in [ThemeColor::DiagnosticError, ThemeColor::DiagnosticWarning] {
+        assert!(harness.region_paints(&image, severity_column, theme.color(color)));
+    }
+
+    harness.type_text("repository helper");
+    harness.press_key("enter", None, Modifiers::none());
+    assert_eq!(listed(&harness), (None, None));
+    assert_eq!(harness.cursor(), (3, 1));
+    let active = harness.cx.read_entity(&harness.view, |view, _| {
+        view.workspace.file().map(|file| file.path.clone())
+    });
+    assert_eq!(active, Some(temp.join(nested)));
+    harness.press_key("o", None, Modifiers::control());
+    assert_eq!(harness.cursor(), (0, 0));
+
+    harness.resize(420.0, 360.0);
+    open_list(&mut harness);
+    harness.capture("70_diagnostics_picker_narrow");
+    // 長いパスの2行目でも、メッセージの一致した文字がパネル内に描かれる。パスは `helper` に
+    // 一致しないため、強調の色はメッセージだけに付く。
+    harness.type_text("helper");
+    let image = harness.capture("70_diagnostics_picker_narrow_filtered");
+    let second_row = (45.0, 118.0, 400.0, 136.0);
+    assert!(harness.region_paints(&image, second_row, theme.color(ThemeColor::PickerMatch)));
+
+    let _ = std::fs::remove_dir_all(&temp);
 }

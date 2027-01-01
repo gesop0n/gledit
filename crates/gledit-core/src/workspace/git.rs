@@ -533,13 +533,17 @@ impl Workspace {
     }
 
     fn finish_git_sequence(&mut self, prefix: Prefix, ch: char) {
-        self.clear_status();
+        // 診断の一覧は、開かない場合に保存の失敗の表示を残すため、開くときに消す。
+        if !matches!((prefix, ch), (Prefix::Leader, 'd')) {
+            self.clear_status();
+        }
         let half_width = (self.git_viewport().1 / 2).max(1) as isize;
         match (prefix, ch) {
             (Prefix::Leader, 'f') => self.open_picker(Overlay::FilePicker),
             (Prefix::Leader, 'b') => self.open_picker(Overlay::BufferPicker),
             (Prefix::Leader, 'g') => self.open_git_view(),
             (Prefix::Leader, '/') => self.open_picker(Overlay::GrepPicker),
+            (Prefix::Leader, 'd') => self.open_diagnostics_picker(),
             (Prefix::Leader, ' ') => self.switch_tab_from_git(Self::switch_to_previous_tab),
             (Prefix::G, 'g') => self.move_git_cursor_to(0),
             (Prefix::G, 't') => self.switch_tab_from_git(|ws| ws.cycle_tabs(1)),

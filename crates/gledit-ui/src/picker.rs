@@ -1,9 +1,12 @@
-//! ファイル名検索、タブ一覧、プロジェクトGrep、位置の候補のオーバーレイの描画（ADR-0010、ADR-0011、
-//! ADR-0019、ADR-0024、ADR-0030）。
+//! ファイル名検索、タブ一覧、プロジェクトGrep、位置の候補、診断の一覧のオーバーレイの描画
+//! （ADR-0010、ADR-0011、ADR-0019、ADR-0024、ADR-0030、ADR-0034）。
 
 use std::ops::Range;
 
-use gledit_core::{LocationPickerKind, Overlay, PickerRow, PickerState, ThemeColor, fit_path};
+use gledit_core::{
+    DiagnosticSeverity, DisplayLine, LocationPickerKind, Overlay, PickerDiagnostic, PickerRow,
+    PickerState, ThemeColor, fit_path,
+};
 use gpui::{
     Entity, FontWeight, HighlightStyle, Hsla, IntoElement, ParentElement, Styled, StyledText,
     Window, div, prelude::*, px,
@@ -23,6 +26,8 @@ const ROW_HEIGHT_PX: f32 = 22.0;
 const MAX_ROWS: usize = 12;
 /// 見出し、検索欄、下部の表示と余白の高さ。
 const PANEL_CHROME_PX: f32 = 96.0;
+/// 診断の行の先頭に描く、重要度の文字と空白の表示列数。
+const SEVERITY_COLUMNS: usize = 3;
 
 impl GleditAppView {
     /// ピッカーが開いていれば、本文の上に重ねるパネルを返す。
@@ -38,12 +43,22 @@ impl GleditAppView {
             .scroll_picker_to(state.selected.unwrap_or(0), capacity, state.matched);
         let top = self.layout.picker_scroll_top;
         let mut rows = self.workspace.picker_rows(top..top + capacity);
-        // 位置の候補は、末尾のファイル名と行番号がパネルに収まるようにする。
-        if matches!(overlay, Overlay::LocationPicker(_)) {
-            let cell_width =
-                self.layout.cell_width * COMMAND_FONT_SIZE_PX / f32::from(self.layout.font_size);
-            let columns = row_columns(f32::from(window.viewport_size().width), cell_width);
-            rows = rows.into_iter().map(|row| fit_row(row, columns)).collect();
+        let cell_width =
+            self.layout.cell_width * COMMAND_FONT_SIZE_PX / f32::from(self.layout.font_size);
+        let columns = row_columns(f32::from(window.viewport_size().width), cell_width);
+        // 位置の候補と診断は、ファイル名と行番号がパネルに収まるようにする。
+        match overlay {
+            Overlay::LocationPicker(_) => {
+                rows = rows.into_iter().map(|row| fit_row(row, columns)).collect();
+            }
+            Overlay::DiagnosticsPicker => {
+                let columns = columns.saturating_sub(SEVERITY_COLUMNS);
+                rows = rows
+                    .into_iter()
+                    .map(|row| fit_diagnostic_row(row, columns))
+                    .collect();
+            }
+            Overlay::FilePicker | Overlay::BufferPicker | Overlay::GrepPicker => {}
         }
         let theme = &self.theme;
         let muted = theme.color(ThemeColor::GutterForeground);
@@ -113,6 +128,7 @@ fn header(overlay: Overlay, state: &PickerState, theme: &Theme) -> impl IntoElem
             LocationPickerKind::TypeDefinitions => "Type Definitions",
             LocationPickerKind::Implementations => "Implementations",
         },
+        Overlay::DiagnosticsPicker => "Diagnostics (Open Buffers)",
     };
     let loading = if state.loading { "Loading…  " } else { "" };
     let truncated = if state.truncated { "Truncated  " } else { "" };
@@ -120,13 +136,18 @@ fn header(overlay: Overlay, state: &PickerState, theme: &Theme) -> impl IntoElem
         // Grepには絞り込み前の件数がない。
         Overlay::GrepPicker if state.filtering => "Searching…".to_string(),
         Overlay::GrepPicker => state.matched.to_string(),
-        Overlay::LocationPicker(_) if state.truncated && state.matched == state.total => {
+        Overlay::LocationPicker(_) | Overlay::DiagnosticsPicker
+            if state.truncated && state.matched == state.total =>
+        {
             format!("{}+", state.total)
         }
-        Overlay::LocationPicker(_) if state.truncated => {
+        Overlay::LocationPicker(_) | Overlay::DiagnosticsPicker if state.truncated => {
             format!("{}/{}+", state.matched, state.total)
         }
-        Overlay::FilePicker | Overlay::BufferPicker | Overlay::LocationPicker(_) => {
+        Overlay::FilePicker
+        | Overlay::BufferPicker
+        | Overlay::LocationPicker(_)
+        | Overlay::DiagnosticsPicker => {
             format!("{}/{}", state.matched, state.total)
         }
     };
@@ -162,12 +183,31 @@ fn row_element(row: PickerRow, theme: &Theme) -> impl IntoElement + use<> {
         "{dirty_flag}{}",
         disk_flag(row.external_conflict, row.deleted)
     );
-    let highlights = highlight_ranges(&row.label, &row.highlights);
-    let style = HighlightStyle {
-        color: Some(Hsla::from(theme.color(ThemeColor::PickerMatch))),
+    let bold = |color| HighlightStyle {
+        color: Some(Hsla::from(theme.color(color))),
         font_weight: Some(FontWeight::BOLD),
         ..Default::default()
     };
+    let severity = row
+        .diagnostic
+        .map(|diagnostic| severity_mark(diagnostic.severity));
+    let prefix = severity.map_or_else(String::new, |(letter, _)| {
+        format!("{letter:<SEVERITY_COLUMNS$}")
+    });
+    let offset = prefix.len();
+    let matched = highlight_ranges(&row.label, &row.highlights)
+        .into_iter()
+        .map(|range| {
+            (
+                range.start + offset..range.end + offset,
+                bold(ThemeColor::PickerMatch),
+            )
+        });
+    let highlights: Vec<_> = severity
+        .map(|(letter, color)| (0..letter.len(), bold(color)))
+        .into_iter()
+        .chain(matched)
+        .collect();
     div()
         .flex()
         .items_center()
@@ -178,11 +218,19 @@ fn row_element(row: PickerRow, theme: &Theme) -> impl IntoElement + use<> {
         .when(row.selected, |this| {
             this.bg(theme.color(ThemeColor::SelectedRow))
         })
-        .child(
-            StyledText::new(row.label)
-                .with_highlights(highlights.into_iter().map(|range| (range, style))),
-        )
+        .child(StyledText::new(prefix + &row.label).with_highlights(highlights))
         .child(flags)
+}
+
+/// 診断の行の先頭に描く文字と、その色。`Information` と `Hint` には診断の色がないため、
+/// 控えめな色にする。
+fn severity_mark(severity: DiagnosticSeverity) -> (&'static str, ThemeColor) {
+    match severity {
+        DiagnosticSeverity::Error => ("E", ThemeColor::DiagnosticError),
+        DiagnosticSeverity::Warning => ("W", ThemeColor::DiagnosticWarning),
+        DiagnosticSeverity::Information => ("I", ThemeColor::GutterForeground),
+        DiagnosticSeverity::Hint => ("H", ThemeColor::GutterForeground),
+    }
 }
 
 /// 幅 `window_width` のウィンドウで、候補の行に収まる表示列数。
@@ -210,6 +258,41 @@ fn fit_row(mut row: PickerRow, columns: usize) -> PickerRow {
     row
 }
 
+/// 診断の行を `columns` 表示列に収めるように、`パス:行番号` の前を省略する。メッセージの冒頭が
+/// 読めるように、パスには半分までを使う。残り全体が短い場合は、その分もパスに使う。
+fn fit_diagnostic_row(mut row: PickerRow, columns: usize) -> PickerRow {
+    let Some(diagnostic) = row.diagnostic else {
+        return row;
+    };
+    let location_chars = diagnostic.location_chars;
+    let split = row
+        .label
+        .char_indices()
+        .nth(location_chars)
+        .map_or(row.label.len(), |(byte, _)| byte);
+    let message = row.label.split_off(split);
+    let first_in_message = row
+        .highlights
+        .partition_point(|&position| position < location_chars);
+    let message_highlights = row.highlights.split_off(first_in_message);
+    let message_columns = DisplayLine::expand(&message, 1).width();
+    let location_columns = (columns / 2).max(columns.saturating_sub(message_columns));
+
+    let mut row = fit_row(row, location_columns);
+    let fitted_chars = row.label.chars().count();
+    row.highlights.extend(
+        message_highlights
+            .into_iter()
+            .map(|position| position - location_chars + fitted_chars),
+    );
+    row.label.push_str(&message);
+    row.diagnostic = Some(PickerDiagnostic {
+        location_chars: fitted_chars,
+        ..diagnostic
+    });
+    row
+}
+
 /// 文字（`char`）の位置を、ハイライトに使うバイト範囲へ変換する。
 fn highlight_ranges(label: &str, positions: &[usize]) -> Vec<Range<usize>> {
     let mut wanted = positions.iter().copied().peekable();
@@ -224,6 +307,10 @@ fn highlight_ranges(label: &str, positions: &[usize]) -> Vec<Range<usize>> {
 }
 
 #[cfg(test)]
+#[path = "picker_diagnostics_tests.rs"]
+mod diagnostics_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -235,6 +322,7 @@ mod tests {
             dirty: false,
             external_conflict: false,
             deleted: false,
+            diagnostic: None,
         }
     }
 

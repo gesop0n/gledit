@@ -27,6 +27,8 @@ pub enum Overlay {
     GrepPicker,
     /// 定義、参照、型定義、実装の候補の一覧（ADR-0024、ADR-0030）。
     LocationPicker(LocationPickerKind),
+    /// 開いている全文書の診断の一覧（ADR-0034）。
+    DiagnosticsPicker,
 }
 
 /// 位置の候補の一覧が並べる候補の種類。

@@ -500,6 +500,8 @@ pub enum EditorCommand {
     ConfirmFileTreeInput(String),
     /// `<Space>/`。
     OpenGrepPicker,
+    /// `<Space>d`。開いている全文書の診断の一覧（ADR-0034）。
+    OpenDiagnosticsPicker,
     /// `Ctrl+o`。移動履歴を1つ戻る。
     JumpBack,
     /// `Ctrl+i`。移動履歴を1つ進む。
@@ -1022,6 +1024,7 @@ impl VimState {
             KeyCode::Char('g') => EditorCommand::OpenGitView,
             KeyCode::Char('e') => EditorCommand::OpenFileTree,
             KeyCode::Char('/') => EditorCommand::OpenGrepPicker,
+            KeyCode::Char('d') => EditorCommand::OpenDiagnosticsPicker,
             KeyCode::Char(' ') => EditorCommand::AlternateTab,
             _ => return VimOutcome::Ignored,
         };

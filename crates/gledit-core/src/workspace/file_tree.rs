@@ -546,7 +546,10 @@ impl Workspace {
         if let Some(prefix) = prefix {
             // Vimと同じく、`Ctrl+w` の2打目は `Ctrl` を押したままでもよい。
             if !ctrl || prefix == Prefix::Window {
-                self.clear_status();
+                // 診断の一覧は、開かない場合に保存の失敗の表示を残すため、開くときに消す。
+                if (prefix, key.code) != (Prefix::Leader, KeyCode::Char('d')) {
+                    self.clear_status();
+                }
                 self.finish_tree_sequence(prefix, key.code);
             }
             return VimOutcome::Consumed;
@@ -619,6 +622,7 @@ impl Workspace {
             (Prefix::Leader, KeyCode::Char('b')) => self.open_picker(super::Overlay::BufferPicker),
             (Prefix::Leader, KeyCode::Char('/')) => self.open_picker(super::Overlay::GrepPicker),
             (Prefix::Leader, KeyCode::Char('g')) => self.open_git_view(),
+            (Prefix::Leader, KeyCode::Char('d')) => self.open_diagnostics_picker(),
             (Prefix::Leader, KeyCode::Char(' ')) => {
                 self.switch_tab_from_tree(Self::switch_to_previous_tab);
             }

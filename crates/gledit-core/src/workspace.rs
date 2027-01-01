@@ -5,6 +5,7 @@
 
 mod config;
 mod diagnostics;
+mod diagnostics_picker;
 mod directory;
 mod file_tree;
 mod files;
@@ -35,6 +36,8 @@ mod clipboard_tests;
 mod config_tests;
 #[cfg(test)]
 mod definition_tests;
+#[cfg(test)]
+mod diagnostics_picker_tests;
 #[cfg(test)]
 mod diagnostics_tests;
 #[cfg(test)]
@@ -133,7 +136,7 @@ pub use file_tree::{
 };
 pub use focus::{Focus, LocationPickerKind, Overlay, PaneFocus};
 pub use git::GitViewState;
-pub use picker::{FILE_LIMIT, PickerRow, PickerState};
+pub use picker::{FILE_LIMIT, PickerDiagnostic, PickerRow, PickerState};
 pub use popup::{PopupKind, ReadOnlyPopup};
 
 /// タブ一覧の表示に使う情報。
@@ -488,6 +491,8 @@ impl Workspace {
         // 同じく、本文や言語が変わった文書の解析をここで要求する。
         self.refresh_syntax();
         self.sync_language_servers();
+        // 診断の受け取りや破棄、本文や開いている文書の変化を、診断の一覧へ反映する。
+        self.refresh_diagnostics_picker();
         // キー以外の操作、読み込みの結果、サーバーの停止で条件が変わった場合も取り消す。
         self.cancel_stale_lsp_request();
         self.dismiss_stale_popup();
@@ -772,7 +777,10 @@ impl Workspace {
     }
 
     fn execute_command(&mut self, cmd: EditorCommand) {
-        self.clear_status();
+        // 診断の一覧は、開かない場合に保存の失敗の表示を残すため、開くときに消す。
+        if cmd != EditorCommand::OpenDiagnosticsPicker {
+            self.clear_status();
+        }
         // 結果を待っている移動は、後の操作を追い越さないように取り消す。
         let waiting_jump = self.take_search_jump();
         match cmd {
@@ -829,6 +837,7 @@ impl Workspace {
                 self.confirm_file_tree_input(&text);
             }
             EditorCommand::OpenGrepPicker => self.open_picker(Overlay::GrepPicker),
+            EditorCommand::OpenDiagnosticsPicker => self.open_diagnostics_picker(),
             EditorCommand::NextTab { index: None } => self.cycle_tabs(1),
             EditorCommand::NextTab { index: Some(index) } => self.go_to_tab(index),
             EditorCommand::PreviousTab { count } => self.cycle_tabs(-(count as isize)),
