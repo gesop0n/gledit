@@ -513,6 +513,8 @@ pub enum EditorCommand {
     GoToTypeDefinition,
     /// `gI`。カーソル位置のシンボルの実装へ移る（ADR-0030）。
     GoToImplementation,
+    /// `K`。カーソル位置のシンボルの型と説明をポップアップに表示する（ADR-0032）。
+    Hover,
     /// `]d`（`forward`）と `[d`。次か前の診断へ移る（ADR-0025）。
     GoToDiagnostic {
         forward: bool,
@@ -529,7 +531,7 @@ pub enum VimOutcome {
     Ignored,
     /// Key should be handled by the active OS IME composition rather than Vim.
     PassToIme,
-    /// オーバーレイがキーを処理した。
+    /// オーバーレイや読み取り専用ポップアップがキーを処理した。
     Consumed,
     /// Printable text key in Insert/Command mode; actual text arrives via `EntityInputHandler`.
     ExpectTextInput,
@@ -1252,6 +1254,10 @@ impl VimState {
                     count,
                     register,
                 })
+            }
+            'K' => {
+                self.pending.clear();
+                VimOutcome::Command(EditorCommand::Hover)
             }
             ']' | '[' => {
                 self.pending.prefix = Some(PendingPrefix::Bracket { forward: ch == ']' });

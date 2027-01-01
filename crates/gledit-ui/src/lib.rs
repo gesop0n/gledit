@@ -16,6 +16,7 @@ mod open_dialog;
 mod open_request;
 mod pane_layout;
 mod picker;
+mod popup;
 mod theme;
 mod tree_view;
 
@@ -370,8 +371,8 @@ impl GleditAppView {
         }
     }
 
-    /// 利用者の操作を待たずに届く結果を反映する。定義ジャンプの応答と診断を除いて本文の表示は
-    /// 変わらないため、表示が変わった場合だけ更新する。IMEの変換を妨げないように、テキスト
+    /// 利用者の操作を待たずに届く結果を反映する。定義ジャンプやホバーの応答と診断を除いて本文の
+    /// 表示は変わらないため、表示が変わった場合だけ更新する。IMEの変換を妨げないように、テキスト
     /// 入力の通知は、入力先かカーソルが変わった場合だけにする。
     fn apply_background(
         &mut self,
@@ -389,6 +390,7 @@ impl GleditAppView {
         let before = place(&self.workspace);
         let status = self.workspace.status_message().map(str::to_string);
         let diagnostics = self.workspace.diagnostics_revision();
+        let popup = self.workspace.popup().cloned();
         apply(self);
         self.dispatch_effects(window, cx);
         if place(&self.workspace) != before {
@@ -397,6 +399,7 @@ impl GleditAppView {
             cx.notify();
         } else if self.workspace.status_message() != status.as_deref()
             || self.workspace.diagnostics_revision() != diagnostics
+            || self.workspace.popup() != popup.as_ref()
         {
             cx.notify();
         }
@@ -989,6 +992,7 @@ impl Render for GleditAppView {
                 .whitespace_nowrap()
                 .child(SharedString::from(branch))
         });
+        self.layout.popup_bounds = None;
         let center = if mode == VimMode::Command {
             input_line_element(cx.entity(), InputField::CommandLine)
                 .flex_1()

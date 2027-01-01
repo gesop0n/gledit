@@ -34,6 +34,8 @@ impl Workspace {
         }
         // 前のディレクトリで始めた定義ジャンプで、後から表示が変わらないようにする。
         self.cancel_lsp_request();
+        // カーソルは動かないため、表示の比較では閉じない。
+        self.dismiss_popup();
         // 前のディレクトリを基準にした候補は、開いたままにしない。閉じると走査も打ち切られる。
         // タブの一覧は、後で新しいルートからの表示に作り直す。
         if matches!(self.overlay(), Some(overlay) if overlay != Overlay::BufferPicker) {

@@ -1,4 +1,5 @@
-//! ペインごとの本文、ガター、タブ一覧の描画（ADR-0012、ADR-0023）。
+//! ペインごとの本文、ガター、タブ一覧の描画（ADR-0012、ADR-0023）と、その上に重ねる読み取り専用
+//! ポップアップの描画（ADR-0032）。
 
 use std::ops::Range;
 
@@ -19,6 +20,7 @@ use crate::layout::{
     RenderedLine, TEXT_PADDING_LEFT_PX, gutter_width,
 };
 use crate::pane_layout::{PaneFrame, TAB_BAR_HEIGHT_PX, below_tab_bar, pane_frames};
+use crate::popup::PopupPrepaint;
 use crate::theme::Theme;
 
 /// アクティブペインのタブ一覧の上端に引く線の太さ。
@@ -32,6 +34,7 @@ pub struct EditorCanvasElement {
 #[derive(Default)]
 pub struct CanvasPrepaint {
     panes: Vec<PanePrepaint>,
+    popup: Option<PopupPrepaint>,
 }
 
 /// 1つのペインの、塗る順に分けた描画内容。
@@ -201,6 +204,14 @@ impl Element for EditorCanvasElement {
     ) -> Self::PrepaintState {
         // 分割やウィンドウの大きさの変更の直後も、このフレームからカーソルを表示範囲に入れる。
         self.view.update(cx, |view, _| {
+            // 大きさが変わると指す位置との関係が変わるため、ポップアップを閉じる（ADR-0032）。
+            if view
+                .layout
+                .editor_area
+                .is_some_and(|area| area.size != bounds.size)
+            {
+                view.workspace.dismiss_popup();
+            }
             view.layout.editor_area = Some(bounds);
             view.sync_scroll();
         });
@@ -220,7 +231,12 @@ impl Element for EditorCanvasElement {
                 tab_bar.prepaint_as_root(pane.area.bounds.origin, available, window, cx);
             }
         }
-        CanvasPrepaint { panes }
+        let view = self.view.read(cx);
+        let popup = panes
+            .iter()
+            .find(|pane| pane.area.pane == view.workspace.active_pane())
+            .and_then(|pane| view.prepaint_popup(pane.area.body, bounds, window));
+        CanvasPrepaint { panes, popup }
     }
 
     fn paint(
@@ -299,9 +315,15 @@ impl Element for EditorCanvasElement {
             });
             areas.push(pane.area);
         }
+        // すべてのペインより前に出すため、最後に描画する。
+        let popup_bounds = prepaint
+            .popup
+            .take()
+            .map(|popup| popup.paint(line_height, window, cx));
 
         self.view.update(cx, |view, _| {
             view.layout.last_viewport_bounds = Some(bounds);
+            view.layout.popup_bounds = popup_bounds;
             view.layout.set_panes(areas);
             // Commandモードではステータスバーが、ピッカーを開いている間はピッカーが、
             // この要素の後に描画して設定し直す。

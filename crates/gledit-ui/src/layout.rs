@@ -59,6 +59,8 @@ pub struct EditorLayout {
     pub status_path: Option<String>,
     /// ステータスバーに描画したブランチ。
     pub status_branch: Option<String>,
+    /// 直近に描画した読み取り専用ポップアップの範囲。表示していない場合は `None`。
+    pub popup_bounds: Option<Bounds<Pixels>>,
     /// 直近に描画したペイン。Gitビューの表示中は空。
     pub panes: Vec<PaneArea>,
     /// Painted command line, present while in Command mode.
@@ -108,6 +110,7 @@ impl Default for EditorLayout {
             file_tree_bounds: None,
             status_path: None,
             status_branch: None,
+            popup_bounds: None,
             panes: Vec::new(),
             command_line: None,
             picker_query: None,

@@ -22,18 +22,18 @@ pub(super) struct PendingLspRequest {
     origin: Origin,
 }
 
-/// 要求した時点の表示。変わった場合は、応答を使わない。
+/// ある時点の表示。要求した後に変わった場合は、応答を使わない。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Origin {
+pub(super) struct Origin {
     pane: PaneId,
     view: ViewId,
     document: DocumentId,
     revision: DocumentRevision,
-    head: ByteOffset,
+    pub(super) head: ByteOffset,
 }
 
 impl Workspace {
-    fn origin(&self) -> Origin {
+    pub(super) fn origin(&self) -> Origin {
         Origin {
             pane: self.active_pane,
             view: self.active_view_id(),
@@ -92,6 +92,18 @@ impl Workspace {
         }
     }
 
+    /// ホバーの応答だけを待つのをやめる。応答は表示中の位置に重ねるため、表示位置が変わると
+    /// 使えない。移動先を返すほかの要求は、待ち続ける。
+    pub(super) fn cancel_hover_request(&mut self) {
+        if self
+            .lsp_request
+            .as_ref()
+            .is_some_and(|pending| pending.kind == LspRequestKind::Hover)
+        {
+            self.cancel_lsp_request();
+        }
+    }
+
     /// 要求した後に、利用者が操作するか本文が変わった場合と、サーバーが入れ替わった場合は、
     /// 要求を取り消す。
     pub(super) fn cancel_stale_lsp_request(&mut self) {
@@ -142,8 +154,7 @@ impl Workspace {
             LspRequestKind::References => LocationPickerKind::References,
             LspRequestKind::TypeDefinition => LocationPickerKind::TypeDefinitions,
             LspRequestKind::Implementation => LocationPickerKind::Implementations,
-            // ホバーの要求を発行する処理はまだないため、反映する内容もない。
-            LspRequestKind::Hover => return,
+            LspRequestKind::Hover => return self.show_hover(&result, server, generation),
         };
         self.apply_locations(kind, list, &result);
     }

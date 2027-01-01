@@ -21,6 +21,7 @@ mod lsp_request;
 mod open;
 mod panes;
 mod picker;
+mod popup;
 mod render;
 mod search;
 mod syntax;
@@ -52,6 +53,8 @@ mod format_tests;
 mod git_tests;
 #[cfg(test)]
 mod grep_tests;
+#[cfg(test)]
+mod hover_tests;
 #[cfg(test)]
 mod indent_tests;
 #[cfg(test)]
@@ -116,6 +119,7 @@ use lsp_request::PendingLspRequest;
 use open::{ExternalOpens, PendingGoto, PendingOpen};
 use panes::Pane;
 use picker::Picker;
+use popup::PopupState;
 use render::ComposedLine;
 use search::SearchState;
 use syntax::ParseRequest;
@@ -128,6 +132,7 @@ pub use file_tree::{
 pub use focus::{Focus, LocationPickerKind, Overlay, PaneFocus};
 pub use git::GitViewState;
 pub use picker::{FILE_LIMIT, PickerRow, PickerState};
+pub use popup::{PopupKind, ReadOnlyPopup};
 
 /// タブ一覧の表示に使う情報。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,6 +286,8 @@ pub struct Workspace {
     pending_goto: Option<PendingGoto>,
     /// 応答を待っている、カーソル位置から起動したLSPのリクエスト（ADR-0028）。
     lsp_request: Option<PendingLspRequest>,
+    /// 表示中の読み取り専用ポップアップ（ADR-0032）。
+    popup: Option<PopupState>,
     /// 実行中の保存。タブを閉じた文書の保存も、終わるまで残る。
     saves_in_flight: HashMap<RequestId, SaveTarget>,
     /// 実行中のファイル操作。
@@ -342,6 +349,7 @@ impl Workspace {
             external_opens: ExternalOpens::default(),
             pending_goto: None,
             lsp_request: None,
+            popup: None,
             saves_in_flight: HashMap::new(),
             file_operations: HashSet::new(),
             quit_after_save: None,
@@ -480,6 +488,7 @@ impl Workspace {
         self.sync_language_servers();
         // キー以外の操作、読み込みの結果、サーバーの停止で条件が変わった場合も取り消す。
         self.cancel_stale_lsp_request();
+        self.dismiss_stale_popup();
         self.forget_stale_diagnostic();
         if let Some(text) = self.registers.take_clipboard_write() {
             self.effects.push(WorkspaceEffect::WriteClipboard(text));
@@ -609,6 +618,7 @@ impl Workspace {
     }
 
     fn scroll_view(&mut self, id: ViewId, scroll: impl FnOnce(&mut EditorView)) {
+        self.dismiss_popup();
         let active = id == self.active_view_id();
         let view = self.views.get_mut(&id).expect("the view exists");
         let before = (view.scroll_top_line, view.scroll_left_column);
@@ -687,7 +697,15 @@ impl Workspace {
     }
 
     /// キー入力を、オーバーレイ、コマンドライン、ペインの順に優先して処理する（ADR-0010）。
+    ///
+    /// 読み取り専用ポップアップはキーで閉じる。`Esc` は閉じるだけに使い、ほかのキーは閉じた後に
+    /// そのまま処理する（ADR-0032）。
     pub fn handle_key(&mut self, key: KeyEvent) -> VimOutcome {
+        // 表示できなくなったポップアップが残っていても、`Esc` を消費させない。
+        self.dismiss_stale_popup();
+        if self.popup.take().is_some() && key.code == KeyCode::Escape {
+            return VimOutcome::Consumed;
+        }
         if self.picker.is_some() {
             return self.handle_picker_key(key);
         }
@@ -793,6 +811,7 @@ impl Workspace {
             EditorCommand::GoToImplementation => {
                 self.request_at_cursor(LspRequestKind::Implementation);
             }
+            EditorCommand::Hover => self.request_at_cursor(LspRequestKind::Hover),
             EditorCommand::GoToDiagnostic { forward } => self.jump_to_diagnostic(forward),
             EditorCommand::ExecuteExCommand(ex) => {
                 self.command_composition = None;

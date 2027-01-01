@@ -158,6 +158,7 @@ impl Editor<'_> {
             | EditorCommand::GoToReferences
             | EditorCommand::GoToTypeDefinition
             | EditorCommand::GoToImplementation
+            | EditorCommand::Hover
             | EditorCommand::GoToDiagnostic { .. }
             | EditorCommand::EnterSearch { .. }
             | EditorCommand::ConfirmSearch { .. }

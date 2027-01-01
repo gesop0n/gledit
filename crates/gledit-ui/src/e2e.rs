@@ -26,6 +26,7 @@ use crate::command_env::{CommandEnv, CommandEnvSource, ShellGuard, resolve_in_ba
 use crate::git_view::header_height;
 use crate::layout::{RenderedLine, gutter_width};
 use crate::open_dialog::Chosen;
+use crate::pane_layout::TAB_BAR_HEIGHT_PX;
 use crate::theme::Theme;
 use crate::{
     GleditAppView, OpenFileDialog, OpenFolderDialog, app_menu, config_file, open_received_urls,
@@ -678,6 +679,12 @@ impl E2eHarness {
             .expect("compute IME candidate bounds")
     }
 
+    /// 直近に描画した読み取り専用ポップアップの範囲。
+    fn popup_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.cx
+            .read_entity(&self.view, |view, _| view.layout.popup_bounds)
+    }
+
     fn capture(&mut self, name: &str) -> (u32, u32, Vec<u8>) {
         self.draw();
         let image = self
@@ -718,7 +725,7 @@ fn rendered(view: &GleditAppView, line: usize) -> &RenderedLine {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 36] = [
+    let cases: [(&str, fn()); 37] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -800,6 +807,7 @@ pub fn run_all() {
             e2e_lsp_references_type_definition_implementation,
         ),
         ("e2e_lsp_diagnostics", e2e_lsp_diagnostics),
+        ("e2e_lsp_hover", e2e_lsp_hover),
         (
             "e2e_commands_wait_for_the_command_environment",
             e2e_commands_wait_for_the_command_environment,
@@ -2188,6 +2196,214 @@ fn e2e_lsp_diagnostics() {
             warning
         ));
     }
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// `K` の応答がカーソル位置に合わせたポップアップとして描かれ、`Esc`、リサイズ、ホイールで消える。
+fn e2e_lsp_hover() {
+    let temp = std::env::temp_dir().join(format!("gledit_e2e_hover_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(&temp).expect("create temp project");
+    let temp = temp.canonicalize().expect("canonical temp project");
+    let mut source = String::from(
+        "package main\n\nfunc main() { helper() }\n\nvar first, second = helper, last\n",
+    );
+    source.push_str(&"// filler\n".repeat(40));
+    source.push_str("var bottom = helper\n");
+    let bottom_line = source.lines().count() - 1;
+    std::fs::write(temp.join("main.go"), source).expect("write main.go");
+    let mock = temp.join("mock_server.sh");
+    let log = temp.join("received.log");
+    let hover = temp.join("received.log.hover");
+    std::fs::write(&mock, include_str!("lsp/mock_server.sh")).expect("write the mock server");
+    let documentation = concat!(
+        r#"{"contents":{"kind":"markdown","value":"```go\nfunc helper()\n```\n\n"#,
+        r#"helper prints a greeting to standard output."}}"#,
+    );
+    std::fs::write(&hover, documentation).expect("write the hover");
+
+    let mut workspace = Workspace::new_in_directory(&temp);
+    workspace.load_startup_config(Ok(Some(format!(
+        "[languages.go]\nlsp = {{ program = 'sh', args = ['{}', '{}'] }}\n",
+        mock.display(),
+        log.display()
+    ))));
+    workspace.open_path(&temp.join("main.go"), Some(3), Some(15));
+    let mut harness = E2eHarness::launch(workspace, true, 640.0, 360.0, None);
+    harness.cx.allow_parking();
+    for _ in 0..1000 {
+        if harness.status() == "sh: mock warning" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        harness.cx.advance_clock(crate::LSP_EVENT_YIELD);
+        harness.settle();
+    }
+    assert_eq!(harness.status(), "sh: mock warning");
+
+    // 応答を受けた画面の更新を確かめるため、テストからは描画せずに待つ。
+    let show_hover = |harness: &mut E2eHarness| {
+        harness.press_key("k", Some("K"), Modifiers::shift());
+        for _ in 0..1000 {
+            if let Some(bounds) = harness.popup_bounds() {
+                return bounds;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            harness.cx.advance_clock(crate::LSP_EVENT_YIELD);
+            harness.cx.run_until_parked();
+        }
+        panic!("no popup: {}", harness.status());
+    };
+    let popup_lines = |harness: &E2eHarness| {
+        harness.cx.read_entity(&harness.view, |view, _| {
+            view.workspace.popup().map(|popup| popup.lines.clone())
+        })
+    };
+    const INSET: (f32, f32) = (9.0, 5.0);
+    let close = |actual: Pixels, expected: f32| {
+        assert!(
+            (f32::from(actual) - expected).abs() < 0.01,
+            "{actual:?} != {expected}"
+        );
+    };
+    let row = |popup: Bounds<Pixels>, line_height: f32, row: usize| {
+        let top = f32::from(popup.top()) + INSET.1 + line_height * row as f32;
+        (
+            f32::from(popup.left()) + INSET.0,
+            top,
+            f32::from(popup.right()) - INSET.0,
+            top + line_height,
+        )
+    };
+    let line_height = harness.line_height();
+    let (_, _, _, cell_width) = harness.metrics();
+    let theme = harness.theme();
+
+    let popup = show_hover(&mut harness);
+    let (x, y) = harness.cell_in(harness.active_pane(), 2, 14);
+    close(popup.left(), x);
+    close(popup.top(), y + line_height);
+    close(popup.size.height, line_height * 3.0 + INSET.1 * 2.0);
+    assert_eq!(
+        popup_lines(&harness).expect("popup"),
+        [
+            "func helper()",
+            "",
+            "helper prints a greeting to standard output.",
+        ]
+    );
+    assert_eq!(harness.cursor(), (2, 14));
+    let image = harness.capture("62_hover_popup");
+    let inside = (
+        f32::from(popup.right()) - 12.0,
+        f32::from(popup.top()) + 3.0,
+    );
+    let panel = theme.color(ThemeColor::PanelBackground);
+    assert!(harness.is_exactly(&image, inside.0, inside.1, panel));
+    let text = theme.color(ThemeColor::Text);
+    assert!(harness.region_paints(&image, row(popup, line_height, 0), text));
+
+    harness.press_key("escape", None, Modifiers::none());
+    assert_eq!(harness.popup_bounds(), None);
+    let image = harness.capture("63_hover_closed");
+    assert!(!harness.is_exactly(&image, inside.0, inside.1, panel));
+
+    // 下端の行では、カーソルの直上に出る。
+    harness.press_key("g", Some("G"), Modifiers::shift());
+    harness.press_key("$", Some("$"), Modifiers::shift());
+    assert_eq!(harness.cursor().0, bottom_line);
+    let popup = show_hover(&mut harness);
+    let (_, y) = harness.cell_in(harness.active_pane(), bottom_line, 0);
+    close(popup.bottom(), y);
+    harness.capture("64_hover_above_cursor");
+
+    harness.resize(640.0, 400.0);
+    assert_eq!(popup_lines(&harness), None);
+    assert_eq!(harness.popup_bounds(), None);
+    show_hover(&mut harness);
+    harness.scroll_pixels(0.0, line_height * 3.0);
+    assert_eq!(popup_lines(&harness), None);
+    assert_eq!(harness.popup_bounds(), None);
+
+    // 右側の狭いペインの右端では、幅を保ったまま左のペインへ広げる。
+    harness.press_key("g", Some("g"), Modifiers::none());
+    harness.press_key("g", Some("g"), Modifiers::none());
+    for _ in 0..4 {
+        harness.press_key("j", Some("j"), Modifiers::none());
+    }
+    harness.press_key("$", Some("$"), Modifiers::shift());
+    harness.window_command("v");
+    harness.window_command("l");
+    let (pane, right, _) = harness.panes()[1];
+    assert_eq!(harness.active_pane(), pane);
+    let wide = popup.size.width;
+    let popup = show_hover(&mut harness);
+    let (x, y) = harness.cell_in(pane, harness.cursor().0, harness.cursor().1);
+    assert_eq!(popup.size.width, wide);
+    close(popup.right(), 640.0 - 8.0);
+    close(popup.top(), y + line_height);
+    assert!(popup.left() < right.left() && f32::from(popup.left()) < x);
+    harness.capture("65_hover_clamped_in_split");
+
+    // 全角文字は72列で折り返し、16行を超える分は行数だけを示す。
+    let long = std::iter::once("\\u3042".repeat(40))
+        .chain((1..20).map(|number| format!("{number}: \\u884c")))
+        .collect::<Vec<_>>()
+        .join("\\n");
+    std::fs::write(&hover, format!(r#"{{"contents":"{long}"}}"#)).expect("write the hover");
+    harness.resize(800.0, 480.0);
+    let popup = show_hover(&mut harness);
+    let lines = popup_lines(&harness).expect("popup");
+    assert_eq!(lines.len(), 16);
+    assert_eq!(lines[0], "あ".repeat(36));
+    assert_eq!(lines[1], "あ".repeat(4));
+    assert_eq!(lines[15], "… (6 more lines)");
+    close(popup.size.width, cell_width * 72.0 + INSET.0 * 2.0);
+    close(popup.size.height, line_height * 16.0 + INSET.1 * 2.0);
+    let image = harness.capture("66_hover_truncated_cjk");
+    assert!(harness.region_paints(&image, row(popup, line_height, 0), text));
+    let note = row(popup, line_height, 15);
+    let muted = theme.color(ThemeColor::GutterForeground);
+    assert!(harness.region_paints(&image, note, muted));
+    assert!(!harness.region_paints(&image, note, text));
+
+    // 狭く低いウィンドウでは、収まる列数で折り返し直し、収まる行数に省略して、欠けずに描く。
+    harness.resize(480.0, 200.0);
+    let popup = show_hover(&mut harness);
+    let editor = harness
+        .cx
+        .read_entity(&harness.view, |view, _| view.layout.editor_area)
+        .expect("painted editor");
+    assert!(popup.left() >= px(8.0) && popup.right() <= px(480.0 - 8.0));
+    assert!(popup.top() >= editor.top() + px(TAB_BAR_HEIGHT_PX));
+    assert!(popup.bottom() <= editor.bottom());
+    // 全角の行が、収まる幅でいちばん広い。
+    let columns = ((480.0 - 8.0 * 2.0 - INSET.0 * 2.0) / cell_width) as usize;
+    close(
+        popup.size.width,
+        cell_width * (columns / 2 * 2) as f32 + INSET.0 * 2.0,
+    );
+    let rows = (f32::from(popup.size.height) - INSET.1 * 2.0) / line_height;
+    assert!(
+        (rows - rows.round()).abs() < 0.001 && rows < 16.0,
+        "{rows} rows"
+    );
+    let image = harness.capture("66b_hover_small_window");
+    assert!(harness.region_paints(&image, row(popup, line_height, 0), text));
+    let note = row(popup, line_height, rows.round() as usize - 1);
+    assert!(harness.region_paints(&image, note, muted));
+    assert!(!harness.region_paints(&image, note, text));
+
+    // サイドバーの上のホイール操作でも閉じる。
+    harness.resize(640.0, 360.0);
+    harness.toggle_tree();
+    harness.window_command("l");
+    show_hover(&mut harness);
+    let tree = harness.tree_bounds().expect("file tree");
+    harness.scroll_at(tree.center(), 0.0, -line_height);
+    assert_eq!(popup_lines(&harness), None);
+    assert_eq!(harness.popup_bounds(), None);
 
     let _ = std::fs::remove_dir_all(&temp);
 }

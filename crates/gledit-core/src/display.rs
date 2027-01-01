@@ -83,6 +83,21 @@ impl DisplayLine {
         self.cells.last().map_or(0, |cell| cell.column + cell.width)
     }
 
+    /// 行を `columns` 表示列以下に分ける。書記素の途中では分けないため、`columns` より広い書記素は、
+    /// それだけで1行になる。空の行は、空の1行になる。
+    pub fn wrap(&self, columns: usize) -> Vec<&str> {
+        let mut lines = Vec::new();
+        let (mut start, mut start_column) = (0, 0);
+        for cell in &self.cells {
+            if cell.column + cell.width - start_column > columns && cell.range.start > start {
+                lines.push(&self.text[start..cell.range.start]);
+                (start, start_column) = (cell.range.start, cell.column);
+            }
+        }
+        lines.push(&self.text[start..]);
+        lines
+    }
+
     /// `display_byte` を含む書記素の左端の表示列。末尾以降では行全体の表示列数。
     pub fn column_of(&self, display_byte: usize) -> usize {
         let index = self

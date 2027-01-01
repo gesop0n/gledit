@@ -161,6 +161,8 @@ impl Workspace {
 
     /// `pane` のタブをすべて閉じて、ペインを取り除く。唯一のペインは取り除かない。
     pub(super) fn close_pane(&mut self, pane: PaneId) {
+        // ほかのペインを閉じてもカーソルは動かないため、ここで閉じる。
+        self.dismiss_popup();
         let was_active = pane == self.active_pane;
         if was_active {
             self.leave_active_view();

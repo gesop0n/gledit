@@ -291,8 +291,9 @@ impl Workspace {
     }
 
     /// 選択とフォーカスを変えずに、サイドバーを `rows` 行と `pixels` ピクセルだけスクロールする
-    /// （ADR-0006）。
+    /// （ADR-0006）。読み取り専用ポップアップは閉じる（ADR-0032）。
     pub fn scroll_file_tree_by(&mut self, rows: isize, pixels: f32) {
+        self.dismiss_popup();
         let state = &mut self.file_tree;
         state.scroll_top = state.scroll_top.saturating_add_signed(rows);
         state.scroll_left += pixels;

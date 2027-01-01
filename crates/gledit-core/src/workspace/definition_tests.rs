@@ -81,7 +81,7 @@ impl Session {
         session
     }
 
-    fn drive(&mut self) {
+    pub(super) fn drive(&mut self) {
         loop {
             let effects = self.ws.take_effects();
             if effects.is_empty() {
@@ -121,7 +121,7 @@ impl Session {
         }
     }
 
-    fn open_file(&mut self, name: &str) {
+    pub(super) fn open_file(&mut self, name: &str) {
         let path = self.root.join(name);
         self.ws.open_path(&path, None, None);
         self.drive();
@@ -161,7 +161,7 @@ impl Session {
         });
     }
 
-    fn exit(&mut self) {
+    pub(super) fn exit(&mut self) {
         let server = self.server();
         self.event(LspEvent::Exited {
             server: server.server,

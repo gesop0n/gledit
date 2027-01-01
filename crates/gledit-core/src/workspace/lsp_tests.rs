@@ -308,6 +308,10 @@ fn a_started_server_is_initialized_and_becomes_ready() {
         params["capabilities"]["general"]["positionEncodings"],
         json!(["utf-16"])
     );
+    assert_eq!(
+        params["capabilities"]["textDocument"]["hover"]["contentFormat"],
+        json!(["plaintext", "markdown"])
+    );
 
     let id = request_id(&commands, "initialize");
     let commands = message(&mut ws, &server, response(id, json!({"capabilities": {}})));
