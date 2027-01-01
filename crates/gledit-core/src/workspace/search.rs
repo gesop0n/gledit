@@ -1,4 +1,4 @@
-//! 文書内検索の状態、移動、強調（ADR-0013）。
+//! 文書内検索の状態、移動、強調（ADR-0013、ADR-0054）。
 //!
 //! 照合は [`WorkspaceEffect::SearchDocument`] で呼び出し側に任せ、結果を待つ移動は保留して
 //! 結果が届いてから適用する。
@@ -8,11 +8,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::Workspace;
+use crate::command_history::SearchKind;
 use crate::editor::clamp_normal_cursor;
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::position::ByteOffset;
+use crate::regex_engine::{self, RegexError};
 use crate::render::Decorations;
-use crate::search::{SEARCH_MATCH_LIMIT, SearchDirection, SearchMatches, SearchQuery, Step};
+use crate::search::{
+    CaseSensitivity, SEARCH_MATCH_LIMIT, SearchDirection, SearchMatches, SearchQuery, Step,
+};
 use crate::selection::Selection;
 use crate::vim::VimMode;
 use crate::{DisplayColumn, DocumentId, DocumentRevision, EditorView, TextBuffer, ViewId, word};
@@ -29,13 +33,30 @@ pub(super) struct SearchState {
     pending: Option<PendingSearch>,
     /// 検索の結果を待っている移動。
     jump: Option<Jump>,
+    /// 直近の移動で選んだ一致。
+    current: Option<CurrentMatch>,
+}
+
+/// 検索の移動で選んだ一致。Normalのカーソルは行末に置けないため、行末の空の一致と、最後の文字の
+/// 前の空の一致は、カーソルが同じ位置になる。どちらを選んだかを覚えて、次の移動の起点と、現在の
+/// 一致の強調に使う。
+#[derive(Debug, Clone)]
+struct CurrentMatch {
+    view: ViewId,
+    document: DocumentId,
+    revision: DocumentRevision,
+    query: SearchQuery,
+    /// 一致の開始位置。
+    start: ByteOffset,
+    /// この一致へ移ったときのカーソル位置。カーソルが動くと、選んでいない扱いにする。
+    cursor: ByteOffset,
 }
 
 impl SearchState {
     /// 強調と移動の対象にする検索条件。
     fn live_query(&self) -> Option<SearchQuery> {
         match &self.input {
-            Some(input) => (!input.pattern.is_empty()).then(|| literal(&input.pattern)),
+            Some(input) => input.is_searchable().then(|| input.query(&input.pattern)),
             None => self
                 .last
                 .as_ref()
@@ -57,13 +78,31 @@ struct SearchInput {
     count: usize,
     /// 確定済みの検索語。IMEの変換中の文字列は含まない。
     pattern: String,
+    /// `Ctrl+r` で切り替える、正規表現の検索（ADR-0054）。
+    regex: bool,
+    /// `pattern` が正規表現として不正な理由。
+    error: Option<RegexError>,
     origin: Origin,
     /// 取り消したときに戻す、開始前の強調の状態。
     highlight_before: bool,
 }
 
+impl SearchInput {
+    fn is_searchable(&self) -> bool {
+        !self.pattern.is_empty() && self.error.is_none()
+    }
+
+    fn query(&self, pattern: &str) -> SearchQuery {
+        SearchQuery {
+            pattern: pattern.to_string(),
+            whole_word: false,
+            regex: self.regex,
+        }
+    }
+}
+
 /// 検索を始める前の表示位置。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Origin {
     view: ViewId,
     selection: Selection,
@@ -73,6 +112,8 @@ struct Origin {
     seen_cursor: Option<(usize, usize, usize)>,
     /// 検索中に表示範囲が縮んだことを、戻した後の追従で判定するために残す。
     seen_viewport: Option<(usize, usize)>,
+    /// 開始前の位置で選んでいた一致。
+    current: Option<CurrentMatch>,
 }
 
 #[derive(Debug)]
@@ -116,19 +157,17 @@ pub(super) struct Jump {
     record: bool,
 }
 
-fn literal(pattern: &str) -> SearchQuery {
-    SearchQuery {
-        pattern: pattern.to_string(),
-        whole_word: false,
-    }
+fn regex_error(pattern: &str) -> Option<RegexError> {
+    regex_engine::compile(pattern, CaseSensitivity::Smart).err()
 }
 
-/// 文書の順に並ぶ重ならない `ranges` のうち、`lines` の行に重なるもの。
-pub(super) fn ranges_in_lines<'a>(
+/// 文書の順に並ぶ重ならない `items` のうち、`range_of` の範囲が `lines` の行に重なるもの。
+pub(super) fn ranges_in_lines<'a, T>(
     buffer: &TextBuffer,
-    ranges: &'a [Range<ByteOffset>],
+    items: &'a [T],
     lines: &Range<usize>,
-) -> &'a [Range<ByteOffset>] {
+    range_of: impl Fn(&T) -> &Range<ByteOffset>,
+) -> &'a [T] {
     let start = buffer
         .line_start_byte(lines.start)
         .unwrap_or(buffer.byte_len());
@@ -137,19 +176,28 @@ pub(super) fn ranges_in_lines<'a>(
         .checked_sub(1)
         .and_then(|line| buffer.line_end_byte(line))
         .unwrap_or(buffer.byte_len());
-    let first = ranges.partition_point(|range| range.end <= start);
-    let last = ranges
-        .partition_point(|range| range.start <= end)
+    // 表示する最初の行の先頭にある空の一致は、終端が `start` でも可視行に含める。
+    let first = items.partition_point(|item| {
+        let range = range_of(item);
+        range.end <= start && range.start < start
+    });
+    let last = items
+        .partition_point(|item| range_of(item).start <= end)
         .max(first);
-    &ranges[first..last]
+    &items[first..last]
 }
 
-/// カーソル `head` から `direction` へ探すときの起点。前方では、カーソルの書記素の中から
-/// 始まる一致を飛ばす。
+/// 選んでいる一致がないときに、カーソル `head` から `direction` へ探す起点。前方では、カーソルの
+/// 書記素の中から始まる一致を飛ばす。カーソルが行の最後の書記素にある場合は、`$` などの行末の
+/// 空の一致も飛ばす。その一致へ移ってもカーソルは最後の書記素のままで、動かないように見える。
 fn search_from(buffer: &TextBuffer, head: ByteOffset, direction: SearchDirection) -> ByteOffset {
     match direction {
         SearchDirection::Forward => {
             let next = buffer.next_grapheme_boundary(head);
+            let line = buffer.byte_to_point(head).line;
+            if next > head && buffer.line_end_byte(line) == Some(next) {
+                return next;
+            }
             ByteOffset(next.0.saturating_sub(1).max(head.0))
         }
         SearchDirection::Backward => head,
@@ -162,6 +210,8 @@ impl Workspace {
             direction,
             count,
             pattern: String::new(),
+            regex: false,
+            error: None,
             origin: self.current_origin(),
             highlight_before: self.search.highlight,
         });
@@ -177,13 +227,55 @@ impl Workspace {
             scroll_left_column: view.scroll_left_column,
             seen_cursor: view.seen_cursor,
             seen_viewport: view.seen_viewport,
+            current: self.current_match().cloned(),
         }
+    }
+
+    /// `current` を選んだ後、カーソルが `head` にあるまま、表示する本文が変わっていないか。
+    fn is_selected_at(&self, current: &CurrentMatch, head: ByteOffset) -> bool {
+        current.view == self.active_view_id()
+            && current.document == self.view().document_id()
+            && current.revision == self.document().revision()
+            && current.cursor == head
+    }
+
+    fn current_match(&self) -> Option<&CurrentMatch> {
+        let head = self.view().selection().head;
+        self.search
+            .current
+            .as_ref()
+            .filter(|current| self.is_selected_at(current, head))
+    }
+
+    /// カーソルが選んだ一致から動いていれば、その一致を忘れる。元の位置へ戻っても、そこから
+    /// 探し直す。
+    pub(super) fn discard_left_search_match(&mut self) {
+        if self.current_match().is_none() {
+            self.search.current = None;
+        }
+    }
+
+    /// `head` から `direction` へ `query` を探す起点。`current` が `head` で選んだ同じ検索の一致なら、
+    /// その開始位置から探す。
+    fn jump_from(
+        &self,
+        current: Option<&CurrentMatch>,
+        head: ByteOffset,
+        query: &SearchQuery,
+        direction: SearchDirection,
+    ) -> ByteOffset {
+        current
+            .filter(|current| current.query == *query && self.is_selected_at(current, head))
+            .map_or_else(
+                || search_from(self.document().buffer(), head, direction),
+                |current| current.start,
+            )
     }
 
     /// `edit` で表示中の本文を変更する。検索欄の入力中は、カーソルが候補の表示に使われている
     /// ため、開始前の表示に戻してから変更し、変更後の表示を開始位置にして候補を探し直す。
     pub(super) fn edit_under_search_input(&mut self, edit: impl FnOnce(&mut Self)) {
-        let Some(origin) = self.search.input.as_ref().map(|input| input.origin) else {
+        let Some(origin) = self.search.input.as_ref().map(|input| input.origin.clone()) else {
             return edit(self);
         };
         self.restore_origin(&origin);
@@ -211,7 +303,73 @@ impl Workspace {
             return;
         };
         input.pattern = text.to_string();
-        let origin = input.origin;
+        self.preview_search_input();
+    }
+
+    /// 検索欄の `Ctrl+r`。固定文字列と正規表現を切り替えて、開始前の位置から探し直す。
+    pub(super) fn toggle_search_regex(&mut self) {
+        let Some(input) = &mut self.search.input else {
+            return;
+        };
+        input.regex = !input.regex;
+        self.search_mode.kind = if input.regex {
+            SearchKind::Regex
+        } else {
+            SearchKind::Literal
+        };
+        self.history.stop_browsing();
+        // 空の検索欄では、直前の検索の強調を残す。
+        if !input.pattern.is_empty() {
+            self.preview_search_input();
+        }
+    }
+
+    /// 履歴から復元した検索モードを入力中の検索へ反映する（ADR-0050、ADR-0054）。
+    pub(super) fn sync_search_mode_from_history(&mut self) {
+        let regex = self.search_mode.kind == SearchKind::Regex;
+        let Some(input) = &mut self.search.input else {
+            return;
+        };
+        if input.regex == regex {
+            return;
+        }
+        input.regex = regex;
+        // 文字列も同時に変わっている場合は、後続の `sync_search_input` が再検索する。
+        if input.pattern == self.vim.command_buffer() && !input.pattern.is_empty() {
+            self.preview_search_input();
+        }
+    }
+
+    /// 検索欄を開いていて、正規表現の検索に切り替えているか。
+    pub fn is_regex_search_input(&self) -> bool {
+        self.search.input.as_ref().is_some_and(|input| input.regex)
+    }
+
+    /// 検索欄の検索語では検索できない理由。正規表現の構文の誤りなど。
+    pub fn search_input_error(&self) -> Option<String> {
+        let input = self.search.input.as_ref()?;
+        let failure = input.error.as_ref().or_else(|| {
+            let query = self.search.live_query()?;
+            let results = self.search.results.as_ref().filter(|results| {
+                results.document == self.view().document_id()
+                    && results.revision == self.document().revision()
+                    && results.query == query
+            })?;
+            results.matches.failure()
+        })?;
+        Some(failure.to_string())
+    }
+
+    /// 検索欄の内容で、開始前の位置から最初の一致へ移動し直す。検索できなければ開始前の表示に
+    /// 戻す。
+    fn preview_search_input(&mut self) {
+        let Some(input) = &mut self.search.input else {
+            return;
+        };
+        input.error = (input.regex && !input.pattern.is_empty())
+            .then(|| regex_error(&input.pattern))
+            .flatten();
+        let origin = input.origin.clone();
         self.search.jump = None;
         self.search.pending = None;
         match self.preview_jump() {
@@ -232,21 +390,29 @@ impl Workspace {
             return;
         };
         let query = match &self.search.last {
-            _ if !pattern.is_empty() => literal(pattern),
-            Some(last) => last.query.clone(),
-            None => {
+            _ if !pattern.is_empty() => match input.regex.then(|| regex_error(pattern)).flatten() {
+                Some(error) => Err(error.to_string()),
+                None => Ok(input.query(pattern)),
+            },
+            Some(last) => Ok(last.query.clone()),
+            None => Err("No previous search pattern".to_string()),
+        };
+        let query = match query {
+            Ok(query) => query,
+            Err(message) => {
                 self.search.highlight = input.highlight_before;
                 self.restore_origin(&input.origin);
-                self.report_search("No previous search pattern".to_string());
+                self.report_search(message);
                 return;
             }
         };
+        let head = input.origin.selection.head;
+        let from = self.jump_from(input.origin.current.as_ref(), head, &query, direction);
         self.search.last = Some(LastSearch { query, direction });
         self.search.highlight = true;
-        let head = input.origin.selection.head;
         self.run_jump(Jump {
             view: input.origin.view,
-            from: Some(search_from(self.document().buffer(), head, direction)),
+            from: Some(from),
             direction,
             remaining: input.count,
             wrapped: false,
@@ -290,9 +456,10 @@ impl Workspace {
             }
             _ => {
                 let head = self.view().selection().head;
+                let from = self.jump_from(self.current_match(), head, &last.query, direction);
                 Jump {
                     view: self.active_view_id(),
-                    from: Some(search_from(self.document().buffer(), head, direction)),
+                    from: Some(from),
                     direction,
                     remaining: count,
                     wrapped: false,
@@ -316,6 +483,7 @@ impl Workspace {
         let query = SearchQuery {
             pattern: buffer.slice_to_string(range.clone()),
             whole_word,
+            regex: false,
         };
         // 単語の途中から `#` で探しても、その単語自身に移らないように、単語の先頭を起点にする。
         let from = search_from(buffer, range.start, direction);
@@ -419,14 +587,31 @@ impl Workspace {
 
         let buffer = document.buffer();
         let ranges = results.matches.ranges();
-        decorations.search_matches = ranges_in_lines(buffer, ranges, lines).to_vec();
+        decorations.search_matches = ranges_in_lines(buffer, ranges, lines, |range| range).to_vec();
 
         if active {
             let head = view.selection().head;
             let after = buffer.next_grapheme_boundary(head);
-            decorations.active_search_match = ranges
-                .get(ranges.partition_point(|range| range.end <= head))
-                .filter(|range| range.start < after)
+            let selected = self
+                .current_match()
+                .filter(|current| current.query == results.query)
+                .and_then(|current| {
+                    ranges
+                        .binary_search_by_key(&current.start, |range| range.start)
+                        .ok()
+                });
+            // 空の一致は、終端がカーソル位置でもカーソル上の一致になる。`$` のように行末にある
+            // 空の一致は、行の最後の書記素にカーソルを置いて表示する。
+            let under_cursor = || {
+                let index = ranges.partition_point(|range| range.end <= head && range.start < head);
+                ranges.get(index).filter(|range| {
+                    range.start < after
+                        || range.is_empty() && clamp_normal_cursor(buffer, range.start) == head
+                })
+            };
+            decorations.active_search_match = selected
+                .map(|index| &ranges[index])
+                .or_else(under_cursor)
                 .cloned();
         }
         decorations
@@ -437,15 +622,17 @@ impl Workspace {
             .search
             .input
             .as_ref()
-            .filter(|input| !input.pattern.is_empty())?;
+            .filter(|input| input.is_searchable())?;
         let head = input.origin.selection.head;
+        let query = input.query(&input.pattern);
+        let from = self.jump_from(input.origin.current.as_ref(), head, &query, input.direction);
         Some(Jump {
             view: input.origin.view,
-            from: Some(search_from(self.document().buffer(), head, input.direction)),
+            from: Some(from),
             direction: input.direction,
             remaining: input.count,
             wrapped: false,
-            origin: Some(input.origin),
+            origin: Some(input.origin.clone()),
             preview: true,
             record: false,
         })
@@ -490,10 +677,12 @@ impl Workspace {
                 Step::Found { index, wrapped } => {
                     let start = results.matches.ranges()[index].start;
                     let cursor = clamp_normal_cursor(buffer, start);
-                    jump.from = Some(search_from(buffer, cursor, jump.direction));
+                    // カーソル位置ではなく一致の開始位置から進み、同じ位置に表示する一致を
+                    // 飛ばさない。
+                    jump.from = Some(start);
                     jump.wrapped |= wrapped;
                     jump.remaining -= 1;
-                    target = Some((cursor, results.matches.number(index)));
+                    target = Some((start, cursor, results.matches.number(index)));
                 }
                 Step::Refill { origin, from } => {
                     jump.wrapped |= from.is_none();
@@ -505,6 +694,7 @@ impl Workspace {
             }
         }
         let total = results.matches.total_label();
+        let failure = results.matches.failure().map(ToString::to_string);
 
         if let Some(origin) = refill {
             self.request_search(query, origin, jump.preview);
@@ -514,9 +704,11 @@ impl Workspace {
         if let Some(origin) = &jump.origin {
             self.restore_origin(origin);
         }
-        let Some((cursor, number)) = target else {
+        let Some((start, cursor, number)) = target else {
             if !jump.preview {
-                self.report_search(format!("Pattern not found: {}", query.pattern));
+                self.report_search(
+                    failure.unwrap_or_else(|| format!("Pattern not found: {}", query.pattern)),
+                );
             }
             return;
         };
@@ -525,6 +717,14 @@ impl Workspace {
         view.set_selection(Selection::cursor(cursor));
         view.set_goal_column(None);
         view.seen_cursor = None;
+        self.search.current = Some(CurrentMatch {
+            view: jump.view,
+            document,
+            revision,
+            query: query.clone(),
+            start,
+            cursor,
+        });
         if let Some(from) = from {
             self.record_jump(from);
         }
@@ -574,6 +774,7 @@ impl Workspace {
     }
 
     fn restore_origin(&mut self, origin: &Origin) {
+        self.search.current = origin.current.clone();
         let Some(view) = self.views.get_mut(&origin.view) else {
             return;
         };

@@ -1,8 +1,9 @@
-//! `:s` / `:%s` の照合の要求、`c` フラグの確認、一括適用（ADR-0038）。
+//! `:s` / `:%s` の照合の要求、`c` フラグの確認、一括適用（ADR-0038、ADR-0054）。
 //!
 //! 照合は [`WorkspaceEffect::FindSubstituteMatches`] で呼び出し側に任せる。確認中は本文を
 //! 変更せず、答えがそろってから、置き換える一致を1回のUndoで戻せる編集にまとめて適用する。
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,17 +17,22 @@ use crate::position::ByteOffset;
 use crate::render::Decorations;
 use crate::selection::Selection;
 use crate::substitute::{
-    SUBSTITUTE_MATCH_LIMIT, SubstituteCommand, SubstituteError, SubstituteMatchResult,
-    SubstituteRange, SubstituteSpec,
+    SUBSTITUTE_MATCH_LIMIT, SubstituteCommand, SubstituteError, SubstituteMatch,
+    SubstituteMatchResult, SubstituteRange, SubstituteSpec,
 };
 use crate::vim::{KeyCode, KeyEvent, VimMode, VimOutcome};
 use crate::{DocumentId, DocumentRevision, EditorView, ViewId};
 
+/// 確認の表示に使う置き換え後の文字列の、文字数の上限。展開した文字列が長くても、UIスレッドでの
+/// 整形と幅の計測に時間がかからないようにする。
+const PREVIEW_CHAR_LIMIT: usize = 200;
+
 /// `c` フラグの確認中に、利用者に尋ねる内容。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubstitutePrompt<'a> {
-    /// 置き換えた後の文字列。
-    pub replacement: &'a str,
+    /// 確認中の一致を置き換えた後の文字列。正規表現の置換では、キャプチャを展開している。長い
+    /// 場合は先頭の200文字に `…` を付けたもので、置き換えには全体を使う。
+    pub replacement: Cow<'a, str>,
     /// 確認中の一致の番号（1始まり）。
     pub current: usize,
     pub total: usize,
@@ -72,13 +78,12 @@ struct Confirmation {
     view: ViewId,
     document: DocumentId,
     revision: DocumentRevision,
-    replacement: String,
     /// 文書の順に並ぶ、すべての一致。1件以上ある。
-    matches: Vec<Range<ByteOffset>>,
+    matches: Vec<SubstituteMatch>,
     /// 確認中の一致の添字。これより前は答えが決まっている。
     current: usize,
-    /// 置き換えると答えた一致の置き換え。文書の順に並ぶ。
-    accepted: Vec<TextEdit>,
+    /// 置き換えると答えた一致。文書の順に並ぶ。
+    accepted: Vec<SubstituteMatch>,
 }
 
 impl Workspace {
@@ -188,6 +193,14 @@ impl Workspace {
                     "Too many matches (limit: {limit}); substitution aborted"
                 ));
             }
+            SubstituteMatchResult::TooLarge { limit } => {
+                return self.report_substitute(&format!(
+                    "Replacement is too large (limit: {limit} bytes); substitution aborted"
+                ));
+            }
+            SubstituteMatchResult::Failed(error) => {
+                return self.report_substitute(&error.to_string());
+            }
             SubstituteMatchResult::Matched { matches, .. } => matches,
         };
         if matches.is_empty() {
@@ -208,14 +221,12 @@ impl Workspace {
                 view: self.active_view_id(),
                 document,
                 revision,
-                replacement: pending.spec.replacement.clone(),
                 matches,
                 current: 0,
                 accepted: Vec::new(),
             });
         } else {
-            let edits = replacements(&matches, &pending.spec.replacement).collect();
-            self.edit_under_search_input(|ws| ws.apply_substitution(edits));
+            self.edit_under_search_input(|ws| ws.apply_substitution(matches));
         }
     }
 
@@ -225,7 +236,7 @@ impl Workspace {
             .confirmation
             .as_ref()
             .map(|confirmation| SubstitutePrompt {
-                replacement: &confirmation.replacement,
+                replacement: preview(&confirmation.matches[confirmation.current].new_text),
                 current: confirmation.current + 1,
                 total: confirmation.matches.len(),
             })
@@ -248,20 +259,15 @@ impl Workspace {
             _ if key.modifiers.ctrl => return VimOutcome::Consumed,
             KeyCode::Char(answer @ ('y' | 'n')) => {
                 if answer == 'y' {
-                    let current = confirmation.current..=confirmation.current;
-                    confirmation.accepted.extend(replacements(
-                        &confirmation.matches[current],
-                        &confirmation.replacement,
-                    ));
+                    let current = confirmation.matches[confirmation.current].clone();
+                    confirmation.accepted.push(current);
                 }
                 confirmation.current += 1;
                 confirmation.current == confirmation.matches.len()
             }
             KeyCode::Char('a') => {
-                confirmation.accepted.extend(replacements(
-                    &confirmation.matches[confirmation.current..],
-                    &confirmation.replacement,
-                ));
+                let rest = &confirmation.matches[confirmation.current..];
+                confirmation.accepted.extend_from_slice(rest);
                 true
             }
             KeyCode::Char('q') => true,
@@ -275,17 +281,17 @@ impl Workspace {
         VimOutcome::Consumed
     }
 
-    /// 文書の順に並ぶ重ならない `edits` を適用し、1回のUndoで戻せる編集にする。置き換える
+    /// 文書の順に並ぶ重ならない `matches` を置き換え、1回のUndoで戻せる編集にする。置き換える
     /// 文字列は、一致ごとに異なってよい。
-    fn apply_substitution(&mut self, edits: Vec<TextEdit>) {
-        let Some(head) = last_start_after_edits(&edits) else {
+    fn apply_substitution(&mut self, matches: Vec<SubstituteMatch>) {
+        let Some(head) = last_start_after_edits(&matches) else {
             return self.report_substitute("0 substitutions");
         };
         let document = self.view().document_id();
         let buffer = self.document().buffer();
-        let line_of = |edit: &TextEdit| buffer.byte_to_point(edit.range.start).line;
-        let lines = edits.chunk_by(|a, b| line_of(a) == line_of(b)).count();
-        let count = edits.len();
+        let line_of = |found: &SubstituteMatch| buffer.byte_to_point(found.range.start).line;
+        let lines = matches.chunk_by(|a, b| line_of(a) == line_of(b)).count();
+        let count = matches.len();
 
         let from = self.current_place();
         let revision = self.document().revision();
@@ -293,7 +299,11 @@ impl Workspace {
         let text = &mut self.entry_mut(document).document;
         text.begin_transaction(selection);
         // 後ろから適用すると、残りの一致の位置がずれない。
-        text.apply_edits(edits.into_iter().rev(), selection, selection);
+        let edits = matches
+            .into_iter()
+            .rev()
+            .map(|found| TextEdit::new(found.range, &*found.new_text));
+        text.apply_edits(edits, selection, selection);
         let cursor = Selection::cursor(clamp_normal_cursor(text.buffer(), head));
         text.commit_transaction(cursor);
 
@@ -385,10 +395,14 @@ impl Workspace {
             .as_ref()
             .filter(|confirmation| confirmation.document == view.document_id())?;
         let buffer = self.documents[&confirmation.document].document.buffer();
-        let candidate = &confirmation.matches[confirmation.current];
+        let candidate = &confirmation.matches[confirmation.current].range;
         let first = confirmation.current + usize::from(active);
+        let rest = &confirmation.matches[first..];
         Some(Decorations {
-            search_matches: ranges_in_lines(buffer, &confirmation.matches[first..], lines).to_vec(),
+            search_matches: ranges_in_lines(buffer, rest, lines, |found| &found.range)
+                .iter()
+                .map(|found| found.range.clone())
+                .collect(),
             active_search_match: active.then(|| candidate.clone()),
             ..Decorations::default()
         })
@@ -397,7 +411,7 @@ impl Workspace {
     /// 確認中の一致の `(行, 左端の表示列, 表示列数)`。カーソルの代わりに表示範囲へ入れる。
     pub(super) fn substitute_candidate_columns(&self) -> Option<(usize, usize, usize)> {
         let confirmation = self.substitute.confirmation.as_ref()?;
-        let candidate = &confirmation.matches[confirmation.current];
+        let candidate = &confirmation.matches[confirmation.current].range;
         let buffer = self.document().buffer();
         let tab_width = self.tab_width();
         let column = |at| buffer.byte_to_display_column(at, tab_width).0;
@@ -412,24 +426,23 @@ impl Workspace {
     }
 }
 
-fn replacements(
-    matches: &[Range<ByteOffset>],
-    replacement: &str,
-) -> impl Iterator<Item = TextEdit> {
-    matches
-        .iter()
-        .map(move |range| TextEdit::new(range.clone(), replacement))
+/// `text` のうち、確認の表示に使う部分。
+fn preview(text: &str) -> Cow<'_, str> {
+    match text.char_indices().nth(PREVIEW_CHAR_LIMIT) {
+        Some((end, _)) => Cow::Owned(format!("{}…", &text[..end])),
+        None => Cow::Borrowed(text),
+    }
 }
 
-/// 文書の順に並ぶ重ならない `edits` をすべて適用した本文で、最後の置き換えが始まる位置を返す。
-/// `edits` が空なら `None`。
-fn last_start_after_edits(edits: &[TextEdit]) -> Option<ByteOffset> {
-    let (last, earlier) = edits.split_last()?;
+/// 文書の順に並ぶ重ならない `matches` をすべて置き換えた本文で、最後の置き換えが始まる位置を返す。
+/// `matches` が空なら `None`。
+fn last_start_after_edits(matches: &[SubstituteMatch]) -> Option<ByteOffset> {
+    let (last, earlier) = matches.split_last()?;
     // 最後の置き換えの先頭は、それより前の置き換えで増減した長さだけずれる。
-    let inserted: usize = earlier.iter().map(|edit| edit.new_text.len()).sum();
+    let inserted: usize = earlier.iter().map(|found| found.new_text.len()).sum();
     let removed: usize = earlier
         .iter()
-        .map(|edit| edit.range.end.0 - edit.range.start.0)
+        .map(|found| found.range.end.0 - found.range.start.0)
         .sum();
     Some(ByteOffset(last.range.start.0 + inserted - removed))
 }

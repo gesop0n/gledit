@@ -1,11 +1,13 @@
 //! ファイル名検索、タブ一覧、プロジェクトGrep、位置の候補、診断の一覧、ドキュメント内シンボルの
 //! 一覧で共通のピッカー（ADR-0010、ADR-0011、ADR-0019、ADR-0024、ADR-0030、ADR-0034、
-//! ADR-0045）。
+//! ADR-0045、ADR-0054）。
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+use unicode_segmentation::UnicodeSegmentation;
 
 use super::diagnostics_picker::{DiagnosticsStamp, ListedDiagnostic};
 use super::{DiskState, LocationPickerKind, Overlay, PaneFocus, Workspace, absolute};
@@ -18,6 +20,8 @@ use crate::fuzzy::{Candidates, FuzzyMatcher};
 use crate::grep::{GREP_HIT_LIMIT, GrepHit, GrepOverlay, GrepResult};
 use crate::jump::TargetPosition;
 use crate::lsp::{DiagnosticSeverity, LocationTarget};
+use crate::regex_engine;
+use crate::search::CaseSensitivity;
 use crate::vim::{KeyCode, KeyEvent, VimOutcome};
 use crate::{ByteOffset, DocumentId, DocumentRevision, ViewId, VirtualText};
 
@@ -49,6 +53,9 @@ pub struct PickerState {
     /// ファイル数、Grepの一致、位置の候補、診断、シンボルの上限に達して、残りを列挙、検索、
     /// 保持していない。
     pub truncated: bool,
+    /// Grepの検索語を正規表現として照合する。
+    pub regex: bool,
+    /// 検索や列挙の失敗。Grepでは、正規表現の誤りと、照合できずに飛ばした行の説明も含む。
     pub error: Option<String>,
 }
 
@@ -143,6 +150,8 @@ pub(super) struct Picker {
     filter: Option<RequestId>,
     /// 結果を待っているGrep。
     grep: Option<GrepRun>,
+    /// `Ctrl+r` で切り替える、Grepの正規表現の照合（ADR-0054）。
+    regex: bool,
     /// 最新のGrepを要求した時点の、開いている文書の本文のバージョン。
     searched: Vec<(DocumentId, DocumentRevision)>,
     /// 診断の一覧を最後に作った時点の状態。
@@ -168,6 +177,7 @@ impl Picker {
             listing: None,
             filter: None,
             grep: None,
+            regex: false,
             searched: Vec::new(),
             diagnostics_stamp: None,
             symbols_of: None,
@@ -212,7 +222,8 @@ impl Picker {
     }
 
     /// `previous` と同じ一致の行。行の増減に備えて、同じファイルの同じ内容のうち、最も近い行を
-    /// 選ぶ。未保存になるとパスの表記が変わるため、ファイルはラベルで比べる。
+    /// 選び、同じ行では開始位置が最も近いものを選ぶ。`z*` などの一致は、同じ行で内容が同じに
+    /// なる。未保存になるとパスの表記が変わるため、ファイルはラベルで比べる。
     fn row_of_hit(&self, previous: &GrepHit) -> Option<usize> {
         self.targets
             .iter()
@@ -223,12 +234,13 @@ impl Picker {
                         && hit.snippet == previous.snippet
                         && hit.highlight == previous.highlight =>
                 {
-                    Some((hit.line.abs_diff(previous.line), row))
+                    let lines = hit.line.abs_diff(previous.line);
+                    Some((lines, hit.byte_col.abs_diff(previous.byte_col), row))
                 }
                 _ => None,
             })
             .min()
-            .map(|(_, row)| row)
+            .map(|(.., row)| row)
     }
 
     /// その場で絞り込む。実行中の絞り込みの結果は使わなくなる。
@@ -637,8 +649,12 @@ impl Workspace {
             keep_selection && picker.grep.as_ref().is_none_or(|grep| grep.keep_selection);
         picker.searched = searched;
         picker.grep = None;
-        picker.error = None;
-        if picker.query.is_empty() {
+        // 入力の途中の不正な正規表現は、走査せずに理由を表示する。
+        picker.error = (picker.regex && !picker.query.is_empty())
+            .then(|| regex_engine::compile(&picker.query, CaseSensitivity::Smart).err())
+            .flatten()
+            .map(|error| error.to_string());
+        if picker.query.is_empty() || picker.error.is_some() {
             picker.set_hits(Vec::new());
             picker.truncated = false;
             return;
@@ -653,6 +669,7 @@ impl Workspace {
             request,
             root,
             query: picker.query.clone(),
+            regex: picker.regex,
             overlays,
             limit: GREP_HIT_LIMIT,
             cancel,
@@ -689,6 +706,7 @@ impl Workspace {
         match result {
             Ok(found) => {
                 picker.truncated = found.truncated;
+                picker.error = found.error;
                 picker.apply_hits(found.hits, run.keep_selection);
                 self.apply_deferred();
             }
@@ -766,6 +784,10 @@ impl Workspace {
             KeyCode::Down => picker.move_selection(1),
             KeyCode::Char('p' | 'k') if ctrl => picker.move_selection(-1),
             KeyCode::Char('n' | 'j') if ctrl => picker.move_selection(1),
+            KeyCode::Char('r') if ctrl && picker.kind == Overlay::GrepPicker => {
+                picker.regex = !picker.regex;
+                self.on_query_changed();
+            }
             KeyCode::Char(_) if !ctrl && !key.modifiers.meta => {
                 return VimOutcome::ExpectTextInput;
             }
@@ -842,6 +864,7 @@ impl Workspace {
             loading: picker.listing.is_some(),
             filtering: picker.filter.is_some() || picker.grep.is_some(),
             truncated: picker.truncated,
+            regex: picker.regex,
             error: picker.error.clone(),
         })
     }
@@ -883,15 +906,31 @@ impl Workspace {
     }
 }
 
-/// Grepの一致の行。`相対パス:行番号  一致行` の形にして、一致した文字を強調する。
+/// Grepの一致の行。`相対パス:行番号  一致行` の形にして、一致した文字を強調する。`^` や `z*` などの
+/// 空の一致は、同じ行の一致を区別できるように `相対パス:行番号:何文字目` にして、位置の次の1文字を
+/// 強調する。
 fn hit_row(hit: &GrepHit, selected: bool) -> PickerRow {
-    let line = format!(":{}", hit.line + 1);
-    let path_columns = HIT_LOCATION_COLUMNS.saturating_sub(line.len());
-    let prefix = format!("{}{line}  ", fit_path(&hit.label, path_columns));
-    let start = prefix.chars().count() + hit.snippet[..hit.highlight.start].chars().count();
-    let end = start + hit.snippet[hit.highlight.clone()].chars().count();
+    let mut snippet = hit.snippet.clone();
+    let mut matched = hit.highlight.clone();
+    let mut location = format!(":{}", hit.line + 1);
+    if matched.is_empty() {
+        location = format!("{location}:{}", hit.column);
+        // 行末には強調する文字がないため、何文字目かだけで示す。
+        if let Some(next) = snippet[matched.start..].graphemes(true).next() {
+            matched.end += next.len();
+            // 空白は色を付けても見えないため、記号に置き換える。
+            if next.chars().all(char::is_whitespace) {
+                snippet.replace_range(matched.clone(), "␣");
+                matched.end = matched.start + "␣".len();
+            }
+        }
+    }
+    let path_columns = HIT_LOCATION_COLUMNS.saturating_sub(location.len());
+    let prefix = format!("{}{location}  ", fit_path(&hit.label, path_columns));
+    let start = prefix.chars().count() + snippet[..matched.start].chars().count();
+    let end = start + snippet[matched].chars().count();
     PickerRow {
-        label: prefix + &hit.snippet,
+        label: prefix + &snippet,
         highlights: (start..end).collect(),
         selected,
         dirty: false,

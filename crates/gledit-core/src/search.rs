@@ -1,14 +1,17 @@
 //! 文書内検索の照合と、一致の間の移動（ADR-0013）。
 //!
 //! 照合方式はこのモジュールに閉じ込め、呼び出し側は [`SearchQuery`] と [`SearchMatches`] だけを
-//! 扱う。正規表現の検索は、[`SearchQuery`] に方式を追加して `Matcher` を増やせば対応できる。
+//! 扱う。固定文字列と正規表現（ADR-0054）は [`SearchQuery::regex`] で切り替える。
 
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use regex::Regex;
+
 use crate::buffer::{TextBuffer, TextSnapshot};
 use crate::position::ByteOffset;
+use crate::regex_engine::{self, RegexError};
 use crate::word::is_word_char;
 
 /// 1回の検索で返す一致の上限（ADR-0013）。
@@ -41,13 +44,14 @@ pub enum CaseSensitivity {
     Exact,
 }
 
-/// 固定文字列の検索条件。`pattern` に大文字がなければ、大文字と小文字を区別しない。
-/// 一致は行をまたがない。
+/// 検索条件。`pattern` に大文字がなければ、大文字と小文字を区別しない。一致は行をまたがない。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchQuery {
     pub pattern: String,
     /// 単語全体と一致する箇所だけを対象にする（`*` / `#`）。
     pub whole_word: bool,
+    /// `pattern` を正規表現として照合する（ADR-0054）。
+    pub regex: bool,
 }
 
 /// 文書内の一致。上限を超える場合は、検索の基準位置の周りにある連続した一致だけを持つ。
@@ -61,6 +65,8 @@ pub struct SearchMatches {
     has_more: bool,
     /// 除いた一致は、すべてこの位置以前から始まる。
     origin: ByteOffset,
+    /// 正規表現で照合できなかった理由。この場合、一致はない。
+    failure: Option<RegexError>,
 }
 
 /// [`SearchMatches::step`] の結果。
@@ -80,8 +86,22 @@ pub(crate) enum Step {
 }
 
 impl SearchMatches {
+    fn failed(failure: RegexError, origin: ByteOffset) -> Self {
+        Self {
+            ranges: Vec::new(),
+            skipped: 0,
+            has_more: false,
+            origin,
+            failure: Some(failure),
+        }
+    }
+
     pub(crate) fn ranges(&self) -> &[Range<ByteOffset>] {
         &self.ranges
+    }
+
+    pub(crate) fn failure(&self) -> Option<&RegexError> {
+        self.failure.as_ref()
     }
 
     /// `ranges` の `index` 番目が、文書全体で何番目の一致か（1始まり）。
@@ -168,7 +188,8 @@ impl SearchMatches {
 }
 
 /// `query` に一致する範囲を、最大 `limit` 件集める。上限を超える場合は `origin` の前後を残す。
-/// `cancel` が `true` になると途中で打ち切るため、その結果は使わないこと。
+/// `cancel` が `true` になると途中で打ち切るため、その結果は使わないこと。正規表現が不正な場合と、
+/// 正規表現で照合できない長さの行がある場合は、一致を返さずに理由を返す。
 pub(crate) fn find_matches(
     snapshot: &TextSnapshot,
     query: &SearchQuery,
@@ -177,7 +198,10 @@ pub(crate) fn find_matches(
     cancel: &AtomicBool,
 ) -> SearchMatches {
     let buffer = snapshot.buffer();
-    let matcher = Matcher::new(&query.pattern);
+    let matcher = match LineMatcher::new(&query.pattern, query.regex) {
+        Ok(matcher) => matcher,
+        Err(failure) => return SearchMatches::failed(failure, origin),
+    };
     // `step` が同じ検索を繰り返さないように、`origin` の前後の両方に一致が残る件数にする。
     let limit = limit.max(4);
     let mut found: VecDeque<Range<ByteOffset>> = VecDeque::new();
@@ -185,19 +209,33 @@ pub(crate) fn find_matches(
     let mut has_more = false;
     let mut line_start = 0;
 
-    'lines: for (number, raw) in buffer.raw_lines().enumerate() {
+    // 空の文書の行は `raw_lines` に含まれないため、`^` などが一致するように追加する。末尾の改行の
+    // 後ろにある空行は、Vimと同じように照合しない。
+    let empty_document = buffer.is_empty().then_some(None);
+    let lines = buffer.raw_lines().map(Some).chain(empty_document);
+
+    'lines: for (number, raw) in lines.enumerate() {
         if number % CANCEL_CHECK_LINES == 0 && cancel.load(Ordering::Relaxed) {
             break;
         }
-        let line = line_content(&raw);
-        let mut at = 0;
-        while let Some(range) = matcher.find_at(line, at) {
-            let matched = ByteOffset(line_start + range.start)..ByteOffset(line_start + range.end);
-            if query.whole_word && !is_whole_word(buffer, &matched, line, line_start) {
-                at = range.start + line[range.start..].chars().next().map_or(1, char::len_utf8);
-                continue;
+        let raw = raw.as_deref().unwrap_or_default();
+        let line = line_content(raw);
+        if query.regex
+            && let Err(failure) = regex_engine::check_line_length(number, line)
+        {
+            return SearchMatches::failed(failure, origin);
+        }
+        let absolute = |range: &Range<usize>| {
+            ByteOffset(line_start + range.start)..ByteOffset(line_start + range.end)
+        };
+        let accept = |range: &Range<usize>| {
+            !query.whole_word || is_whole_word(buffer, &absolute(range), line, line_start)
+        };
+        for range in matcher.matches(line, accept) {
+            // 一致の多い長い行でも、行の途中で打ち切れるようにする。
+            if query.regex && cancel.load(Ordering::Relaxed) {
+                break 'lines;
             }
-            at = range.end;
             if found.len() == limit {
                 if found.partition_point(|range| range.start <= origin) > limit / 2 {
                     found.pop_front();
@@ -207,7 +245,7 @@ pub(crate) fn find_matches(
                     break 'lines;
                 }
             }
-            found.push_back(matched);
+            found.push_back(absolute(&range));
         }
         line_start += raw.len();
     }
@@ -217,6 +255,50 @@ pub(crate) fn find_matches(
         skipped,
         has_more,
         origin,
+        failure: None,
+    }
+}
+
+/// 行単位の照合。文書内検索とプロジェクトGrepで共有する。
+pub(crate) enum LineMatcher<'a> {
+    Literal(Matcher<'a>),
+    Regex(Regex),
+}
+
+impl<'a> LineMatcher<'a> {
+    /// スマートケースの照合。
+    pub(crate) fn new(pattern: &'a str, regex: bool) -> Result<Self, RegexError> {
+        if regex {
+            regex_engine::compile(pattern, CaseSensitivity::Smart).map(Self::Regex)
+        } else {
+            Ok(Self::Literal(Matcher::new(pattern)))
+        }
+    }
+
+    /// 改行を含まない `line` の、`accept` が受け付ける重ならない一致を左から順に返す。固定文字列は、
+    /// 受け付けない一致の次の文字から探し直す。正規表現は空の一致も返すが、直前の一致の終端に
+    /// ある空の一致は返さない。
+    pub(crate) fn matches<'s>(
+        &'s self,
+        line: &'s str,
+        accept: impl Fn(&Range<usize>) -> bool + 's,
+    ) -> impl Iterator<Item = Range<usize>> + 's {
+        let mut at = 0;
+        let mut found = match self {
+            Self::Literal(_) => None,
+            Self::Regex(regex) => Some(regex.find_iter(line)),
+        };
+        std::iter::from_fn(move || match self {
+            Self::Literal(matcher) => loop {
+                let range = matcher.find_at(line, at)?;
+                if accept(&range) {
+                    at = range.end;
+                    return Some(range);
+                }
+                at = range.start + line[range.start..].chars().next().map_or(1, char::len_utf8);
+            },
+            Self::Regex(_) => found.as_mut()?.map(|found| found.range()).find(&accept),
+        })
     }
 }
 

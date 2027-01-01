@@ -456,10 +456,19 @@ fn header(overlay: Overlay, state: &PickerState, theme: &PickerTheme) -> Div {
         .whitespace_nowrap()
         .child(
             div()
+                .flex()
                 .min_w_0()
-                .truncate()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(title),
+                .gap(px(SPACE_MD_PX))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .when(state.regex, |this| {
+                    this.child(div().flex_none().child("[re]"))
+                }),
         )
         .child(
             div()

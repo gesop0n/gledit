@@ -1,6 +1,6 @@
 //! プロジェクトGrepの走査と照合（ADR-0019）。
 //!
-//! 走査の対象はファイル名検索と、照合は文書内検索（ADR-0013）と共有する。
+//! 走査の対象はファイル名検索と、照合は文書内検索（ADR-0013、ADR-0054）と共有する。
 
 use std::fs::File;
 use std::io::Read;
@@ -16,7 +16,8 @@ use unicode_width::UnicodeWidthStr;
 use crate::buffer::TextSnapshot;
 use crate::file_io::{FileIoError, normalize_path};
 use crate::file_walk::{is_file, is_in_git_repository, walk};
-use crate::search::{CANCEL_CHECK_LINES, Matcher, line_content};
+use crate::regex_engine;
+use crate::search::{CANCEL_CHECK_LINES, LineMatcher, line_content};
 
 /// 1回の検索で返す一致の上限。
 pub const GREP_HIT_LIMIT: usize = 2_000;
@@ -55,6 +56,8 @@ pub struct GrepHit {
     pub line: usize,
     /// 行内の一致の開始位置（UTF-8バイト）。
     pub byte_col: usize,
+    /// 行内の一致の開始位置が何文字目か（1始まり）。
+    pub column: usize,
     /// 一覧に表示する、前後の空白を除いた行。長い行は `…` で省略する。
     pub snippet: String,
     /// `snippet` のうち、一致のバイト範囲。
@@ -68,15 +71,19 @@ pub struct GrepResult {
     pub hits: Vec<GrepHit>,
     /// 件数の上限に達して、残りを検索していない。
     pub truncated: bool,
+    /// 正規表現で照合できなかった理由。この場合、一致はない。
+    pub error: Option<String>,
 }
 
-/// `root` 以下のファイルから `query` を検索する。`query` が空なら何も返さない。`overlays` に
-/// あるファイルは、ディスクではなく未保存の本文を検索する。まだディスクにないファイルは、
+/// `root` 以下のファイルから `query` を検索する。`query` が空なら何も返さない。`regex` なら
+/// `query` を正規表現として照合し、不正な場合と、正規表現で照合できない長さの行に当たった
+/// 場合は、理由だけを返す。`overlays` にあるファイルは、ディスクではなく未保存の本文を検索する。まだディスクにないファイルは、
 /// 保存すると走査の対象になるものだけを検索する。`cancel` が `true` になると途中で打ち切るため、
 /// その結果は使わないこと。
 pub(crate) fn grep_project(
     root: &Path,
     query: &str,
+    regex: bool,
     overlays: &[GrepOverlay],
     limit: usize,
     cancel: &AtomicBool,
@@ -84,9 +91,18 @@ pub(crate) fn grep_project(
     if query.is_empty() {
         return Ok(GrepResult::default());
     }
+    let matcher = match LineMatcher::new(query, regex) {
+        Ok(matcher) => matcher,
+        Err(failure) => {
+            return Ok(GrepResult {
+                error: Some(failure.to_string()),
+                ..GrepResult::default()
+            });
+        }
+    };
     let walk = walk(root)?;
     let mut grep = Grep {
-        matcher: Matcher::new(query),
+        matcher,
         limit,
         cancel,
         result: GrepResult::default(),
@@ -149,7 +165,7 @@ pub(crate) fn grep_project(
 }
 
 struct Grep<'a> {
-    matcher: Matcher<'a>,
+    matcher: LineMatcher<'a>,
     limit: usize,
     cancel: &'a AtomicBool,
     result: GrepResult,
@@ -174,22 +190,38 @@ impl Grep<'_> {
             )
     }
 
-    /// `lines`（改行を含む行）の一致を集める。上限に達したか、打ち切りを要求されたら `false`。
+    /// `lines`（改行を含む行）の一致を集める。上限に達したか、打ち切りを要求されたか、照合できない
+    /// 行があれば `false`。
     fn search_lines(
         &mut self,
         path: &Path,
         label: &str,
         lines: impl Iterator<Item = impl AsRef<str>>,
     ) -> bool {
+        let regex = matches!(self.matcher, LineMatcher::Regex(_));
         for (number, raw) in lines.enumerate() {
             if number % CANCEL_CHECK_LINES == 0 && self.cancel.load(Ordering::Relaxed) {
                 return false;
             }
             let line = line_content(raw.as_ref());
+            if regex && let Err(failure) = regex_engine::check_line_length(number, line) {
+                // 一部のファイルだけの一致を、検索の全体の結果と取り違えないようにする。
+                self.result = GrepResult {
+                    error: Some(format!("{label}: {failure}")),
+                    ..GrepResult::default()
+                };
+                return false;
+            }
             let mut shown = None;
-            let mut at = 0;
-            while let Some(matched) = self.matcher.find_at(line, at) {
-                at = matched.end;
+            // 長い行の一致ごとに行頭から数え直さないように、直前の一致からの文字数を足す。
+            let (mut counted_to, mut chars_before) = (0, 0);
+            for matched in self.matcher.matches(line, |_| true) {
+                // 一致の多い長い行でも、行の途中で打ち切れるようにする。
+                if regex && self.cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                chars_before += line[counted_to..matched.start].chars().count();
+                counted_to = matched.start;
                 let shown = shown.get_or_insert_with(|| without_outer_blanks(line));
                 let (snippet, highlight) = snippet(line, shown.clone(), matched.clone());
                 self.result.hits.push(GrepHit {
@@ -197,6 +229,7 @@ impl Grep<'_> {
                     label: label.to_string(),
                     line: number,
                     byte_col: matched.start,
+                    column: chars_before + 1,
                     snippet,
                     highlight,
                 });
@@ -218,10 +251,15 @@ fn without_outer_blanks(line: &str) -> Range<usize> {
 }
 
 /// 一覧に表示する部分を切り出し、その中の一致の範囲とともに返す。`shown` は前後の空白を除いた
-/// 範囲で、空白を含む一致は除かない。
+/// 範囲で、空白を含む一致と、空の一致の直後の1文字は除かない。
 fn snippet(line: &str, shown: Range<usize>, matched: Range<usize>) -> (String, Range<usize>) {
     let mut start = shown.start.min(matched.start);
-    let end = shown.end.max(matched.end);
+    // 空の一致の直後の空白を除くと、行末の一致と同じ表示になる。
+    let next = matched
+        .is_empty()
+        .then(|| line[matched.end..].graphemes(true).next())
+        .flatten();
+    let end = shown.end.max(matched.end + next.map_or(0, str::len));
     // 長い行の一致ごとに行全体を走査しないように、一致の位置から前後へ数える。
     let head = &line[start..matched.start];
     let context = fitting_len(head.graphemes(true).rev(), SNIPPET_CONTEXT_COLUMNS);

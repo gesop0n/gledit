@@ -27,6 +27,7 @@ pub mod pane;
 mod paragraph;
 pub mod position;
 pub mod project;
+mod regex_engine;
 mod register;
 pub mod render;
 pub mod search;
@@ -93,6 +94,9 @@ pub use lsp::{
 pub use pane::{PaneDirection, PaneId, PaneRect, PaneTree, SplitAxis};
 pub use position::{ByteOffset, DisplayColumn, Point, Utf16Offset};
 pub use project::ProjectScope;
+pub use regex_engine::{
+    REGEX_LINE_LIMIT, REGEX_PATTERN_LIMIT, RegexError, SUBSTITUTE_EXPANSION_LIMIT,
+};
 pub use render::{
     BackgroundHighlight, BackgroundKind, CursorDraw, CursorStyle, Decorations, DiagnosticUnderline,
     DiffLineKind, StyledSpan, TextStyleKind, TokenKind, VisibleLine,
@@ -102,8 +106,9 @@ pub use search::{
 };
 pub use selection::{Selection, SelectionGranularity};
 pub use substitute::{
-    LineAddress, SUBSTITUTE_MATCH_LIMIT, SubstituteCommand, SubstituteError, SubstituteMatchResult,
-    SubstituteRange, SubstituteSpec, find_substitute_matches, parse_substitute,
+    LineAddress, SUBSTITUTE_MATCH_LIMIT, SubstituteCommand, SubstituteError, SubstituteMatch,
+    SubstituteMatchResult, SubstituteRange, SubstituteSpec, find_substitute_matches,
+    parse_substitute,
 };
 pub use vim::{
     Bracket, CommandLineKind, EditorCommand, ExCommand, InsertPosition, InsertStep, KeyCode,

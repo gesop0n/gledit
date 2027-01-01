@@ -5,7 +5,9 @@ use std::ops::Range;
 use super::Workspace;
 use super::editing_tests::{TempDir, press, run_effects, type_keys};
 use super::lifecycle_tests::{open_all, status, text};
-use crate::{BackgroundKind, VimMode, VimOutcome, WorkspaceEffect};
+use crate::{
+    BackgroundKind, REGEX_LINE_LIMIT, REGEX_PATTERN_LIMIT, VimMode, VimOutcome, WorkspaceEffect,
+};
 
 fn session(text: &str, keys: &str) -> Workspace {
     let mut ws = Workspace::from_text(text);
@@ -407,4 +409,364 @@ fn matches_beyond_the_limit_are_reached_by_searching_again() {
 
     press(&mut ws, "n");
     assert_eq!(cursor(&ws), (0, 0));
+}
+
+/// 検索欄に `pattern` を正規表現として入力する。`\x12` はモードを切り替える `Ctrl+r`。
+fn type_regex(ws: &mut Workspace, prompt: &str, pattern: &str) {
+    press(ws, prompt);
+    press(ws, "\x12");
+    ws.commit_text_input(pattern);
+    run_effects(ws);
+}
+
+#[test]
+fn ctrl_r_in_the_search_bar_switches_between_fixed_strings_and_regexes() {
+    let mut ws = session("abc a.c axc", "/a.c");
+    assert!(!ws.is_regex_search_input());
+    assert_eq!(matches(&ws), [(0, 4..7)]);
+
+    press(&mut ws, "\x12");
+    assert!(ws.is_regex_search_input());
+    assert_eq!(matches(&ws), [(0, 0..3), (0, 4..7), (0, 8..11)]);
+    assert_eq!(cursor(&ws), (0, 4));
+
+    press(&mut ws, "\x12");
+    assert_eq!(matches(&ws), [(0, 4..7)]);
+
+    press(&mut ws, "\x12\n");
+    assert_eq!(cursor(&ws), (0, 4));
+    press(&mut ws, "n");
+    assert_eq!(cursor(&ws), (0, 8));
+    press(&mut ws, "N");
+    assert_eq!(cursor(&ws), (0, 4));
+
+    // 次の検索は固定文字列から始める。
+    press(&mut ws, "/");
+    assert!(!ws.is_regex_search_input());
+}
+
+#[test]
+fn ctrl_r_is_left_to_the_input_method_while_composing_a_pattern() {
+    let mut ws = session("abc", "/");
+    ws.ime_replace_and_mark_text(None, "あ", None);
+
+    let outcome = ws.handle_key(crate::KeyEvent::ctrl_char('r'));
+
+    assert_eq!(outcome, VimOutcome::PassToIme);
+    assert!(!ws.is_regex_search_input());
+}
+
+#[test]
+fn a_regex_search_ignores_case_unless_the_pattern_has_an_uppercase_literal() {
+    let cases = [
+        ("fo+", "FOO foo", 2),
+        ("Fo+", "FOO foo Foo", 1),
+        ("[A-Z]x", "ax Ax", 1),
+        // エスケープと、グループの名前の大文字は、検索する文字ではない。
+        (r"\Dfoo", "xFOO xfoo", 2),
+        (r"\W\S\Bab", " xAB  xab", 2),
+        (r"\x41\pLb", "axb AXB", 2),
+        (r"\u{41}\P{Greek}", "ax AX", 2),
+        (r"(?P<Name>a)(?<Other>b)", "ab AB", 2),
+        (r"(?-i)a", "a A", 1),
+        (r"\\A", r"\a \A", 1),
+        // 文字クラス内の `(?` はグループの始まりではないため、`A-Z` は大文字の指定になる。
+        ("[(?A-Z]x", "ax Ax", 1),
+        ("[](?A]x", "ax Ax", 1),
+        ("[[:digit:](?A]x", "ax Ax", 1),
+        (r"[\](?A]x", "ax Ax", 1),
+        // 範囲の終端の `[` は、入れ子のクラスの始まりではない。
+        ("[0-[](?P<word>foo)", "0FOO 0foo", 2),
+        (r"[\x30 - \[](?P<word>foo)", "0FOO 0foo", 2),
+        (r"(?x)[\x30 - [ ](?P<word>foo)", "0FOO 0foo", 2),
+        ("[0-Z]x", "ax Ax", 1),
+        ("(?x)foo # TODO", "FOO foo", 2),
+        ("(?x)( ?U)foo", "FOO foo", 2),
+        (r"(?x)\x 4 1 b", "ab AB", 2),
+        // `x` フラグはグループの中だけで有効なため、後ろの `#` は文字になる。
+        ("(?x:a) # B", "a # B a # b", 1),
+        ("(?x)(?-x)# B", "# B # b", 1),
+    ];
+    for (pattern, text, count) in cases {
+        let mut ws = Workspace::from_text(text);
+
+        type_regex(&mut ws, "/", pattern);
+
+        assert_eq!(ws.search_input_error(), None, "{pattern:?}");
+        assert_eq!(matches(&ws).len(), count, "{pattern:?} in {text:?}");
+    }
+}
+
+#[test]
+fn an_invalid_regex_says_why_while_typing_and_enter_does_not_search() {
+    let mut ws = session("x (a) y", "");
+
+    type_regex(&mut ws, "/", "(a");
+    assert_eq!(
+        ws.search_input_error().as_deref(),
+        Some("Invalid regex: unclosed group")
+    );
+    assert_eq!(cursor(&ws), (0, 0));
+    assert!(matches(&ws).is_empty());
+
+    press(&mut ws, ")");
+    assert_eq!(ws.search_input_error(), None);
+    assert_eq!(cursor(&ws), (0, 3));
+
+    press(&mut ws, "(\n");
+    assert_eq!(ws.vim().mode(), VimMode::Normal);
+    assert_eq!(cursor(&ws), (0, 0));
+    assert!(matches(&ws).is_empty());
+    assert_eq!(status(&ws), "Invalid regex: unclosed group");
+    press(&mut ws, "n");
+    assert_eq!(status(&ws), "No previous search pattern");
+}
+
+#[test]
+fn backreferences_lookarounds_and_oversized_regexes_are_rejected() {
+    for (pattern, message) in [
+        (
+            r"(a)\1".to_string(),
+            "Invalid regex: backreferences are not supported".to_string(),
+        ),
+        (
+            "a(?=b)".to_string(),
+            "Invalid regex: look-around, including look-ahead and look-behind, is not supported"
+                .to_string(),
+        ),
+        (
+            "a".repeat(REGEX_PATTERN_LIMIT + 1),
+            format!("Regex is longer than {REGEX_PATTERN_LIMIT} bytes"),
+        ),
+        (
+            r"\w{1000}{1000}".to_string(),
+            "Regex is too large".to_string(),
+        ),
+    ] {
+        let mut ws = Workspace::from_text("aab");
+
+        type_regex(&mut ws, "/", &pattern);
+        press(&mut ws, "\n");
+
+        assert!(status(&ws).starts_with(&message), "{}", status(&ws));
+        assert_eq!(cursor(&ws), (0, 0), "{message}");
+    }
+}
+
+#[test]
+fn a_regex_search_does_not_scan_a_line_longer_than_the_limit() {
+    let text = format!("ab\n{}", "a".repeat(REGEX_LINE_LIMIT + 1));
+    let message = format!("Line 2 is too long for regex search (limit: {REGEX_LINE_LIMIT} bytes)");
+    let mut ws = Workspace::from_text(&text);
+
+    type_regex(&mut ws, "/", "b");
+    assert_eq!(ws.search_input_error(), Some(message.clone()));
+    assert!(matches(&ws).is_empty());
+
+    press(&mut ws, "\n");
+    assert_eq!(cursor(&ws), (0, 0));
+    assert_eq!(status(&ws), message);
+    press(&mut ws, "n");
+    assert_eq!(status(&ws), message);
+
+    // 固定文字列の検索には、行の長さの上限がない。
+    press(&mut ws, "/b\n");
+    assert_eq!(cursor(&ws), (0, 1));
+}
+
+#[test]
+fn zero_width_matches_move_the_cursor_one_line_at_a_time() {
+    let text = "日本\n語\n\nab";
+    for (prompt, pattern, stops) in [
+        ("/", "$", [(0, 3), (1, 0), (2, 0), (3, 1), (0, 3)]),
+        ("/", "^", [(1, 0), (2, 0), (3, 0), (0, 0), (1, 0)]),
+        ("?", "$", [(3, 1), (2, 0), (1, 0), (0, 3), (3, 1)]),
+        ("?", "^", [(3, 0), (2, 0), (1, 0), (0, 0), (3, 0)]),
+    ] {
+        let mut ws = Workspace::from_text(text);
+
+        type_regex(&mut ws, prompt, pattern);
+        press(&mut ws, "\n");
+
+        let mut visited = vec![cursor(&ws)];
+        for _ in 1..stops.len() {
+            press(&mut ws, "n");
+            visited.push(cursor(&ws));
+        }
+        assert_eq!(visited, stops, "{prompt}{pattern}");
+    }
+}
+
+#[test]
+fn empty_matches_advance_by_whole_characters_and_are_counted_once_at_the_end_of_a_line() {
+    let mut ws = session("日a本", "");
+
+    type_regex(&mut ws, "/", "a*");
+    press(&mut ws, "\n");
+    assert_eq!(cursor(&ws), (0, 3));
+    assert_eq!(status(&ws), "/a* [2/3]");
+
+    press(&mut ws, "n");
+    assert_eq!(cursor(&ws), (0, 4));
+    assert_eq!(status(&ws), "/a* [3/3]");
+
+    press(&mut ws, "n");
+    assert_eq!(cursor(&ws), (0, 0));
+    assert_eq!(status(&ws), "search hit BOTTOM, continuing at TOP [1/3]");
+}
+
+#[test]
+fn zero_width_matches_are_highlighted_where_they_are() {
+    let mut ws = session("ab\n\ncd", "");
+
+    type_regex(&mut ws, "/", "^");
+    press(&mut ws, "\n");
+    assert_eq!(cursor(&ws), (1, 0));
+    assert_eq!(matches(&ws), [(0, 0..0), (1, 0..0), (2, 0..0)]);
+    assert_eq!(active(&ws), [(1, 0..0)]);
+    // 表示する最初の行の先頭にある一致も強調する。
+    assert!(
+        ws.visible_lines(1..3)[0]
+            .bg_highlights
+            .iter()
+            .any(|highlight| highlight.kind == BackgroundKind::SearchMatch)
+    );
+
+    press(&mut ws, "gg");
+    type_regex(&mut ws, "/", "$");
+    press(&mut ws, "\n");
+    // `$` はカーソルを行の最後の文字に置き、行末を現在の一致として強調する。
+    assert_eq!(cursor(&ws), (0, 1));
+    assert_eq!(matches(&ws), [(0, 2..2), (1, 0..0), (2, 2..2)]);
+    assert_eq!(active(&ws), [(0, 2..2)]);
+
+    press(&mut ws, "gg");
+    type_regex(&mut ws, "/", r"\b");
+    assert_eq!(matches(&ws), [(0, 0..0), (0, 2..2), (2, 0..0), (2, 2..2)]);
+}
+
+#[test]
+fn an_empty_document_has_one_empty_line_to_search() {
+    for pattern in ["^", "$", "^$"] {
+        let mut ws = Workspace::from_text("");
+
+        type_regex(&mut ws, "/", pattern);
+        press(&mut ws, "\n");
+
+        assert_eq!(matches(&ws), [(0, 0..0)], "{pattern}");
+        assert_eq!(active(&ws), [(0, 0..0)], "{pattern}");
+        assert!(status(&ws).ends_with("[1/1]"), "{}", status(&ws));
+    }
+}
+
+#[test]
+fn the_empty_line_after_the_final_newline_is_not_searched() {
+    let mut ws = session("a\n", "");
+
+    type_regex(&mut ws, "/", "^");
+    press(&mut ws, "\n");
+
+    assert_eq!(matches(&ws), [(0, 0..0)]);
+}
+
+/// カーソルの列、現在の一致の位置、件数の表示の番号。
+#[track_caller]
+fn assert_selected(ws: &Workspace, column: usize, start: usize, number: usize) {
+    assert_eq!(cursor(ws), (0, column));
+    assert_eq!(active(ws), [(0, start..start)]);
+    assert!(
+        status(ws).ends_with(&format!("[{number}/3]")),
+        "{}",
+        status(ws)
+    );
+}
+
+#[test]
+fn zero_width_matches_shown_at_the_same_cursor_position_are_all_visited() {
+    let mut ws = session("ab", "");
+    type_regex(&mut ws, "/", "z*");
+    press(&mut ws, "\n");
+
+    // `b` の前と行末の一致は、どちらもカーソルを `b` に置くが、順に移り、別の位置を強調する。
+    assert_selected(&ws, 1, 1, 2);
+    for (keys, column, start, number) in [
+        ("n", 1, 2, 3),
+        ("n", 0, 0, 1),
+        ("n", 1, 1, 2),
+        ("N", 0, 0, 1),
+        ("N", 1, 2, 3),
+        ("N", 1, 1, 2),
+        ("N", 0, 0, 1),
+        ("2n", 1, 2, 3),
+        // 空の検索語で繰り返す場合も、選んでいる一致から進む。
+        ("N/\n", 1, 2, 3),
+    ] {
+        press(&mut ws, keys);
+        assert_selected(&ws, column, start, number);
+    }
+
+    // 検索欄を取り消すと、選んでいた一致に戻る。
+    press(&mut ws, "/a\x1b");
+    assert_eq!(active(&ws), [(0, 2..2)]);
+
+    // カーソルを動かした後は、カーソル位置の一致を強調して、そこから探す。
+    press(&mut ws, "hl");
+    assert_eq!(active(&ws), [(0, 1..1)]);
+    press(&mut ws, "N");
+    assert_selected(&ws, 0, 0, 1);
+}
+
+#[test]
+fn zero_width_matches_are_all_visited_by_a_backward_search_and_previewed_where_they_are() {
+    let mut ws = session("ab", "");
+    type_regex(&mut ws, "?", "z*");
+    assert_eq!(active(&ws), [(0, 2..2)]);
+    press(&mut ws, "\n");
+    assert_selected(&ws, 1, 2, 3);
+    for (keys, column, start, number) in [
+        ("n", 1, 1, 2),
+        ("n", 0, 0, 1),
+        ("n", 1, 2, 3),
+        ("N", 0, 0, 1),
+    ] {
+        press(&mut ws, keys);
+        assert_selected(&ws, column, start, number);
+    }
+
+    // 回数を指定した検索は、入力中の候補も行末の一致になる。
+    type_regex(&mut ws, "2/", "z*");
+    assert_eq!(active(&ws), [(0, 2..2)]);
+    press(&mut ws, "\n");
+    assert_selected(&ws, 1, 2, 3);
+}
+
+#[test]
+fn search_history_restores_regex_and_literal_modes_distinctly() {
+    let up = crate::KeyEvent::new(crate::KeyCode::Up, crate::KeyModifiers::NONE);
+    let mut ws = session("zz axc a.c", "");
+    press(&mut ws, "/a.c\n");
+    assert_eq!(cursor(&ws), (0, 7));
+
+    press(&mut ws, "0");
+    type_regex(&mut ws, "/", "a.c");
+    press(&mut ws, "\n");
+    assert_eq!(cursor(&ws), (0, 3));
+
+    press(&mut ws, "0/");
+    assert!(!ws.is_regex_search_input());
+
+    // 最新の正規表現履歴を復元すると正規表現としてプレビューされる。
+    ws.handle_key(up);
+    run_effects(&mut ws);
+    assert!(ws.is_regex_search_input());
+    assert_eq!(active(&ws), [(0, 3..6)]);
+
+    // 同じ文字列の固定文字列履歴は別項目として残り、切り替えると固定文字列に戻る。
+    ws.handle_key(up);
+    run_effects(&mut ws);
+    assert!(!ws.is_regex_search_input());
+    assert_eq!(active(&ws), [(0, 7..10)]);
+
+    press(&mut ws, "\n");
+    assert_eq!(cursor(&ws), (0, 7));
 }

@@ -7,7 +7,9 @@ use super::editing_tests::{TempDir, press, run_effects, type_keys};
 use super::lifecycle_tests::{active_title, deliver, edit, perform, point, status, text, titles};
 use super::picker_tests::{labels, project, selected_label, write};
 use super::{Overlay, Workspace};
-use crate::{KeyEvent, PaneFocus, Point, WorkspaceEffect, WorkspaceEvent};
+use crate::{
+    KeyEvent, PaneFocus, Point, REGEX_LINE_LIMIT, VimOutcome, WorkspaceEffect, WorkspaceEvent,
+};
 
 /// `<Space>/` で開き、検索語を確定して結果の反映まで進める。
 fn grep(ws: &mut Workspace, query: &str) {
@@ -554,4 +556,168 @@ fn a_match_in_an_unsaved_new_file_moves_to_its_buffer() {
     assert_eq!(point(&ws), Point::new(0, 4));
     assert_eq!(text(&ws), "one needle");
     assert!(!ws.is_deleted_on_disk());
+}
+
+#[test]
+fn ctrl_r_searches_the_same_query_as_a_regex_and_the_next_picker_starts_as_a_fixed_string() {
+    let dir = project(&[]);
+    write(&dir, "a.txt", "foo(1)\nfo+ Foo1\n");
+    let mut ws = Workspace::new_in_directory(&dir.0);
+    grep(&mut ws, "fo+");
+    assert!(!ws.picker().unwrap().regex);
+    assert_eq!(labels(&mut ws), ["a.txt:2  fo+ Foo1"]);
+
+    press(&mut ws, "\x12");
+    assert!(ws.picker().unwrap().regex);
+    assert_eq!(ws.picker().unwrap().query, "fo+");
+    assert_eq!(
+        labels(&mut ws),
+        ["a.txt:1  foo(1)", "a.txt:2  fo+ Foo1", "a.txt:2  fo+ Foo1",]
+    );
+    assert_eq!(highlighted(&mut ws), ["foo", "fo", "Foo"]);
+    assert_eq!(research(&mut ws, r"\(\d\)$"), ["a.txt:1  foo(1)"]);
+
+    press(&mut ws, "\x12");
+    assert!(labels(&mut ws).is_empty());
+
+    press(&mut ws, "\x12\x1b /");
+    assert!(!ws.picker().unwrap().regex);
+}
+
+#[test]
+fn an_invalid_regex_in_the_picker_is_shown_without_searching_and_enter_does_nothing() {
+    let dir = project(&[]);
+    write(&dir, "a.txt", "(a)\n");
+    let mut ws = Workspace::new_in_directory(&dir.0);
+    grep(&mut ws, "(a");
+    assert_eq!(labels(&mut ws).len(), 1);
+
+    type_keys(&mut ws, "\x12");
+    let effects = ws.take_effects();
+
+    assert!(effects.is_empty(), "{effects:?}");
+    let picker = ws.picker().unwrap();
+    assert_eq!(
+        picker.error.as_deref(),
+        Some("Invalid regex: unclosed group")
+    );
+    assert!(!picker.filtering);
+    assert!(labels(&mut ws).is_empty());
+    press(&mut ws, "\n");
+    assert_eq!(ws.overlay(), Some(Overlay::GrepPicker));
+
+    search(&mut ws, ")");
+    assert_eq!(ws.picker().unwrap().error, None);
+    assert_eq!(labels(&mut ws), ["a.txt:1  (a)"]);
+}
+
+#[test]
+fn ctrl_r_is_left_to_the_input_method_while_composing_a_grep_query() {
+    let dir = project(&[]);
+    let mut ws = Workspace::new_in_directory(&dir.0);
+    press(&mut ws, " /");
+    ws.update_composition("けんさく", 0..12);
+
+    let outcome = ws.handle_key(KeyEvent::ctrl_char('r'));
+
+    assert_eq!(outcome, VimOutcome::PassToIme);
+    assert!(!ws.picker().unwrap().regex);
+}
+
+#[test]
+fn zero_width_regex_matches_are_listed_once_per_position_and_can_be_opened() {
+    let dir = project(&[]);
+    write(&dir, "a.txt", "日本\n\nab\n");
+    let mut ws = Workspace::new_in_directory(&dir.0);
+    press(&mut ws, " /\x12");
+
+    // 同じ行の一致は、何文字目かと、その位置の文字の強調で区別できる。
+    search(&mut ws, "z*");
+    assert_eq!(
+        labels(&mut ws),
+        [
+            "a.txt:1:1  日本",
+            "a.txt:1:2  日本",
+            "a.txt:1:3  日本",
+            "a.txt:2:1  ",
+            "a.txt:3:1  ab",
+            "a.txt:3:2  ab",
+            "a.txt:3:3  ab",
+        ]
+    );
+    assert_eq!(highlighted(&mut ws), ["日", "本", "", "", "a", "b", ""]);
+
+    assert_eq!(
+        research(&mut ws, "$"),
+        ["a.txt:1:3  日本", "a.txt:2:1  ", "a.txt:3:3  ab"]
+    );
+    press(&mut ws, "\n");
+    assert_eq!(point(&ws), Point::new(0, 3));
+}
+
+#[test]
+fn a_zero_width_match_before_a_trailing_blank_differs_from_the_one_at_the_end_of_the_line() {
+    let dir = project(&[]);
+    write(&dir, "a.txt", "ab \n");
+    let mut ws = Workspace::new_in_directory(&dir.0);
+    press(&mut ws, " /\x12");
+
+    search(&mut ws, "z*");
+
+    // 3文字目の一致は後ろの空白を記号にして強調し、行末の一致には強調する文字がない。
+    assert_eq!(
+        labels(&mut ws),
+        [
+            "a.txt:1:1  ab",
+            "a.txt:1:2  ab",
+            "a.txt:1:3  ab␣",
+            "a.txt:1:4  ab ",
+        ]
+    );
+    assert_eq!(highlighted(&mut ws), ["a", "b", "␣", ""]);
+}
+
+#[test]
+fn searching_again_keeps_the_selected_one_of_matches_that_look_alike_on_a_line() {
+    let dir = project(&[]);
+    write(&dir, "a.txt", "    \n");
+    let mut ws = Workspace::new_in_directory(&dir.0);
+    press(&mut ws, " /\x12");
+    search(&mut ws, "z*");
+    ws.handle_key(KeyEvent::ctrl_char('n'));
+    ws.handle_key(KeyEvent::ctrl_char('n'));
+    assert_eq!(selected_label(&mut ws), "a.txt:1:3  ␣");
+
+    ws.check_external_changes();
+    run_effects(&mut ws);
+    assert_eq!(selected_label(&mut ws), "a.txt:1:3  ␣");
+
+    // 行がずれても、同じ位置の一致を選ぶ。
+    write(&dir, "a.txt", "x\n    \n");
+    ws.check_external_changes();
+    run_effects(&mut ws);
+    assert_eq!(selected_label(&mut ws), "a.txt:2:3  ␣");
+}
+
+#[test]
+fn a_regex_grep_meeting_a_line_over_the_limit_is_aborted_without_partial_hits() {
+    let dir = project(&[]);
+    let long = "n".repeat(REGEX_LINE_LIMIT + 1);
+    write(&dir, "a.txt", "needle\n");
+    write(&dir, "b.txt", &format!("needle\n{long}\n"));
+    write(&dir, "c.txt", "needle\n");
+    let mut ws = Workspace::new_in_directory(&dir.0);
+    press(&mut ws, " /");
+    search(&mut ws, "needle");
+    assert_eq!(labels(&mut ws).len(), 3);
+
+    press(&mut ws, "\x12");
+
+    assert!(labels(&mut ws).is_empty());
+    assert_eq!(
+        ws.picker().unwrap().error,
+        Some(format!(
+            "b.txt: Line 2 is too long for regex search (limit: {REGEX_LINE_LIMIT} bytes)"
+        ))
+    );
 }

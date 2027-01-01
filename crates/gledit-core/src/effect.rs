@@ -120,6 +120,8 @@ pub enum WorkspaceEffect {
         request: RequestId,
         root: PathBuf,
         query: String,
+        /// `query` を正規表現として照合する（ADR-0054）。
+        regex: bool,
         /// 開いている未保存の文書。
         overlays: Vec<GrepOverlay>,
         /// 返す一致の上限。
@@ -639,12 +641,13 @@ impl WorkspaceEffect {
                 request,
                 root,
                 query,
+                regex,
                 overlays,
                 limit,
                 cancel,
             } => WorkspaceEvent::ProjectGrepped {
                 request,
-                result: grep_project(&root, &query, &overlays, limit, &cancel),
+                result: grep_project(&root, &query, regex, &overlays, limit, &cancel),
             },
             Self::ReadDirectory {
                 request,

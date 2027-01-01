@@ -1,11 +1,13 @@
-//! 固定文字列置換 `:s` / `:%s` の構文解析と全件照合（ADR-0036）。
+//! 置換 `:s` / `:%s` の構文解析と全件照合（ADR-0036、ADR-0054）。
 
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::buffer::TextSnapshot;
 use crate::position::ByteOffset;
+use crate::regex_engine::{self, RegexError, SUBSTITUTE_EXPANSION_LIMIT};
 use crate::search::{CANCEL_CHECK_LINES, CaseSensitivity, Matcher, line_content};
 
 /// 1回の置換で扱う一致の上限。
@@ -51,6 +53,8 @@ pub struct SubstituteSpec {
     /// `c`。一致ごとに利用者が確認する。
     pub confirm: bool,
     pub case: CaseSensitivity,
+    /// `r`。`pattern` を正規表現として照合し、`replacement` のキャプチャを展開する（ADR-0054）。
+    pub regex: bool,
 }
 
 /// 解析した置換コマンド。
@@ -193,19 +197,21 @@ fn parse_parts(
 ) -> Result<SubstituteCommand, SubstituteError> {
     let range = SubstituteRange::parse(range)
         .ok_or_else(|| SubstituteError::InvalidRange(range.to_string()))?;
-    let (pattern, rest) = take_field(body, delimiter);
+    let (pattern, rest) = split_field(body, delimiter);
     if pattern.is_empty() {
         return Err(SubstituteError::EmptyPattern);
     }
     let rest = rest.ok_or(SubstituteError::MissingDelimiter(delimiter))?;
-    let (replacement, flags) = take_field(rest, delimiter);
+    let (replacement, flags) = split_field(rest, delimiter);
+    let literal = |next| next == delimiter || next == '\\';
 
     let mut spec = SubstituteSpec {
-        pattern,
-        replacement,
+        pattern: String::new(),
+        replacement: unescape(replacement, literal),
         global: false,
         confirm: false,
         case: CaseSensitivity::Smart,
+        regex: false,
     };
     for flag in flags.unwrap_or_default().chars() {
         match flag {
@@ -213,32 +219,62 @@ fn parse_parts(
             'c' => spec.confirm = true,
             'i' => spec.case = CaseSensitivity::IgnoreCase,
             'I' => spec.case = CaseSensitivity::Exact,
+            'r' => spec.regex = true,
             _ => return Err(SubstituteError::UnknownFlag(flag)),
         }
     }
+    spec.pattern = if spec.regex {
+        // 正規表現のエスケープは保つ。区切り文字を打ち消す `\` も、残すと文字そのものを指す。
+        // ただし `\<` と `\>` は単語の境界を指すため、区切り文字なら `\` を除く。
+        unescape(pattern, |next| {
+            next == delimiter && matches!(delimiter, '<' | '>')
+        })
+    } else {
+        unescape(pattern, literal)
+    };
     Ok(SubstituteCommand { range, spec })
 }
 
-/// `text` の先頭から区切り文字までを読み、エスケープを解いた文字列と、区切り文字より後ろを返す。
-/// 区切り文字がなければ、後ろは `None`。
-fn take_field(text: &str, delimiter: char) -> (String, Option<&str>) {
-    let mut field = String::new();
-    let mut chars = text.chars();
-    while let Some(ch) = chars.next() {
+/// `text` を、`\` で打ち消していない最初の区切り文字の前と後ろに分ける。区切り文字がなければ、
+/// 後ろは `None`。
+fn split_field(text: &str, delimiter: char) -> (&str, Option<&str>) {
+    let mut chars = text.char_indices();
+    while let Some((at, ch)) = chars.next() {
         if ch == delimiter {
-            return (field, Some(chars.as_str()));
+            return (&text[..at], Some(&text[at + ch.len_utf8()..]));
         }
+        if ch == '\\' {
+            chars.next();
+        }
+    }
+    (text, None)
+}
+
+/// `\` の後ろの文字が `strip` に当たれば `\` を除き、当たらなければ2文字とも残す。
+fn unescape(field: &str, strip: impl Fn(char) -> bool) -> String {
+    let mut unescaped = String::new();
+    let mut chars = field.chars();
+    while let Some(ch) = chars.next() {
         if ch != '\\' {
-            field.push(ch);
+            unescaped.push(ch);
             continue;
         }
         match chars.next() {
-            Some(next) if next == delimiter || next == '\\' => field.push(next),
-            Some(next) => field.extend(['\\', next]),
-            None => field.push('\\'),
+            Some(next) if strip(next) => unescaped.push(next),
+            Some(next) => unescaped.extend(['\\', next]),
+            None => unescaped.push('\\'),
         }
     }
-    (field, None)
+    unescaped
+}
+
+/// 一致1件の置き換え。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubstituteMatch {
+    pub range: Range<ByteOffset>,
+    /// 置き換えた後の文字列。固定文字列の置換では、すべての一致が同じ確保を共有する。正規表現の
+    /// 置換では、キャプチャを展開している。
+    pub new_text: Arc<str>,
 }
 
 /// [`find_substitute_matches`] の結果。
@@ -246,7 +282,7 @@ fn take_field(text: &str, delimiter: char) -> (String, Option<&str>) {
 pub enum SubstituteMatchResult {
     Matched {
         /// 文書の順に並ぶ、重ならない一致。
-        matches: Vec<Range<ByteOffset>>,
+        matches: Vec<SubstituteMatch>,
         /// 一致を含む行の数。
         matched_lines: usize,
     },
@@ -254,12 +290,21 @@ pub enum SubstituteMatchResult {
     TooMany {
         limit: usize,
     },
+    /// 正規表現の置換で、展開した文字列の合計が `limit` バイトを超える。一致は返さない。
+    TooLarge {
+        limit: usize,
+    },
+    /// 正規表現で照合できない。
+    Failed(RegexError),
     Canceled,
 }
 
-/// `lines`（0始まりの行番号、終端は含まない）の各行で、`spec` の検索語に一致する範囲を集める。
-/// 一致は行をまたがず、行内では左から重ならないように数える。`spec.global` でなければ、各行の
-/// 最初の一致だけを集める。`cancel` が `true` になると打ち切る。
+/// `lines`（0始まりの行番号、終端は含まない）の各行で、`spec` の検索語に一致する範囲を集めて、
+/// 一致ごとの置き換えを作る。一致は行をまたがず、行内では左から重ならないように数える。
+/// `spec.global` でなければ、各行の最初の一致だけを集める。`cancel` が `true` になると打ち切る。
+///
+/// 末尾の改行の後ろにある空行は、`lines` がその行だけを指す場合にだけ照合する。空の文書の行も
+/// 照合する。
 pub fn find_substitute_matches(
     snapshot: &TextSnapshot,
     spec: &SubstituteSpec,
@@ -267,28 +312,83 @@ pub fn find_substitute_matches(
     limit: usize,
     cancel: &AtomicBool,
 ) -> SubstituteMatchResult {
-    let matcher = Matcher::with_case(&spec.pattern, spec.case);
+    let regex = match spec
+        .regex
+        .then(|| regex_engine::compile(&spec.pattern, spec.case))
+        .transpose()
+    {
+        Ok(regex) => regex,
+        Err(error) => return SubstituteMatchResult::Failed(error),
+    };
+    let literal = Matcher::with_case(&spec.pattern, spec.case);
+    let replacement: Arc<str> = spec.replacement.as_str().into();
+    let per_line = if spec.global { usize::MAX } else { 1 };
     let mut matches = Vec::new();
+    let mut expanded_len = 0;
     let mut matched_lines = 0;
     let mut line_start = 0;
 
-    for (number, raw) in snapshot.buffer().raw_lines().enumerate().take(lines.end) {
+    // 末尾の改行の後ろにある空行と、空の文書の行は、`raw_lines` に含まれない。改行は直前の行の
+    // 終端なので、`%` のように複数の行を指す範囲では、改行の後ろへ挿入しない。
+    let buffer = snapshot.buffer();
+    let empty_last_line =
+        !lines.is_empty() && buffer.line_start_byte(lines.start) == Some(buffer.byte_len());
+    let all_lines = buffer
+        .raw_lines()
+        .map(Some)
+        .chain(empty_last_line.then_some(None));
+
+    for (number, raw) in all_lines.enumerate().take(lines.end) {
         if number % CANCEL_CHECK_LINES == 0 && cancel.load(Ordering::Relaxed) {
             return SubstituteMatchResult::Canceled;
         }
+        let raw = raw.as_deref().unwrap_or_default();
         if number >= lines.start {
-            let line = line_content(&raw);
+            let line = line_content(raw);
             let found_before = matches.len();
-            let mut at = 0;
-            while let Some(range) = matcher.find_at(line, at) {
-                if matches.len() == limit {
-                    return SubstituteMatchResult::TooMany { limit };
+            let in_document = |range: Range<usize>| {
+                ByteOffset(line_start + range.start)..ByteOffset(line_start + range.end)
+            };
+            if let Some(regex) = &regex {
+                if let Err(error) = regex_engine::check_line_length(number, line) {
+                    return SubstituteMatchResult::Failed(error);
                 }
-                at = range.end;
-                matches
-                    .push(ByteOffset(line_start + range.start)..ByteOffset(line_start + range.end));
-                if !spec.global {
-                    break;
+                for captures in regex.captures_iter(line).take(per_line) {
+                    // 一致の多い長い行でも、行の途中で打ち切れるようにする。
+                    if cancel.load(Ordering::Relaxed) {
+                        return SubstituteMatchResult::Canceled;
+                    }
+                    if matches.len() == limit {
+                        return SubstituteMatchResult::TooMany { limit };
+                    }
+                    let budget = SUBSTITUTE_EXPANSION_LIMIT - expanded_len;
+                    let Some(new_text) = regex_engine::expand(&captures, &spec.replacement, budget)
+                    else {
+                        return SubstituteMatchResult::TooLarge {
+                            limit: SUBSTITUTE_EXPANSION_LIMIT,
+                        };
+                    };
+                    expanded_len += new_text.len();
+                    matches.push(SubstituteMatch {
+                        range: in_document(captures.get_match().range()),
+                        new_text: new_text.into(),
+                    });
+                }
+            } else {
+                let mut at = 0;
+                let found = std::iter::from_fn(|| {
+                    let range = literal.find_at(line, at)?;
+                    at = range.end;
+                    Some(range)
+                });
+                for range in found.take(per_line) {
+                    if matches.len() == limit {
+                        return SubstituteMatchResult::TooMany { limit };
+                    }
+                    matches.push(SubstituteMatch {
+                        range: in_document(range),
+                        new_text: replacement.clone(),
+                    });
                 }
             }
             matched_lines += usize::from(matches.len() > found_before);
@@ -344,9 +444,17 @@ mod tests {
         match search(text, spec, lines, SUBSTITUTE_MATCH_LIMIT) {
             SubstituteMatchResult::Matched { matches, .. } => matches
                 .into_iter()
-                .map(|range| range.start.0..range.end.0)
+                .map(|found| found.range.start.0..found.range.end.0)
                 .collect(),
             other => panic!("{other:?}"),
+        }
+    }
+
+    /// [`spec`] の置換後の文字列 `x` で、`range` を置き換える一致。
+    fn x_at(range: Range<usize>) -> SubstituteMatch {
+        SubstituteMatch {
+            range: ByteOffset(range.start)..ByteOffset(range.end),
+            new_text: "x".into(),
         }
     }
 
@@ -618,11 +726,7 @@ mod tests {
         assert_eq!(
             result,
             SubstituteMatchResult::Matched {
-                matches: vec![
-                    ByteOffset(4)..ByteOffset(5),
-                    ByteOffset(6)..ByteOffset(7),
-                    ByteOffset(10)..ByteOffset(11),
-                ],
+                matches: [4..5, 6..7, 10..11].map(x_at).into(),
                 matched_lines: 2,
             }
         );
@@ -705,9 +809,53 @@ mod tests {
         assert_eq!(
             result,
             SubstituteMatchResult::Matched {
-                matches: vec![ByteOffset(4)..ByteOffset(5)],
+                matches: vec![x_at(4..5)],
                 matched_lines: 1,
             }
+        );
+    }
+
+    #[test]
+    fn a_comment_of_the_x_flag_ends_at_a_newline_even_inside_a_class() {
+        let text = "ab aB AB";
+        for (pattern, matched) in [
+            // コメントの後ろの `B` は大文字の指定になる。
+            ("(?x) a # x\n B", &["aB"][..]),
+            ("(?x)[a # B\n]b", &["ab", "aB", "AB"]),
+        ] {
+            let spec = SubstituteSpec {
+                pattern: pattern.to_string(),
+                regex: true,
+                ..global("a")
+            };
+
+            let ranges = found(text, &spec);
+
+            let found: Vec<&str> = ranges.into_iter().map(|range| &text[range]).collect();
+            assert_eq!(found, matched, "{pattern:?}");
+        }
+    }
+
+    #[test]
+    fn the_matches_of_a_fixed_string_share_one_replacement_without_a_size_limit() {
+        let replacement = "x".repeat(1024 * 1024);
+        let spec = SubstituteSpec {
+            replacement,
+            ..global("a")
+        };
+        let text = "a".repeat(SUBSTITUTE_EXPANSION_LIMIT / (1024 * 1024) + 1);
+
+        let SubstituteMatchResult::Matched { matches, .. } =
+            search(&text, &spec, 0..1, SUBSTITUTE_MATCH_LIMIT)
+        else {
+            panic!("a fixed string substitution was rejected");
+        };
+
+        assert_eq!(matches.len(), text.len());
+        assert!(
+            matches
+                .iter()
+                .all(|found| Arc::ptr_eq(&found.new_text, &matches[0].new_text))
         );
     }
 }

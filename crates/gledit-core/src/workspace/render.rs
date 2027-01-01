@@ -119,6 +119,14 @@ impl ComposedLine {
         Some(start..self.display_end(range.end).max(start))
     }
 
+    /// `at` がこの行にあれば、その表示位置の空の範囲。
+    fn position(&self, at: ByteOffset) -> Option<Range<usize>> {
+        (self.start..=self.end).contains(&at).then(|| {
+            let column = self.display_start(at);
+            column..column
+        })
+    }
+
     fn preedit(&self) -> Option<Range<usize>> {
         self.splice
             .map(|s| self.display.to_display(s.start)..self.display.to_display(s.start + s.len))
@@ -351,10 +359,16 @@ impl Workspace {
                     .map(|range| (range.clone(), BackgroundKind::Selection)),
             )
             .filter_map(|(range, kind)| {
-                Some(BackgroundHighlight {
-                    range: composed.overlap(&range)?,
-                    kind,
-                })
+                let range = match kind {
+                    // `^` や `$` などの空の一致も位置が分かるように、空の範囲のまま渡す。
+                    BackgroundKind::SearchMatch | BackgroundKind::ActiveSearchMatch
+                        if range.is_empty() =>
+                    {
+                        composed.position(range.start)?
+                    }
+                    _ => composed.overlap(&range)?,
+                };
+                Some(BackgroundHighlight { range, kind })
             });
         let mut bg_highlights: Vec<_> = whole_line.chain(ranged).collect();
         bg_highlights.sort_by_key(|highlight| (highlight.kind, highlight.range.start));

@@ -140,8 +140,8 @@ use crate::project::ProjectScope;
 use crate::register::Registers;
 use crate::selection::Selection;
 use crate::vim::{
-    EditorCommand, ExCommand, KeyCode, KeyEvent, Motion, Operator, RegisterName, VimMode,
-    VimOutcome, VimState,
+    CommandLineKind, EditorCommand, ExCommand, KeyCode, KeyEvent, Motion, Operator, RegisterName,
+    VimMode, VimOutcome, VimState,
 };
 use crate::{DisplayColumn, Document, DocumentId, EditorView, ViewId};
 
@@ -562,6 +562,8 @@ impl Workspace {
         self.close_stale_symbol_picker();
         // ピッカーを開く操作や、保存の完了でタブを閉じる処理の後も、確認を残さない。
         self.discard_stale_substitution();
+        // どの操作でカーソルが動いても、選んでいた検索の一致を忘れる。
+        self.discard_left_search_match();
         // キー以外の操作、読み込みの結果、サーバーの停止で条件が変わった場合も取り消す。
         self.cancel_stale_lsp_requests();
         // 取り消しの通知は、次の呼び出しまで持ち越さない。
@@ -871,7 +873,8 @@ impl Workspace {
         outcome
     }
 
-    /// Vimへキーを渡し、コマンドラインの操作を履歴へ反映する（ADR-0046）。
+    /// Vimへキーを渡し、コマンドラインの操作を履歴へ反映する（ADR-0046）。検索欄の `Ctrl+r` は、
+    /// 正規表現の検索を切り替える（ADR-0054）。
     fn handle_vim_key(&mut self, key: KeyEvent, has_composition: bool) -> VimOutcome {
         if self.vim.mode() != VimMode::Command {
             return self.vim.handle_key(key, has_composition);
@@ -888,10 +891,16 @@ impl Workspace {
                 }
             }
             VimOutcome::Pending if key.code == KeyCode::Backspace => self.history.stop_browsing(),
-            // 変換中のキーは `PassToIme` になるため、履歴を呼び出さない。
+            // 変換中のキーは `PassToIme` になるため、履歴の呼び出しも検索の切り替えもしない。
             VimOutcome::Ignored => {
                 if let Some(step) = HistoryStep::from_key(key) {
                     self.recall_history(step);
+                    return VimOutcome::Consumed;
+                }
+                if key == KeyEvent::ctrl_char('r')
+                    && matches!(self.vim.command_line_kind(), CommandLineKind::Search(_))
+                {
+                    self.toggle_search_regex();
                     return VimOutcome::Consumed;
                 }
             }
@@ -907,6 +916,7 @@ impl Workspace {
         if let Some((line, mode)) = self.history.recall(kind, step, current, self.search_mode) {
             self.vim.replace_command_text(0..end, &line);
             self.search_mode = mode;
+            self.sync_search_mode_from_history();
         }
     }
 

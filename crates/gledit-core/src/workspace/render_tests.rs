@@ -132,7 +132,8 @@ fn a_search_match_across_lines_is_split_and_a_line_break_match_marks_the_line_en
             .collect::<Vec<_>>()
     };
     assert_eq!(matches(&lines[0]), vec![1..2]);
-    assert_eq!(matches(&lines[1]), vec![0..1]);
+    // 空の一致は、位置を示す空の範囲のまま残る。
+    assert_eq!(matches(&lines[1]), vec![0..1, 2..2]);
 
     let line_break = Decorations {
         search_matches: vec![bytes(2..3)],

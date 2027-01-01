@@ -1,5 +1,6 @@
 //! ウィンドウの下端に置くステータスバーの描画（ADR-0031、ADR-0040）。左から、モード、Gitの
-//! ブランチ、残りの幅を使う中央の表示、入力途中のキーと位置と診断の件数の順に並べる。
+//! ブランチ、残りの幅を使う中央の表示、入力途中のキーと位置と診断の件数の順に並べる。中央の
+//! 正規表現の検索では、入力欄の左に `[re]`、右に検索できない理由を表示する（ADR-0054）。
 
 use std::borrow::Cow;
 
@@ -8,9 +9,10 @@ use gledit_core::{
 };
 use gpui::{
     AnyElement, Canvas, ContentMask, Div, Entity, Rgba, ShapedLine, SharedString, Window, canvas,
-    div, prelude::*, px, rems, rgba,
+    div, prelude::*, px, relative, rems, rgba,
 };
 
+use crate::contrast::{STATUS_SURFACES, status_text};
 use crate::tab_bar::disk_flag;
 use crate::theme::tokens::{
     CHROME_FONT_FAMILY, HAIRLINE_PX, RADIUS_SM_PX, SPACE_LG_PX, SPACE_MD_PX,
@@ -68,7 +70,7 @@ impl GleditAppView {
                 total,
             } = prompt;
             (
-                replacement.to_string(),
+                replacement.into_owned(),
                 format!("'? (y/n/a/q) [{current}/{total}]"),
             )
         });
@@ -109,9 +111,7 @@ impl GleditAppView {
                 .child(SharedString::from(branch))
         });
         let center = if mode == VimMode::Command {
-            input_line_element(view, InputField::CommandLine)
-                .flex_1()
-                .into_any_element()
+            self.command_line_center(view)
         } else if let Some((replacement, answers)) = substitute {
             // 削除の確認と同じく、非同期の通知より優先する。狭い幅では置換後の文字列を省略して、
             // 答えのキーと番号を残す。
@@ -156,6 +156,42 @@ impl GleditAppView {
                     .child(center),
             )
             .children(end)
+    }
+
+    /// コマンドラインの入力欄と、正規表現の検索の状態。
+    fn command_line_center(&self, view: Entity<Self>) -> AnyElement {
+        // 長い検索語を横へスクロールしても隠れないように、`[re]` は入力欄の外に置く。
+        let badge = self
+            .workspace
+            .is_regex_search_input()
+            .then(|| div().flex_none().child("[re]"));
+        // 直している検索語を隠さないように、理由は右側に表示して、長ければ省略する。
+        let error = self.workspace.search_input_error().map(|error| {
+            let key = ThemeColor::DiagnosticError;
+            let color = status_text(
+                &self.theme,
+                &self.workspace.config().theme,
+                key,
+                self.theme.color(key),
+                STATUS_SURFACES,
+            );
+            div()
+                .min_w_0()
+                .max_w(relative(0.6))
+                .truncate()
+                .text_color(color)
+                .child(error)
+        });
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(SPACE_LG_PX))
+            .children(badge)
+            .child(input_line_element(view, InputField::CommandLine).flex_1())
+            .children(error)
+            .into_any_element()
     }
 
     fn mode_pill(&self, label: &'static str, background: Rgba, window_active: bool) -> Div {

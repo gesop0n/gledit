@@ -62,7 +62,8 @@ pub enum DiagnosticUnderline {
 /// 背景を塗る範囲。[`BackgroundKind::DiffLine`] と [`BackgroundKind::CurrentLine`] は行全体に塗る。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackgroundHighlight {
-    /// [`DisplayLine::text`] 内のバイト範囲。空の行や改行だけを含む場合は空になる。
+    /// [`DisplayLine::text`] 内のバイト範囲。空の行や改行だけを含む場合と、検索の空の一致では
+    /// 空になる。空の範囲も、位置が分かるように1セル分を塗る。
     pub range: Range<usize>,
     pub kind: BackgroundKind,
 }

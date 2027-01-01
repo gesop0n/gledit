@@ -15,8 +15,9 @@ use super::search_tests::{active, cursor, matches};
 use super::{Focus, PaneFocus, SubstitutePrompt, Workspace};
 use crate::substitute::SUBSTITUTE_MATCH_LIMIT;
 use crate::{
-    BackgroundKind, ByteOffset, JsonRpcMessage, KeyCode, KeyEvent, KeyModifiers, TextStyleKind,
-    TokenKind, ViewId, VimMode, VimOutcome, WorkspaceEffect,
+    BackgroundKind, ByteOffset, JsonRpcMessage, KeyCode, KeyEvent, KeyModifiers, REGEX_LINE_LIMIT,
+    SUBSTITUTE_EXPANSION_LIMIT, TextStyleKind, TokenKind, ViewId, VimMode, VimOutcome,
+    WorkspaceEffect,
 };
 
 const EDITOR: Focus = Focus::Pane(PaneFocus::Editor);
@@ -300,7 +301,7 @@ fn confirming_shows_the_candidate_and_takes_only_the_answer_keys() {
 
     let prompt = |current| {
         Some(SubstitutePrompt {
-            replacement: "xy",
+            replacement: "xy".into(),
             current,
             total: 3,
         })
@@ -1009,4 +1010,242 @@ fn erasing_the_selected_range_leaves_an_ordinary_ex_command() {
 
     press(&mut ws, &format!("V:{ERASE_RANGE}w\n"));
     assert_eq!(fs::read_to_string(&path).unwrap(), "new\nnew");
+}
+
+#[test]
+fn the_r_flag_replaces_regex_matches_with_their_captures_and_one_undo_restores_them() {
+    for (before, command, after) in [
+        // `r` がなければ、記号もそのまま照合する。
+        ("a.b aXb", ":s/a.b/x/g\n", "x aXb"),
+        ("a.b aXb", ":s/a.b/x/gr\n", "x x"),
+        ("a=1 b=2", r":%s/(\w+)=(\d+)/$2:$1/gr", "1:a 2:b"),
+        ("姓=山田", r":s/(\S+)=(\S+)/$2=$1/r", "山田=姓"),
+        // 定義されていない番号と名前は空になり、それ以外の `$` は残る。
+        (
+            "key: value",
+            r":s/(?P<k>\w+): (\w+)/${2}=${k} $0 $$ $9${none}$x ${/r",
+            "value=key key: value $ $x ${",
+        ),
+        // 番号の直後の英字は、名前の一部にしない。
+        ("ab", r":s/(a)(b)/$2x$1y/r", "bxay"),
+        ("Foo foo", ":s/foo/x/gr\n", "x x"),
+        ("Foo foo", ":s/foo/x/grI\n", "Foo x"),
+        ("Foo foo", ":s/Foo/x/gr\n", "x foo"),
+        ("Foo foo", ":s/Foo/x/gri\n", "x x"),
+        ("a\\b a b", r":s/a\\b/x/gr", "x a b"),
+        ("a/b", r":s/a\/b/c\/d/r", "c/d"),
+        ("a|b ab", r":s|a\|b|x|gr", "x ab"),
+        ("a<b", r":s<a\<b<x<r", "x"),
+    ] {
+        let mut ws = session(before);
+        let command = format!("{}\n", command.trim_end_matches('\n'));
+
+        press(&mut ws, &command);
+
+        assert_eq!(text(&ws), after, "{command:?}");
+        press(&mut ws, "u");
+        assert_eq!(text(&ws), before, "{command:?}");
+        assert!(!ws.document().is_dirty(), "{command:?}");
+    }
+}
+
+#[test]
+fn zero_width_matches_are_replaced_once_at_each_position() {
+    for (before, command, after, message) in [
+        (
+            "a\n\n日",
+            ":%s/^/> /r\n",
+            "> a\n> \n> 日",
+            "3 substitutions on 3 lines",
+        ),
+        (
+            "a\r\n\r\n日\n",
+            ":%s/$/;/r\n",
+            "a;\r\n;\r\n日;\n",
+            "3 substitutions on 3 lines",
+        ),
+        (
+            "日本",
+            ":s/x*/-/gr\n",
+            "-日-本-",
+            "3 substitutions on 1 line",
+        ),
+        (
+            "baaac",
+            ":s/a*/-/gr\n",
+            "-b-c-",
+            "3 substitutions on 1 line",
+        ),
+        ("é a", r":s/\b/|/gr", "|é| |a|", "4 substitutions on 1 line"),
+    ] {
+        let mut ws = session(before);
+        let command = format!("{}\n", command.trim_end_matches('\n'));
+
+        press(&mut ws, &command);
+
+        assert_eq!(text(&ws), after, "{command:?}");
+        assert_eq!(status(&ws), message, "{command:?}");
+        press(&mut ws, "u");
+        assert_eq!(text(&ws), before, "{command:?}");
+    }
+}
+
+#[test]
+fn confirming_a_regex_substitution_previews_the_expansion_of_each_match() {
+    let mut ws = session("a=1, b=2, c=3");
+    press(&mut ws, ":s/(\\w)=(\\d)/$2$1/gcr\n");
+
+    let prompt = |replacement: &'static str, current| {
+        Some(SubstitutePrompt {
+            replacement: replacement.into(),
+            current,
+            total: 3,
+        })
+    };
+    assert_eq!(ws.substitute_prompt(), prompt("1a", 1));
+    assert_eq!(active(&ws), [(0, 0..3)]);
+    press(&mut ws, "y");
+    assert_eq!(ws.substitute_prompt(), prompt("2b", 2));
+    press(&mut ws, "n");
+    assert_eq!(ws.substitute_prompt(), prompt("3c", 3));
+    press(&mut ws, "y");
+
+    assert_eq!(text(&ws), "1a, b=2, 3c");
+    press(&mut ws, "u");
+    assert_eq!(text(&ws), "a=1, b=2, c=3");
+}
+
+#[test]
+fn confirming_an_empty_match_still_marks_where_it_is() {
+    let mut ws = session("ab\ncd");
+    press(&mut ws, ":%s/^/> /cr\n");
+    assert_eq!(active(&ws), [(0, 0..0)]);
+    assert_eq!(matches(&ws), [(1, 0..0)]);
+    press(&mut ws, "q");
+
+    press(&mut ws, ":%s/$/;/cr\n");
+    assert_eq!(active(&ws), [(0, 2..2)]);
+    assert_eq!(matches(&ws), [(1, 2..2)]);
+    press(&mut ws, "y");
+    assert_eq!(active(&ws), [(1, 2..2)]);
+    press(&mut ws, "a");
+
+    assert_eq!(text(&ws), "ab;\ncd;");
+}
+
+#[test]
+fn a_regex_substitution_that_cannot_run_safely_changes_nothing() {
+    let long_line = "a".repeat(REGEX_LINE_LIMIT + 1);
+    let captured = "a".repeat(200_000);
+    let amplified = "$0".repeat(100);
+    for (content, command, message) in [
+        (
+            "(a)".to_string(),
+            ":s/(a/x/r\n".to_string(),
+            "Invalid regex: unclosed group".to_string(),
+        ),
+        (
+            "aa".to_string(),
+            ":s/(a)\\1/x/r\n".to_string(),
+            "Invalid regex: backreferences are not supported".to_string(),
+        ),
+        (
+            format!("a\n{long_line}"),
+            ":%s/a/b/r\n".to_string(),
+            format!("Line 2 is too long for regex search (limit: {REGEX_LINE_LIMIT} bytes)"),
+        ),
+        // 1件の展開が上限を超える場合。
+        (
+            captured,
+            format!(":s/a+/{amplified}/r\n"),
+            format!(
+                "Replacement is too large (limit: {SUBSTITUTE_EXPANSION_LIMIT} bytes); \
+                 substitution aborted"
+            ),
+        ),
+        // 一致ごとには小さくても、合計が上限を超える場合。
+        (
+            "a".repeat(SUBSTITUTE_EXPANSION_LIMIT / 200 + 1),
+            format!(":s/a/{}/gcr\n", "x".repeat(200)),
+            format!(
+                "Replacement is too large (limit: {SUBSTITUTE_EXPANSION_LIMIT} bytes); \
+                 substitution aborted"
+            ),
+        ),
+    ] {
+        let mut ws = session(&content);
+
+        press(&mut ws, &command);
+
+        assert_eq!(status(&ws), message);
+        assert!(text(&ws) == content, "{message}");
+        assert_not_confirming(&ws);
+        assert_nothing_to_undo(&mut ws);
+    }
+}
+
+#[test]
+fn a_fixed_string_substitution_is_not_limited_by_the_size_of_the_inserted_text() {
+    let count = SUBSTITUTE_EXPANSION_LIMIT / 200 + 1;
+    let mut ws = session(&"a".repeat(count));
+
+    press(&mut ws, &format!(":s/a/{}/g\n", "x".repeat(200)));
+
+    assert_eq!(status(&ws), format!("{count} substitutions on 1 line"));
+    assert_eq!(ws.document().buffer().byte_len().0, count * 200);
+}
+
+#[test]
+fn a_long_expansion_is_shortened_in_the_prompt_but_replaced_in_full() {
+    let mut ws = session(&"あ".repeat(300));
+
+    press(&mut ws, ":s/あ+/$0$0/cr\n");
+
+    let prompt = ws.substitute_prompt().map(|prompt| prompt.replacement);
+    assert_eq!(
+        prompt.as_deref(),
+        Some(format!("{}…", "あ".repeat(200)).as_str())
+    );
+    press(&mut ws, "y");
+    assert!(text(&ws) == "あ".repeat(600));
+}
+
+#[test]
+fn an_empty_document_has_one_empty_line_to_substitute() {
+    for command in [
+        ":s/^/hello/r\n",
+        ":%s/$/hello/r\n",
+        ":1s/^$/hello/r\n",
+        ":$s/x*/hello/gr\n",
+    ] {
+        let mut ws = session("");
+
+        press(&mut ws, command);
+
+        assert_eq!(text(&ws), "hello", "{command:?}");
+        assert_eq!(status(&ws), "1 substitution on 1 line", "{command:?}");
+        press(&mut ws, "u");
+        assert_eq!(text(&ws), "", "{command:?}");
+    }
+}
+
+#[test]
+fn the_empty_line_after_the_final_newline_is_replaced_only_when_the_range_names_it_alone() {
+    for (keys, after) in [
+        (":%s/^/> /r\n", "> a\n"),
+        (":1,$s/^/> /r\n", "> a\n"),
+        (":1,2s/^/> /r\n", "> a\n"),
+        (":%s/$/;/r\n", "a;\n"),
+        (":2s/^/> /r\n", "a\n> "),
+        (":$s/$/;/r\n", "a\n;"),
+        ("G:s/^/> /r\n", "a\n> "),
+        ("GV:s/^/> /r\n", "a\n> "),
+        ("ggVG:s/^/> /r\n", "> a\n"),
+    ] {
+        let mut ws = session("a\n");
+
+        press(&mut ws, keys);
+
+        assert_eq!(text(&ws), after, "{keys:?}");
+    }
 }

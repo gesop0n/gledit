@@ -20,6 +20,8 @@ pub const ROW_SURFACES: &[Surface] = &[
 ];
 /// Gitビューの見出し帯の背景。
 pub const HEADER_SURFACES: &[Surface] = &[&[ThemeColor::PopupHeaderBackground]];
+/// ステータスバーの背景。
+pub const STATUS_SURFACES: &[Surface] = &[&[ThemeColor::StatusBackground]];
 
 /// `key` の状態を表す文字の色。利用者が `[theme.colors]` で `key` を指定した場合は `color` のまま
 /// にする。指定がなければ、`surfaces` のどれに置いても4.5:1以上になるまで、黒か白に寄せる。
@@ -107,6 +109,7 @@ mod tests {
                 (ThemeColor::DiagnosticError, ROW_SURFACES),
                 (ThemeColor::DiffAdded, HEADER_SURFACES),
                 (ThemeColor::DiffDeleted, HEADER_SURFACES),
+                (ThemeColor::DiagnosticError, STATUS_SURFACES),
             ] {
                 let shown = status_text(&theme, &config, key, theme.color(key), surfaces);
 
