@@ -298,6 +298,7 @@ mod tests {
     use gledit_core::{KeyEvent, VimOutcome, Workspace};
 
     use super::fit_framed;
+    use crate::command_env::CommandEnv;
 
     struct TempDir(PathBuf);
 
@@ -344,7 +345,10 @@ mod tests {
             if effects.is_empty() {
                 break;
             }
-            for event in effects.into_iter().filter_map(crate::run_effect) {
+            for event in effects
+                .into_iter()
+                .filter_map(|effect| crate::run_effect(effect, &CommandEnv::inherit()))
+            {
                 ws.handle_event(event);
             }
         }

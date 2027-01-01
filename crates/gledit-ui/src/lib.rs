@@ -1,6 +1,8 @@
 #[cfg(target_os = "macos")]
 mod bundle;
 mod canvas;
+mod command_env;
+mod command_queue;
 mod config_file;
 #[cfg(feature = "e2e")]
 pub mod e2e;
@@ -22,7 +24,7 @@ use std::time::Duration;
 
 use gledit_core::{
     CommandLineKind, CursorStyle, DEFAULT_FONT_FAMILY, DiagnosticCounts, KeyCode, KeyEvent,
-    KeyModifiers, LaunchTarget, LspEvent, Overlay, PaneId, ProjectScope, RequestId,
+    KeyModifiers, LaunchTarget, LspCommand, LspEvent, Overlay, PaneId, ProjectScope, RequestId,
     SearchDirection, TabSummary, TaskSlot, TextStyleKind, ThemeColor, ThemeConfig, VimMode,
     VimOutcome, Workspace, WorkspaceEffect, WorkspaceEvent, formatter_input, parse_launch_args,
 };
@@ -36,6 +38,8 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::canvas::EditorCanvasElement;
+use crate::command_env::{CommandEnv, CommandEnvSource, ShellGuard};
+use crate::command_queue::{CommandQueue, runs_command};
 use crate::git_view::{GitViewElement, GitViewLayout};
 use crate::layout::{
     Capacity, DEFAULT_CAPACITY, EditorLayout, INPUT_CURSOR_WIDTH, InputLine, input_scroll,
@@ -83,6 +87,7 @@ struct GleditAppView {
     tasks: HashMap<TaskSlot, (RequestId, Task<()>)>,
     /// 言語サーバーを起動しない場合は `None`。
     lsp: Option<LspConnection>,
+    external: ExternalCommands,
     /// 終了を要求し、言語サーバーの停止を待っている。
     closing: bool,
     _quit_sub: Subscription,
@@ -94,6 +99,7 @@ impl GleditAppView {
     fn new(
         workspace: Workspace,
         language_servers: bool,
+        command_env: CommandEnvSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -122,12 +128,14 @@ impl GleditAppView {
         });
         // 停止を待たずに終了する場合は、残っているプロセスを強制終了する。
         let quit_sub = cx.on_app_quit(|this, _| {
+            this.external.abandon();
             if let Some(lsp) = &mut this.lsp {
                 lsp.host.kill_all();
             }
             async {}
         });
         let lsp = language_servers.then(|| LspConnection::new(window, cx));
+        let external = ExternalCommands::new(command_env, window, cx);
 
         let mut view = Self {
             focus_handle,
@@ -138,6 +146,7 @@ impl GleditAppView {
             applied_config_revision: 0,
             tasks: HashMap::new(),
             lsp,
+            external,
             closing: false,
             _quit_sub: quit_sub,
             _activation_sub: activation_sub,
@@ -195,85 +204,116 @@ impl GleditAppView {
     /// Workspaceが要求した外部処理をバックグラウンドで実行し、結果をUIスレッドで反映する
     /// （ADR-0009）。
     fn dispatch_effects(&mut self, window: &Window, cx: &mut Context<Self>) {
-        for effect in self.workspace.take_effects() {
-            let effect = match effect {
-                WorkspaceEffect::WriteClipboard(text) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    continue;
-                }
-                // 送る順を保つため、ここですぐに実行する。
-                WorkspaceEffect::Lsp(command) => {
-                    if let Some(lsp) = &mut self.lsp {
-                        lsp.host.execute(command);
-                    }
-                    continue;
-                }
-                effect => effect,
-            };
-            let request = effect.request();
-            let slot = effect.slot();
-            let delay = match effect {
-                // 一覧の選択を続けて動かす間は、通り過ぎるファイルの差分を取得しない。
-                WorkspaceEffect::FilterFiles { .. }
-                | WorkspaceEffect::SearchDocument { debounce: true, .. }
-                | WorkspaceEffect::LoadGitDiff { .. } => Some(INPUT_DEBOUNCE),
-                WorkspaceEffect::ParseSyntax { debounce: true, .. } => Some(SYNTAX_DEBOUNCE),
-                WorkspaceEffect::GrepProject { .. } => Some(GREP_DEBOUNCE),
-                WorkspaceEffect::ScheduleLspSync { .. } => Some(LSP_SYNC_DEBOUNCE),
-                WorkspaceEffect::ScheduleLspRequestTimeout { .. } => Some(LSP_REQUEST_TIMEOUT),
-                _ => None,
-            };
-            let executor = cx.background_executor().clone();
-            // 待っている間に次の要求が来ると、タスクごと破棄されて実行されない。
-            let work = cx.background_executor().spawn(async move {
-                if let Some(delay) = delay {
-                    executor.timer(delay).await;
-                }
-                run_effect(effect)
-            });
-            let task = cx.spawn_in(window, async move |this, cx| {
-                let Some(event) = work.await else {
-                    return;
-                };
-                // ウィンドウを閉じた後は反映先がないため、エラーは無視する。
-                let _ = this.update_in(cx, |this, window, cx| {
-                    if let Some((slot, request)) = slot.zip(request) {
-                        this.remove_finished_task(slot, request);
-                    }
-                    this.apply_event(event, window, cx);
-                });
-            });
-            match slot.zip(request) {
-                Some((slot, request)) => {
-                    self.tasks.insert(slot, (request, task));
-                }
-                // 保存は途中で破棄しない。
-                None => task.detach(),
+        loop {
+            let mut cancelled = false;
+            for effect in self.workspace.take_effects() {
+                cancelled |= self.dispatch_effect(effect, window, cx);
+            }
+            // 保留中のサーバーの起動を取り消すとWorkspaceの状態が変わり、新しい要求が出る。
+            if !cancelled {
+                break;
             }
         }
         // 閉じた文書の処理は、結果を反映する先がないためキャンセルする。
-        self.tasks.retain(|slot, _| match slot {
-            // ファイルの列挙は、Workspaceが立てる打ち切りフラグで停止する。
-            TaskSlot::OpenFile | TaskSlot::FileIndex => true,
-            // 文書内検索も、Workspaceが打ち切りフラグで停止する。
-            TaskSlot::DocumentSearch => true,
-            TaskSlot::FileFilter => self.workspace.overlay().is_some(),
-            TaskSlot::ProjectGrep => self.workspace.overlay() == Some(Overlay::GrepPicker),
-            // Gitビューを閉じた後の結果は、次に開いたときの表示に使う。
-            TaskSlot::GitStatus | TaskSlot::GitDiff => true,
-            TaskSlot::LoadConfig => true,
-            // 古い結果は、Workspaceが無視する。
-            TaskSlot::ReadDirectory(_) => true,
-            // 取り消した要求の知らせは、Workspaceが無視する。
-            TaskSlot::LspRequestTimeout => true,
-            TaskSlot::DocumentDiff(document)
-            | TaskSlot::LspRoot(document)
-            | TaskSlot::LspSync(document)
-            | TaskSlot::Reload(document)
-            | TaskSlot::ExternalCheck(document)
-            | TaskSlot::Format(document)
-            | TaskSlot::SyntaxParse(document) => self.workspace.is_open(*document),
+        self.tasks
+            .retain(|slot, _| slot_is_wanted(&self.workspace, slot));
+        if let ExternalCommands::Waiting { queue, .. } = &mut self.external {
+            queue.retain_slots(|slot| slot_is_wanted(&self.workspace, slot));
+        }
+    }
+
+    /// 1件の要求を実行するか保留する。保留中のサーバーの起動を取り消した場合は `true` を返す。
+    fn dispatch_effect(
+        &mut self,
+        effect: WorkspaceEffect,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match effect {
+            WorkspaceEffect::WriteClipboard(text) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            effect if runs_command(&effect) && self.external.is_waiting() => {
+                return self.defer_command(effect);
+            }
+            // 送る順を保つため、ここですぐに実行する。
+            WorkspaceEffect::Lsp(command) => self.execute_lsp(command),
+            effect => self.spawn_effect(effect, window, cx),
+        }
+        false
+    }
+
+    /// 起動環境が決まるまで `effect` を保留する。保留中のサーバーの起動を取り消した場合は、
+    /// 終了をWorkspaceへ反映して `true` を返す。
+    fn defer_command(&mut self, effect: WorkspaceEffect) -> bool {
+        let ExternalCommands::Waiting { queue, .. } = &mut self.external else {
+            return false;
+        };
+        let Some(exited) = queue.push(effect) else {
+            return false;
+        };
+        self.workspace.handle_event(WorkspaceEvent::Lsp(exited));
+        true
+    }
+
+    /// 起動環境が決まったので、保留した要求を発行した順に実行する。
+    fn start_queued_commands(&mut self, env: CommandEnv, window: &Window, cx: &mut Context<Self>) {
+        let waiting = std::mem::replace(&mut self.external, ExternalCommands::Ready(env));
+        if let ExternalCommands::Waiting { queue, .. } = waiting {
+            for effect in queue.into_effects() {
+                self.dispatch_effect(effect, window, cx);
+            }
+        }
+    }
+
+    fn execute_lsp(&mut self, command: LspCommand) {
+        if let Some(lsp) = &mut self.lsp {
+            lsp.host.execute(command, &self.external.env());
+        }
+    }
+
+    fn spawn_effect(&mut self, effect: WorkspaceEffect, window: &Window, cx: &mut Context<Self>) {
+        let request = effect.request();
+        let slot = effect.slot();
+        let delay = match effect {
+            // 一覧の選択を続けて動かす間は、通り過ぎるファイルの差分を取得しない。
+            WorkspaceEffect::FilterFiles { .. }
+            | WorkspaceEffect::SearchDocument { debounce: true, .. }
+            | WorkspaceEffect::LoadGitDiff { .. } => Some(INPUT_DEBOUNCE),
+            WorkspaceEffect::ParseSyntax { debounce: true, .. } => Some(SYNTAX_DEBOUNCE),
+            WorkspaceEffect::GrepProject { .. } => Some(GREP_DEBOUNCE),
+            WorkspaceEffect::ScheduleLspSync { .. } => Some(LSP_SYNC_DEBOUNCE),
+            WorkspaceEffect::ScheduleLspRequestTimeout { .. } => Some(LSP_REQUEST_TIMEOUT),
+            _ => None,
+        };
+        let env = self.external.env();
+        let executor = cx.background_executor().clone();
+        // 待っている間に次の要求が来ると、タスクごと破棄されて実行されない。
+        let work = cx.background_executor().spawn(async move {
+            if let Some(delay) = delay {
+                executor.timer(delay).await;
+            }
+            run_effect(effect, &env)
         });
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let Some(event) = work.await else {
+                return;
+            };
+            // ウィンドウを閉じた後は反映先がないため、エラーは無視する。
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Some((slot, request)) = slot.zip(request) {
+                    this.remove_finished_task(slot, request);
+                }
+                this.apply_event(event, window, cx);
+            });
+        });
+        match slot.zip(request) {
+            Some((slot, request)) => {
+                self.tasks.insert(slot, (request, task));
+            }
+            // 保存は途中で破棄しない。
+            None => task.detach(),
+        }
     }
 
     /// 言語サーバーからのイベントを反映する。
@@ -333,13 +373,17 @@ impl GleditAppView {
     /// 言語サーバーへ終了を指示する。停止を待つ必要があれば `true` を返し、停止を終えるか
     /// [`QUIT_TIMEOUT`] が過ぎるとアプリを終了する。UIスレッドは止めない。
     fn defer_quit(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(lsp) = &mut self.lsp else {
-            return false;
-        };
-        for command in self.workspace.shutdown_language_servers() {
-            lsp.host.execute(command);
+        if self.lsp.is_some() {
+            for command in self.workspace.shutdown_language_servers() {
+                if self.external.is_waiting() {
+                    self.defer_command(WorkspaceEffect::Lsp(command));
+                } else {
+                    self.execute_lsp(command);
+                }
+            }
         }
-        if !self.workspace.has_running_language_servers() {
+        self.external.abandon();
+        if self.lsp.is_none() || !self.workspace.has_running_language_servers() {
             return false;
         }
         self.closing = true;
@@ -1180,6 +1224,90 @@ fn fitted_path_element(
     .h(px(COMMAND_LINE_HEIGHT_PX))
 }
 
+/// 外部コマンドを起動できるか。
+enum ExternalCommands {
+    Ready(CommandEnv),
+    /// 起動環境を取得する間は、外部コマンドの要求を保留する。
+    Waiting {
+        queue: CommandQueue,
+        /// 破棄すると、環境の取得を打ち切る。
+        shell: ShellGuard,
+    },
+}
+
+impl ExternalCommands {
+    fn new(source: CommandEnvSource, window: &Window, cx: &mut Context<GleditAppView>) -> Self {
+        match source {
+            CommandEnvSource::Ready(env) => Self::Ready(env),
+            CommandEnvSource::Resolving {
+                env: resolved,
+                shell,
+            } => {
+                cx.spawn_in(window, async move |this, cx| {
+                    // 取得するスレッドが結果を送れずに終わった場合は、親の環境で実行する。
+                    let env = resolved.recv().await.unwrap_or_default();
+                    // ウィンドウを閉じた後は実行する対象がないため、エラーは無視する。
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.start_queued_commands(env, window, cx);
+                    });
+                })
+                .detach();
+                Self::Waiting {
+                    queue: CommandQueue::default(),
+                    shell,
+                }
+            }
+        }
+    }
+
+    fn is_waiting(&self) -> bool {
+        matches!(self, Self::Waiting { .. })
+    }
+
+    /// アプリが終了に向かうため、保留した要求を取り消して、環境の取得を打ち切る。
+    fn abandon(&mut self) {
+        if let Self::Waiting { queue, shell } = self {
+            queue.close();
+            shell.cancel();
+        }
+    }
+
+    /// 保留せずに実行する要求へ渡す環境。待っている間は、外部コマンドを起動しない要求だけを
+    /// 実行する。
+    fn env(&self) -> CommandEnv {
+        match self {
+            Self::Ready(env) => env.clone(),
+            Self::Waiting { .. } => CommandEnv::inherit(),
+        }
+    }
+}
+
+/// `slot` の処理の結果を反映する先があるか。
+fn slot_is_wanted(workspace: &Workspace, slot: &TaskSlot) -> bool {
+    match slot {
+        // ファイルの列挙は、Workspaceが立てる打ち切りフラグで停止する。
+        TaskSlot::OpenFile | TaskSlot::FileIndex => true,
+        // 文書内検索も、Workspaceが打ち切りフラグで停止する。
+        TaskSlot::DocumentSearch => true,
+        TaskSlot::FileFilter => workspace.overlay().is_some(),
+        TaskSlot::ProjectGrep => workspace.overlay() == Some(Overlay::GrepPicker),
+        // Gitビューを閉じた後の結果は、次に開いたときの表示に使う。
+        TaskSlot::GitStatus | TaskSlot::GitDiff => true,
+        TaskSlot::LoadConfig => true,
+        // 古い結果は、Workspaceが無視する。
+        TaskSlot::ReadDirectory(_) => true,
+        // 取り消した要求の知らせは、Workspaceが無視する。
+        TaskSlot::LspRequestTimeout => true,
+        TaskSlot::DocumentDiff(document)
+        | TaskSlot::LspRoot(document)
+        | TaskSlot::LspSync(document)
+        | TaskSlot::Reload(document)
+        | TaskSlot::ExternalCheck(document)
+        | TaskSlot::Format(document)
+        | TaskSlot::SyntaxParse(document) => workspace.is_open(*document),
+    }
+}
+
 /// 言語サーバーのプロセスと、そのイベントの受け取り。
 struct LspConnection {
     host: LspHost,
@@ -1270,7 +1398,7 @@ fn installed_font_family(window: &Window, family: &str) -> Option<String> {
 /// 外部処理を実行する。子プロセスを起動する整形と `git`、設定ファイルの読み込み、LSP
 /// プロジェクトルートの解決はここで、それ以外はコアが実行する。言語サーバーは常駐するため、
 /// [`LspHost`] が実行する。
-fn run_effect(effect: WorkspaceEffect) -> Option<WorkspaceEvent> {
+fn run_effect(effect: WorkspaceEffect, env: &CommandEnv) -> Option<WorkspaceEvent> {
     match effect {
         WorkspaceEffect::FormatDocument {
             request,
@@ -1282,7 +1410,7 @@ fn run_effect(effect: WorkspaceEffect) -> Option<WorkspaceEvent> {
             request,
             document,
             revision,
-            result: formatter::run(&spec, &formatter_input(&snapshot)),
+            result: formatter::run(env, &spec, &formatter_input(&snapshot)),
         }),
         WorkspaceEffect::LoadGitStatus {
             request,
@@ -1290,7 +1418,7 @@ fn run_effect(effect: WorkspaceEffect) -> Option<WorkspaceEvent> {
             fallback,
         } => Some(WorkspaceEvent::GitStatusLoaded {
             request,
-            result: git::load_status(&root, fallback.as_deref()),
+            result: git::load_status(env, &root, fallback.as_deref()),
         }),
         WorkspaceEffect::LoadGitDiff {
             request,
@@ -1299,7 +1427,7 @@ fn run_effect(effect: WorkspaceEffect) -> Option<WorkspaceEvent> {
             kind,
         } => Some(WorkspaceEvent::GitDiffLoaded {
             request,
-            result: git::load_diff(&root, &path, &kind),
+            result: git::load_diff(env, &root, &path, &kind),
         }),
         WorkspaceEffect::LoadDocumentDiff {
             request,
@@ -1309,7 +1437,7 @@ fn run_effect(effect: WorkspaceEffect) -> Option<WorkspaceEvent> {
         } => Some(WorkspaceEvent::DocumentDiffLoaded {
             request,
             document,
-            result: git::load_line_marks(&root, &path),
+            result: git::load_line_marks(env, &root, &path),
             path,
         }),
         WorkspaceEffect::LoadConfig { request, path } => Some(WorkspaceEvent::ConfigLoaded {
@@ -1445,6 +1573,8 @@ pub fn run() {
     #[cfg(target_os = "macos")]
     bundle::relaunch_from_bundle();
 
+    // ウィンドウの表示を待たせないように、ログインシェルの環境の取得は並行して進める。
+    let command_env = command_env::prepare();
     let mut workspace = initial_workspace_from_cli();
     // 起動後の描画やキー処理でファイルシステムを参照しないように、ここで取得する。
     if let Ok(directory) = std::env::current_dir() {
@@ -1476,7 +1606,9 @@ pub fn run() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| GleditAppView::new(workspace, true, window, cx)),
+            move |window, cx| {
+                cx.new(|cx| GleditAppView::new(workspace, true, command_env, window, cx))
+            },
         );
         cx.spawn(async move |cx| match open_task.await {
             Ok(window) => open_received_urls(urls, window, cx).await,

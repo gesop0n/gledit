@@ -85,13 +85,15 @@ impl Client {
             }
             for effect in effects {
                 match effect {
-                    WorkspaceEffect::Lsp(command) => self.host.execute(command),
+                    WorkspaceEffect::Lsp(command) => {
+                        self.host.execute(command, &CommandEnv::inherit())
+                    }
                     // 変更の送信は待たずに実行する。待ち時間はe2eで通す。
                     effect @ (WorkspaceEffect::LoadFile { .. }
                     | WorkspaceEffect::SaveFile { .. }
                     | WorkspaceEffect::ResolveLspRoot { .. }
                     | WorkspaceEffect::ScheduleLspSync { .. }) => {
-                        if let Some(event) = crate::run_effect(effect) {
+                        if let Some(event) = crate::run_effect(effect, &CommandEnv::inherit()) {
                             self.ws.handle_event(event);
                         }
                     }
@@ -319,7 +321,7 @@ fn quitting_sends_exit_after_the_shutdown_response() {
     client.run_until(|ws, _| ws.status_message() == Some("sh: mock warning"));
 
     for command in client.ws.shutdown_language_servers() {
-        client.host.execute(command);
+        client.host.execute(command, &CommandEnv::inherit());
     }
     client.run_until(|ws, _| !ws.has_running_language_servers());
 
@@ -336,13 +338,16 @@ fn start_script(
     (server, generation): (LspServerId, ServerGeneration),
     script: &str,
 ) {
-    host.execute(LspCommand::StartServer {
-        server,
-        generation,
-        program: "sh".to_string(),
-        args: vec!["-c".to_string(), script.to_string()],
-        root: root.to_path_buf(),
-    });
+    host.execute(
+        LspCommand::StartServer {
+            server,
+            generation,
+            program: "sh".to_string(),
+            args: vec!["-c".to_string(), script.to_string()],
+            root: root.to_path_buf(),
+        },
+        &CommandEnv::inherit(),
+    );
     assert!(matches!(next(events), LspEvent::Started { .. }));
 }
 
@@ -352,14 +357,17 @@ fn start_hung_server(host: &mut LspHost, events: &Receiver<LspEvent>, root: &Pat
 }
 
 fn send(host: &mut LspHost, (server, generation): (LspServerId, ServerGeneration), method: &str) {
-    host.execute(LspCommand::SendMessage {
-        server,
-        generation,
-        message: JsonRpcMessage::Notification {
-            method: method.to_string(),
-            params: None,
+    host.execute(
+        LspCommand::SendMessage {
+            server,
+            generation,
+            message: JsonRpcMessage::Notification {
+                method: method.to_string(),
+                params: None,
+            },
         },
-    });
+        &CommandEnv::inherit(),
+    );
 }
 
 #[test]
@@ -369,10 +377,13 @@ fn a_server_that_ignores_stop_is_killed_after_the_grace_period() {
     host.grace = Duration::from_millis(100);
     start_hung_server(&mut host, &events, &dir.0);
 
-    host.execute(LspCommand::StopServer {
-        server: HUNG.0,
-        generation: HUNG.1,
-    });
+    host.execute(
+        LspCommand::StopServer {
+            server: HUNG.0,
+            generation: HUNG.1,
+        },
+        &CommandEnv::inherit(),
+    );
 
     // シグナルで終了するため、終了コードはない。
     assert!(matches!(next(&events), LspEvent::Exited { code: None, .. }));
@@ -411,10 +422,13 @@ fn a_broken_pipe_shortens_the_wait_for_a_server_that_was_told_to_stop() {
     let script = "sleep 0.3; exec >&-; exec sleep 60";
     start_script(&mut host, &events, &dir.0, HUNG, script);
 
-    host.execute(LspCommand::StopServer {
-        server: HUNG.0,
-        generation: HUNG.1,
-    });
+    host.execute(
+        LspCommand::StopServer {
+            server: HUNG.0,
+            generation: HUNG.1,
+        },
+        &CommandEnv::inherit(),
+    );
 
     assert!(matches!(next(&events), LspEvent::Exited { code: None, .. }));
 }
@@ -498,7 +512,7 @@ fn started_roots(ws: &mut Workspace, path: &Path) -> Vec<PathBuf> {
                 WorkspaceEffect::Lsp(LspCommand::StartServer { root, .. }) => roots.push(root),
                 effect @ (WorkspaceEffect::LoadFile { .. }
                 | WorkspaceEffect::ResolveLspRoot { .. }) => {
-                    if let Some(event) = crate::run_effect(effect) {
+                    if let Some(event) = crate::run_effect(effect, &CommandEnv::inherit()) {
                         ws.handle_event(event);
                     }
                 }

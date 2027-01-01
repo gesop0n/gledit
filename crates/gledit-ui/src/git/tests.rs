@@ -44,7 +44,7 @@ fn repository() -> Option<TempDir> {
 }
 
 fn git(dir: &TempDir, args: &[&str]) {
-    let output = Git::new("git")
+    let output = Git::new(&CommandEnv::inherit(), "git")
         .command(&dir.0)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -80,7 +80,10 @@ fn settle(ws: &mut Workspace) {
         if effects.is_empty() {
             break;
         }
-        for event in effects.into_iter().filter_map(crate::run_effect) {
+        for event in effects
+            .into_iter()
+            .filter_map(|effect| crate::run_effect(effect, &CommandEnv::inherit()))
+        {
             ws.handle_event(event);
         }
     }
@@ -106,7 +109,7 @@ fn the_changes_of_a_repository_are_listed_and_compared_with_head() {
     git(&dir, &["mv", "old.txt", "new.txt"]);
     dir.write("sub/[new].txt", "x\ny\n");
 
-    let status = load_status(&dir.0.join("sub"), None).unwrap();
+    let status = load_status(&CommandEnv::inherit(), &dir.0.join("sub"), None).unwrap();
 
     assert_eq!(status.root, dir.0);
     let mut listed: Vec<String> = status
@@ -125,7 +128,9 @@ fn the_changes_of_a_repository_are_listed_and_compared_with_head() {
         ]
     );
 
-    let diff = |path: &str, kind: GitDiffKind| load_diff(&dir.0, Path::new(path), &kind).unwrap();
+    let diff = |path: &str, kind: GitDiffKind| {
+        load_diff(&CommandEnv::inherit(), &dir.0, Path::new(path), &kind).unwrap()
+    };
     let modified = diff("sub/a b.txt", tracked());
     assert_eq!(lines(&modified, DiffRowKind::Removed), ["5"]);
     assert_eq!(lines(&modified, DiffRowKind::Added), ["five"]);
@@ -165,7 +170,7 @@ fn the_marks_of_a_saved_file_are_computed_against_head() {
     let ignored = dir.write("ignored.txt", "x\n");
 
     let marks = |path: &Path| {
-        load_line_marks(path.parent().unwrap(), path)
+        load_line_marks(&CommandEnv::inherit(), path.parent().unwrap(), path)
             .unwrap()
             .into_iter()
             .collect::<Vec<_>>()
@@ -191,13 +196,15 @@ fn a_repository_without_commits_is_compared_with_an_empty_tree() {
     git(&dir, &["add", "-A"]);
     fs::remove_file(dir.0.join("gone.txt")).unwrap();
 
-    let diff = |path: &str| load_diff(&dir.0, Path::new(path), &tracked()).unwrap();
+    let diff = |path: &str| {
+        load_diff(&CommandEnv::inherit(), &dir.0, Path::new(path), &tracked()).unwrap()
+    };
 
     assert_eq!(lines(&diff("staged.txt"), DiffRowKind::Added), ["a"]);
     // 作業ツリーにないファイルは、インデックスの内容を表示する。
     assert_eq!(lines(&diff("gone.txt"), DiffRowKind::Added), ["g"]);
     assert_eq!(
-        load_line_marks(&dir.0, &staged).unwrap(),
+        load_line_marks(&CommandEnv::inherit(), &dir.0, &staged).unwrap(),
         BTreeMap::from([(0, DiffLineKind::Added)])
     );
 }
@@ -211,15 +218,18 @@ fn outside_a_repository_or_without_git_a_message_is_returned() {
     let file = outside.write("a.txt", "a\n");
 
     assert_eq!(
-        load_status(&outside.0, None),
+        load_status(&CommandEnv::inherit(), &outside.0, None),
         Err(format!("Not a git repository: {}", outside.0.display()))
     );
-    assert_eq!(load_line_marks(&outside.0, &file), Ok(BTreeMap::new()));
+    assert_eq!(
+        load_line_marks(&CommandEnv::inherit(), &outside.0, &file),
+        Ok(BTreeMap::new())
+    );
     // 検索ルートがリポジトリの外でも、開いている文書のディレクトリから見つける。
-    let status = load_status(&outside.0, Some(&repository.0)).unwrap();
+    let status = load_status(&CommandEnv::inherit(), &outside.0, Some(&repository.0)).unwrap();
     assert_eq!(status.root, repository.0);
     assert_eq!(
-        Git::new("gledit-missing-git").status(&outside.0, None),
+        Git::new(&CommandEnv::inherit(), "gledit-missing-git").status(&outside.0, None),
         Err("gledit-missing-git not found in PATH".to_string())
     );
 }
@@ -284,16 +294,31 @@ fn a_diff_that_is_cut_off_or_too_long_has_no_marks() {
     let untracked = dir.write("untracked.txt", &"x\n".repeat(1_000));
     let generated = dir.write("generated.txt", &"x\n".repeat(DIFF_LINE_LIMIT + 1));
     // 上限を小さくして、途中で切れた出力を作る。
+    let env = CommandEnv::inherit();
     let limited = Git {
+        env: &env,
         program: "git",
         limit: 1024,
     };
 
-    assert_eq!(load_line_marks(&dir.0, &changed).unwrap().len(), 1_000);
+    assert_eq!(
+        load_line_marks(&CommandEnv::inherit(), &dir.0, &changed)
+            .unwrap()
+            .len(),
+        1_000
+    );
     assert_eq!(limited.line_marks(&dir.0, &changed), Ok(BTreeMap::new()));
-    assert_eq!(load_line_marks(&dir.0, &untracked).unwrap().len(), 1_000);
+    assert_eq!(
+        load_line_marks(&CommandEnv::inherit(), &dir.0, &untracked)
+            .unwrap()
+            .len(),
+        1_000
+    );
     assert_eq!(limited.line_marks(&dir.0, &untracked), Ok(BTreeMap::new()));
     for path in [long, generated] {
-        assert_eq!(load_line_marks(&dir.0, &path), Ok(BTreeMap::new()));
+        assert_eq!(
+            load_line_marks(&CommandEnv::inherit(), &dir.0, &path),
+            Ok(BTreeMap::new())
+        );
     }
 }

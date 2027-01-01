@@ -22,6 +22,8 @@ use gledit_core::{
     FrameDecoder, JsonRpcMessage, LspCommand, LspEvent, LspServerId, ServerGeneration,
 };
 
+use crate::command_env::CommandEnv;
+
 /// 停止を指示してから、自分で終了するのを待つ時間。超えたプロセスは強制終了する。
 const STOP_GRACE: Duration = Duration::from_secs(2);
 /// パイプが使えなくなってから、自分で終了するのを待つ時間。終了する直前のプロセスは、先に
@@ -79,6 +81,7 @@ impl Shared {
 
 /// 監視のスレッドが起動するプロセス。
 struct Launch {
+    env: CommandEnv,
     server: LspServerId,
     generation: ServerGeneration,
     program: String,
@@ -96,8 +99,8 @@ impl LspHost {
         }
     }
 
-    /// 指示を実行する。
-    pub(crate) fn execute(&mut self, command: LspCommand) {
+    /// 指示を実行する。`env` は起動するプロセスの環境。
+    pub(crate) fn execute(&mut self, command: LspCommand, env: &CommandEnv) {
         match command {
             LspCommand::StartServer {
                 server,
@@ -107,6 +110,7 @@ impl LspHost {
                 root,
             } => {
                 let launch = Launch {
+                    env: env.clone(),
                     server,
                     generation,
                     program,
@@ -193,6 +197,7 @@ fn supervise(
     sink: EventSink,
 ) {
     let Launch {
+        env,
         server,
         generation,
         program,
@@ -200,6 +205,7 @@ fn supervise(
         root,
     } = launch;
     let mut command = Command::new(&program);
+    env.apply(&mut command);
     command
         .args(&args)
         .stdin(Stdio::piped())

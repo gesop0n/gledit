@@ -5,12 +5,16 @@ use std::process::{Command, Stdio};
 
 use gledit_core::FormatterSpec;
 
+use crate::command_env::CommandEnv;
+
 /// `input` を標準入力へ渡して `spec` を実行し、標準出力をそのまま返す。失敗した場合は、
 /// ステータスバーに表示する1行の説明を返す。終了まで呼び出し元のスレッドを止めるため、
 /// UIスレッドの外で呼ぶ。
-pub(crate) fn run(spec: &FormatterSpec, input: &str) -> Result<String, String> {
+pub(crate) fn run(env: &CommandEnv, spec: &FormatterSpec, input: &str) -> Result<String, String> {
     let program = &spec.program;
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    env.apply(&mut command);
+    let mut child = command
         .args(&spec.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -60,7 +64,10 @@ mod tests {
     fn input_larger_than_the_pipe_buffer_is_returned_without_deadlocking() {
         let input = format!("{}\n", "x".repeat(99)).repeat(20_000);
 
-        assert_eq!(run(&spec("cat", &[]), &input), Ok(input.clone()));
+        assert_eq!(
+            run(&CommandEnv::inherit(), &spec("cat", &[]), &input),
+            Ok(input.clone())
+        );
     }
 
     #[test]
@@ -68,10 +75,11 @@ mod tests {
         let missing = spec("gledit-missing-formatter", &[]);
         let failing = spec("sh", &["-c", "echo boom >&2; echo more >&2; exit 2"]);
 
+        let env = CommandEnv::inherit();
         assert_eq!(
-            run(&missing, "x"),
+            run(&env, &missing, "x"),
             Err("gledit-missing-formatter not found in PATH".to_string())
         );
-        assert_eq!(run(&failing, "x"), Err("sh: boom".to_string()));
+        assert_eq!(run(&env, &failing, "x"), Err("sh: boom".to_string()));
     }
 }

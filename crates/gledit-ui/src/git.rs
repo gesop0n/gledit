@@ -16,6 +16,8 @@ use gledit_core::{
     new_file_marks, parse_git_status, parse_unified_diff,
 };
 
+use crate::command_env::CommandEnv;
+
 /// 1回の実行を打ち切るまでの時間。ロックの待ちや遅いファイルシステムで、終わらないプロセスが
 /// 残ることを防ぐ。
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -25,22 +27,32 @@ const ERROR_LIMIT: u64 = 64 * 1024;
 
 /// `root` を含むリポジトリの変更一覧を取得する。`root` がリポジトリになければ `fallback` から
 /// 探す。
-pub(crate) fn load_status(root: &Path, fallback: Option<&Path>) -> Result<GitStatus, String> {
-    Git::new("git").status(root, fallback)
+pub(crate) fn load_status(
+    env: &CommandEnv,
+    root: &Path,
+    fallback: Option<&Path>,
+) -> Result<GitStatus, String> {
+    Git::new(env, "git").status(root, fallback)
 }
 
 /// 変更一覧の1件の差分を取得する。`root` は作業ツリーのルート、`path` はその相対パス。
-pub(crate) fn load_diff(root: &Path, path: &Path, kind: &GitDiffKind) -> Result<FileDiff, String> {
-    Git::new("git").diff(root, path, kind)
+pub(crate) fn load_diff(
+    env: &CommandEnv,
+    root: &Path,
+    path: &Path,
+    kind: &GitDiffKind,
+) -> Result<FileDiff, String> {
+    Git::new(env, "git").diff(root, path, kind)
 }
 
 /// 保存済みのファイル `path` と `HEAD` の差分の印を取得する。`directory` は `path` の親で、
 /// リポジトリになければ印はない。
 pub(crate) fn load_line_marks(
+    env: &CommandEnv,
     directory: &Path,
     path: &Path,
 ) -> Result<BTreeMap<usize, DiffLineKind>, String> {
-    Git::new("git").line_marks(directory, path)
+    Git::new(env, "git").line_marks(directory, path)
 }
 
 /// 作業ツリー内の位置。
@@ -59,14 +71,16 @@ struct Captured {
 }
 
 struct Git<'a> {
+    env: &'a CommandEnv,
     program: &'a str,
     /// 読み込む出力と未追跡ファイルの、大きさの上限。
     limit: u64,
 }
 
 impl<'a> Git<'a> {
-    fn new(program: &'a str) -> Self {
+    fn new(env: &'a CommandEnv, program: &'a str) -> Self {
         Self {
+            env,
             program,
             limit: OUTPUT_LIMIT,
         }
@@ -74,6 +88,8 @@ impl<'a> Git<'a> {
 
     fn command(&self, directory: &Path) -> Command {
         let mut command = Command::new(self.program);
+        // 後の指定が優先されるため、下の `GIT_*` の設定より先に環境を設定する。
+        self.env.apply(&mut command);
         command
             .arg("-C")
             .arg(directory)
