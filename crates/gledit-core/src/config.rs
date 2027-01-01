@@ -215,6 +215,34 @@ pub enum ThemeColor {
     Variable,
     Constant,
     Punctuation,
+    /// ポップアップの背景。
+    PopupBackground,
+    /// ポップアップの枠線。
+    PopupBorder,
+    /// ポップアップの見出し帯の背景。
+    PopupHeaderBackground,
+    /// 重要度がInformationの診断。
+    DiagnosticInfo,
+    /// 重要度がHintの診断。
+    DiagnosticHint,
+    /// ファイルツリーの階層を示す縦線。
+    IndentGuide,
+    /// 読み取り専用のスクロール位置インジケータ。
+    ScrollbarThumb,
+    /// ステータスバーの入力途中キー。
+    PendingKey,
+    /// 選択しているタブの背景。
+    TabActiveBackground,
+    /// 選択していないタブと、タブ一覧の背景。
+    TabInactiveBackground,
+    /// アクティブなペインの上端のアクセント。
+    PaneAccent,
+    /// 非アクティブなペインとウィンドウの上端のアクセント。
+    PaneAccentInactive,
+    /// 外部競合のバッジ。
+    StatusConflict,
+    /// ディスク上で削除されたファイルのバッジ。
+    StatusDeleted,
 }
 
 /// `[theme]`。

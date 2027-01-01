@@ -105,6 +105,58 @@ fn editor_and_theme_settings_are_read() {
 }
 
 #[test]
+fn ui_chrome_colors_are_read_by_their_snake_case_names() {
+    let keys = [
+        ("popup_background", ThemeColor::PopupBackground),
+        ("popup_border", ThemeColor::PopupBorder),
+        ("popup_header_background", ThemeColor::PopupHeaderBackground),
+        ("diagnostic_info", ThemeColor::DiagnosticInfo),
+        ("diagnostic_hint", ThemeColor::DiagnosticHint),
+        ("indent_guide", ThemeColor::IndentGuide),
+        ("scrollbar_thumb", ThemeColor::ScrollbarThumb),
+        ("pending_key", ThemeColor::PendingKey),
+        ("tab_active_background", ThemeColor::TabActiveBackground),
+        ("tab_inactive_background", ThemeColor::TabInactiveBackground),
+        ("pane_accent", ThemeColor::PaneAccent),
+        ("pane_accent_inactive", ThemeColor::PaneAccentInactive),
+        ("status_conflict", ThemeColor::StatusConflict),
+        ("status_deleted", ThemeColor::StatusDeleted),
+    ];
+    let lines: String = keys
+        .iter()
+        .enumerate()
+        .map(|(index, (name, _))| format!("{name} = \"#0000{index:02x}\"\n"))
+        .collect();
+
+    let colors = valid(&format!("[theme.colors]\n{lines}")).theme.colors;
+
+    assert_eq!(colors.len(), keys.len());
+    for ((name, color), value) in keys.into_iter().zip((0x0000_00ff..).step_by(0x100)) {
+        assert_eq!(colors.get(&color), Some(&value), "{name}");
+    }
+}
+
+#[test]
+fn an_invalid_ui_chrome_color_is_left_unset_so_it_can_fall_back() {
+    let (config, warnings) = loaded(
+        r##"
+        [theme.colors]
+        popup_background = "red"
+        popup_border = "#010203"
+        "##,
+    );
+
+    assert_eq!(
+        warnings,
+        [r##"theme.colors.popup_background must be "#RRGGBB" or "#RRGGBBAA""##]
+    );
+    assert_eq!(
+        config.theme.colors.into_iter().collect::<Vec<_>>(),
+        [(ThemeColor::PopupBorder, 0x010203ff)]
+    );
+}
+
+#[test]
 fn a_larger_font_widens_the_line_height_unless_it_is_specified() {
     let line_height = |input| valid(input).editor.line_height;
 

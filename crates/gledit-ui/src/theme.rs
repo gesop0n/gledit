@@ -1,4 +1,4 @@
-//! 配色と、コアの描画データの種類から色への対応（ADR-0012、ADR-0018）。
+//! 配色と寸法、コアの描画データの種類から色への対応（ADR-0012、ADR-0018、ADR-0040）。
 
 use std::collections::BTreeMap;
 
@@ -7,6 +7,27 @@ use gledit_core::{
     PaneFocus, TextStyleKind, ThemeColor, ThemeConfig, ThemePreset, TokenKind, VimMode,
 };
 use gpui::{Rgba, rgba};
+
+/// クロームとポップアップの寸法と書体（ADR-0040）。寸法は論理ピクセル。
+///
+/// 本文とコードの書体は、設定の `editor.font_family`（モノスペース）を使う。
+#[expect(dead_code, reason = "各UIモジュールが参照するまで、未使用の定数がある")]
+pub mod tokens {
+    pub const SPACE_SM_PX: f32 = 4.0;
+    pub const SPACE_MD_PX: f32 = 8.0;
+    pub const SPACE_LG_PX: f32 = 12.0;
+
+    pub const RADIUS_SM_PX: f32 = 4.0;
+    pub const RADIUS_MD_PX: f32 = 6.0;
+    pub const RADIUS_LG_PX: f32 = 8.0;
+
+    pub const HAIRLINE_PX: f32 = 1.0;
+    pub const ACCENT_WIDTH_PX: f32 = 2.0;
+    pub const SCROLL_THUMB_WIDTH_PX: f32 = 3.0;
+
+    /// タブや見出しなどのクロームの書体。gpuiがOSのシステムサンセリフへ解決する名前。
+    pub const CHROME_FONT_FAMILY: &str = ".SystemUIFont";
+}
 
 /// Catppuccinのパレット。値は `0xRRGGBB`。
 struct Palette {
@@ -17,6 +38,7 @@ struct Palette {
     surface1: u32,
     overlay0: u32,
     overlay2: u32,
+    subtext1: u32,
     text: u32,
     rosewater: u32,
     mauve: u32,
@@ -27,6 +49,12 @@ struct Palette {
     teal: u32,
     sky: u32,
     blue: u32,
+    // Latteのsky・teal・peach・redは、明るい背景の上の文字がWCAG AAの4.5:1に届かない場合が
+    // あるため、新しいUIの文字に使う色はパレットの色と分けて持つ。
+    info: u32,
+    hint: u32,
+    conflict: u32,
+    deleted: u32,
 }
 
 const MOCHA: Palette = Palette {
@@ -37,6 +65,7 @@ const MOCHA: Palette = Palette {
     surface1: 0x45475a,
     overlay0: 0x6c7086,
     overlay2: 0x9399b2,
+    subtext1: 0xbac2de,
     text: 0xcdd6f4,
     rosewater: 0xf5e0dc,
     mauve: 0xcba6f7,
@@ -47,6 +76,10 @@ const MOCHA: Palette = Palette {
     teal: 0x94e2d5,
     sky: 0x89dceb,
     blue: 0x89b4fa,
+    info: 0x89dceb,
+    hint: 0x94e2d5,
+    conflict: 0xfab387,
+    deleted: 0xf38ba8,
 };
 
 const LATTE: Palette = Palette {
@@ -57,6 +90,7 @@ const LATTE: Palette = Palette {
     surface1: 0xbcc0cc,
     overlay0: 0x9ca0b0,
     overlay2: 0x7c7f93,
+    subtext1: 0x5c5f77,
     text: 0x4c4f69,
     rosewater: 0xdc8a78,
     mauve: 0x8839ef,
@@ -67,6 +101,10 @@ const LATTE: Palette = Palette {
     teal: 0x179299,
     sky: 0x04a5e5,
     blue: 0x1e66f5,
+    info: 0x035f85,
+    hint: 0x0d645b,
+    conflict: 0xa84100,
+    deleted: 0xc00d34,
 };
 
 /// プリセットの色。値は `0xRRGGBBAA`。
@@ -74,14 +112,22 @@ fn preset_color(palette: &Palette, color: ThemeColor) -> u32 {
     let with_alpha = |rgb: u32, alpha: u32| (rgb << 8) | alpha;
     let opaque = |rgb| with_alpha(rgb, 0xff);
     match color {
-        ThemeColor::Background => opaque(palette.base),
-        ThemeColor::GutterBackground | ThemeColor::PanelBackground => opaque(palette.mantle),
+        ThemeColor::Background | ThemeColor::TabActiveBackground => opaque(palette.base),
+        ThemeColor::GutterBackground
+        | ThemeColor::PanelBackground
+        | ThemeColor::PopupBackground => opaque(palette.mantle),
         ThemeColor::GutterForeground => opaque(palette.overlay0),
         ThemeColor::Text | ThemeColor::ActiveLineNumber | ThemeColor::Variable => {
             opaque(palette.text)
         }
-        ThemeColor::StatusBackground | ThemeColor::ModeForeground => opaque(palette.crust),
-        ThemeColor::PanelBorder => opaque(palette.surface1),
+        ThemeColor::StatusBackground
+        | ThemeColor::ModeForeground
+        | ThemeColor::PopupHeaderBackground
+        | ThemeColor::TabInactiveBackground => opaque(palette.crust),
+        ThemeColor::PanelBorder
+        | ThemeColor::PopupBorder
+        | ThemeColor::IndentGuide
+        | ThemeColor::PaneAccentInactive => opaque(palette.surface1),
         ThemeColor::SelectedRow => opaque(palette.surface0),
         ThemeColor::InactiveSelectedRow | ThemeColor::CurrentLine => {
             with_alpha(palette.surface0, 0x80)
@@ -119,15 +165,45 @@ fn preset_color(palette: &Palette, color: ThemeColor) -> u32 {
         ThemeColor::GitRenamed | ThemeColor::ModeVisual | ThemeColor::Keyword => {
             opaque(palette.mauve)
         }
-        ThemeColor::GitModified | ThemeColor::ModeNormal | ThemeColor::Function => {
-            opaque(palette.blue)
-        }
+        ThemeColor::GitModified
+        | ThemeColor::ModeNormal
+        | ThemeColor::Function
+        | ThemeColor::PaneAccent => opaque(palette.blue),
         ThemeColor::PaneDiffView => opaque(palette.teal),
         ThemeColor::Type => opaque(palette.yellow),
         ThemeColor::String => opaque(palette.green),
         ThemeColor::Comment | ThemeColor::Punctuation => opaque(palette.overlay2),
         ThemeColor::Operator => opaque(palette.sky),
+        // 本文の右端に重ねて描くため、下の文字が分かるように透過させる。
+        ThemeColor::ScrollbarThumb => with_alpha(palette.overlay2, 0x99),
+        ThemeColor::PendingKey => opaque(palette.subtext1),
+        ThemeColor::DiagnosticInfo => opaque(palette.info),
+        ThemeColor::DiagnosticHint => opaque(palette.hint),
+        ThemeColor::StatusConflict => opaque(palette.conflict),
+        ThemeColor::StatusDeleted => opaque(palette.deleted),
     }
+}
+
+/// `color` の指定がない場合に、代わりに指定を使う色（ADR-0040）。一部の色だけを上書きした
+/// 設定でも、関係する色がそろう。
+fn related_color(color: ThemeColor) -> Option<ThemeColor> {
+    Some(match color {
+        // 本文の色だけを上書きした場合に、ハイライトした変数の色がずれないようにする。
+        ThemeColor::Variable | ThemeColor::ActiveLineNumber => ThemeColor::Text,
+        ThemeColor::PopupBackground => ThemeColor::PanelBackground,
+        ThemeColor::PopupBorder | ThemeColor::IndentGuide | ThemeColor::PaneAccentInactive => {
+            ThemeColor::PanelBorder
+        }
+        ThemeColor::PopupHeaderBackground | ThemeColor::TabInactiveBackground => {
+            ThemeColor::StatusBackground
+        }
+        ThemeColor::TabActiveBackground => ThemeColor::Background,
+        ThemeColor::ScrollbarThumb | ThemeColor::PendingKey => ThemeColor::GutterForeground,
+        ThemeColor::PaneAccent => ThemeColor::ModeNormal,
+        ThemeColor::StatusConflict => ThemeColor::DiagnosticWarning,
+        ThemeColor::StatusDeleted => ThemeColor::DiagnosticError,
+        _ => return None,
+    })
 }
 
 /// 設定のプリセットと上書きから決まる配色。
@@ -148,18 +224,14 @@ impl Theme {
         }
     }
 
+    /// `color` の指定、関係する色の指定、プリセットの順に選んだ色。
     pub fn color(&self, color: ThemeColor) -> Rgba {
-        let value = self.overrides.get(&color).copied().unwrap_or_else(|| {
-            match color {
-                // 本文の色だけを上書きした場合に、ハイライトした変数の色がずれないようにする。
-                ThemeColor::Variable | ThemeColor::ActiveLineNumber => self
-                    .overrides
-                    .get(&ThemeColor::Text)
-                    .copied()
-                    .unwrap_or_else(|| preset_color(self.palette, color)),
-                _ => preset_color(self.palette, color),
-            }
-        });
+        let value = self
+            .overrides
+            .get(&color)
+            .or_else(|| related_color(color).and_then(|related| self.overrides.get(&related)))
+            .copied()
+            .unwrap_or_else(|| preset_color(self.palette, color));
         rgba(value)
     }
 
@@ -323,6 +395,184 @@ fn token_color(token: TokenKind) -> ThemeColor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PRESETS: [ThemePreset; 2] = [ThemePreset::CatppuccinMocha, ThemePreset::CatppuccinLatte];
+
+    /// ADR-0040の継承規則で、色と、指定がないときに代わりに使う色の組。
+    const INHERITANCE: [(ThemeColor, ThemeColor); 14] = [
+        (ThemeColor::Variable, ThemeColor::Text),
+        (ThemeColor::ActiveLineNumber, ThemeColor::Text),
+        (ThemeColor::PopupBackground, ThemeColor::PanelBackground),
+        (ThemeColor::PopupBorder, ThemeColor::PanelBorder),
+        (
+            ThemeColor::PopupHeaderBackground,
+            ThemeColor::StatusBackground,
+        ),
+        (ThemeColor::IndentGuide, ThemeColor::PanelBorder),
+        (ThemeColor::ScrollbarThumb, ThemeColor::GutterForeground),
+        (ThemeColor::PendingKey, ThemeColor::GutterForeground),
+        (ThemeColor::TabActiveBackground, ThemeColor::Background),
+        (
+            ThemeColor::TabInactiveBackground,
+            ThemeColor::StatusBackground,
+        ),
+        (ThemeColor::PaneAccent, ThemeColor::ModeNormal),
+        (ThemeColor::PaneAccentInactive, ThemeColor::PanelBorder),
+        (ThemeColor::StatusConflict, ThemeColor::DiagnosticWarning),
+        (ThemeColor::StatusDeleted, ThemeColor::DiagnosticError),
+    ];
+
+    fn theme(preset: ThemePreset, colors: &[(ThemeColor, u32)]) -> Theme {
+        Theme::new(&ThemeConfig {
+            preset,
+            colors: colors.iter().copied().collect(),
+        })
+    }
+
+    #[test]
+    fn a_color_follows_its_own_setting_before_the_related_one() {
+        for preset in PRESETS {
+            for (color, related) in INHERITANCE {
+                let inherited = theme(preset, &[(related, 0x11223344)]);
+                let explicit = theme(preset, &[(related, 0x11223344), (color, 0x55667788)]);
+                let own_only = theme(preset, &[(color, 0x55667788)]);
+
+                assert_eq!(
+                    inherited.color(color),
+                    rgba(0x11223344),
+                    "{preset:?} {color:?}"
+                );
+                assert_eq!(
+                    explicit.color(color),
+                    rgba(0x55667788),
+                    "{preset:?} {color:?}"
+                );
+                assert_eq!(
+                    own_only.color(related),
+                    theme(preset, &[]).color(related),
+                    "{preset:?} {color:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_color_keeps_the_preset_when_only_unrelated_colors_are_set() {
+        for preset in PRESETS {
+            for (color, related) in INHERITANCE {
+                let unrelated: Vec<_> = INHERITANCE
+                    .iter()
+                    .map(|&(_, other)| other)
+                    .filter(|&other| other != related)
+                    .map(|other| (other, 0x11223344))
+                    .collect();
+
+                assert_eq!(
+                    theme(preset, &unrelated).color(color),
+                    theme(preset, &[]).color(color),
+                    "{preset:?} {color:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn information_and_hint_diagnostics_are_set_only_by_their_own_keys() {
+        let related: Vec<_> = INHERITANCE
+            .iter()
+            .map(|&(_, related)| (related, 0x11223344))
+            .collect();
+        for preset in PRESETS {
+            for color in [ThemeColor::DiagnosticInfo, ThemeColor::DiagnosticHint] {
+                assert_eq!(
+                    theme(preset, &related).color(color),
+                    theme(preset, &[]).color(color),
+                    "{preset:?} {color:?}"
+                );
+                assert_eq!(
+                    theme(preset, &[(color, 0x55667788)]).color(color),
+                    rgba(0x55667788),
+                    "{preset:?} {color:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_four_diagnostic_severities_have_distinct_preset_colors() {
+        for preset in PRESETS {
+            let theme = theme(preset, &[]);
+            let colors = [
+                ThemeColor::DiagnosticError,
+                ThemeColor::DiagnosticWarning,
+                ThemeColor::DiagnosticInfo,
+                ThemeColor::DiagnosticHint,
+            ]
+            .map(|color| theme.color(color));
+
+            for (index, color) in colors.iter().enumerate() {
+                assert!(!colors[index + 1..].contains(color), "{preset:?} {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn preset_surfaces_are_opaque_and_the_scroll_thumb_lets_text_show_through() {
+        for preset in PRESETS {
+            let theme = theme(preset, &[]);
+            for color in [
+                ThemeColor::PopupBackground,
+                ThemeColor::PopupHeaderBackground,
+                ThemeColor::TabActiveBackground,
+                ThemeColor::TabInactiveBackground,
+            ] {
+                assert_eq!(theme.color(color).a, 1.0, "{preset:?} {color:?}");
+            }
+            let thumb = theme.color(ThemeColor::ScrollbarThumb).a;
+            assert!(thumb > 0.0 && thumb < 1.0, "{preset:?}: {thumb}");
+        }
+    }
+
+    #[test]
+    fn preset_colors_of_the_new_ui_elements_are_readable_on_their_surfaces() {
+        use ThemeColor as C;
+        // WCAG 2.x の1.4.11は、文字ではない要素に3:1を求める。
+        const MIN_NON_TEXT_CONTRAST: f32 = 3.0;
+        let texts = [
+            (C::Text, C::PopupBackground),
+            (C::Text, C::PopupHeaderBackground),
+            (C::Text, C::TabActiveBackground),
+            (C::PendingKey, C::StatusBackground),
+            (C::DiagnosticInfo, C::PanelBackground),
+            (C::DiagnosticInfo, C::SelectedRow),
+            (C::DiagnosticHint, C::PanelBackground),
+            (C::DiagnosticHint, C::SelectedRow),
+            (C::StatusConflict, C::PanelBackground),
+            (C::StatusConflict, C::TabActiveBackground),
+            (C::StatusConflict, C::TabInactiveBackground),
+            (C::StatusDeleted, C::PanelBackground),
+            (C::StatusDeleted, C::TabActiveBackground),
+            (C::StatusDeleted, C::TabInactiveBackground),
+        ];
+        let marks = [(C::PaneAccent, C::TabActiveBackground)];
+        let cases = texts
+            .map(|pair| (pair, MIN_CONTRAST))
+            .into_iter()
+            .chain(marks.map(|pair| (pair, MIN_NON_TEXT_CONTRAST)));
+
+        for ((foreground, background), minimum) in cases {
+            for preset in PRESETS {
+                let theme = theme(preset, &[]);
+
+                let ratio = contrast(theme.color(foreground), theme.color(background));
+
+                assert!(
+                    ratio >= minimum,
+                    "{preset:?} {foreground:?} on {background:?}: {ratio}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_character_under_the_block_cursor_contrasts_with_the_cursor() {
