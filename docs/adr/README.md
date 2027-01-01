@@ -55,3 +55,7 @@ Gleditの設計判断を記録するディレクトリである。
 | [0040](./0040-ui-design-system-chrome-and-motion.md) | UIデザイン基盤・テーマ色継承・クローム刷新と非ブロッキングモーションを採用する | 採用 | 2027-01-01 |
 | [0041](./0041-popup-and-picker-semantic-styling.md) | ポップアップの意味種別モデルとピッカーの視覚統一を採用する | 採用 | 2027-01-01 |
 | [0042](./0042-sidebar-material-icons-and-git-view-styling.md) | サイドバーのMaterial内蔵SVGアイコン・インデントガイドとGitビュー視覚統一を採用する | 採用 | 2027-01-01 |
+| [0043](./0043-editor-viewport-and-paragraph-motions.md) | 本文の画面移動（Ctrl+d/Ctrl+u・zz/zt/zb）と段落移動（{/}）を採用する | 採用 | 2027-01-01 |
+| [0044](./0044-vim-editing-shortcuts-and-comment-toggle.md) | Vim基本編集ショートカット（D/C/S・r・J・~）とコメントトグル（gcc/gc）を採用する | 採用 | 2027-01-01 |
+| [0045](./0045-document-lsp-requests-and-symbol-picker.md) | 文書単位LSPリクエスト分離とドキュメント内シンボルピッカー（<Space>s）を採用する | 採用 | 2027-01-01 |
+| [0046](./0046-command-history-and-visual-substitute.md) | コマンドライン・検索履歴とVisual選択範囲からの置換（:'<,'>s）を採用する | 採用 | 2027-01-01 |
