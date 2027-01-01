@@ -59,8 +59,12 @@ pub struct EditorLayout {
     pub file_tree_bounds: Option<Bounds<Pixels>>,
     /// 直近にステータスバーへ描画した、幅に合わせて省略したパス。
     pub status_path: Option<String>,
+    /// `status_path` を描画できる領域と、描画した文字列の幅。
+    pub status_path_area: Option<(Bounds<Pixels>, Pixels)>,
     /// ステータスバーに描画したブランチ。
     pub status_branch: Option<String>,
+    /// ステータスバーの右端に描画した位置。表示していない場合は `None`。
+    pub status_position: Option<String>,
     /// 直近に描画した読み取り専用ポップアップの範囲。表示していない場合は `None`。
     pub popup_bounds: Option<Bounds<Pixels>>,
     /// 閉じたポップアップのフェードアウト。描画内容を作る間はビューを借りるだけのため、`RefCell`
@@ -114,7 +118,9 @@ impl Default for EditorLayout {
             editor_area: None,
             file_tree_bounds: None,
             status_path: None,
+            status_path_area: None,
             status_branch: None,
+            status_position: None,
             popup_bounds: None,
             popup_motion: RefCell::default(),
             panes: Vec::new(),

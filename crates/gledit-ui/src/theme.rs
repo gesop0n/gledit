@@ -235,6 +235,18 @@ impl Theme {
         rgba(value)
     }
 
+    /// 選択していないタブの文字の色（ADR-0040）。`gutter_foreground` の指定があれば合わせる。
+    /// プリセットの `gutter_foreground` はタブの背景の上で読みにくいため、代わりに `subtext1` を
+    /// 使う。
+    pub fn inactive_tab_text(&self) -> Rgba {
+        rgba(
+            self.overrides
+                .get(&ThemeColor::GutterForeground)
+                .copied()
+                .unwrap_or((self.palette.subtext1 << 8) | 0xff),
+        )
+    }
+
     pub fn background(&self, kind: BackgroundKind) -> Rgba {
         self.color(match kind {
             BackgroundKind::DiffLine(DiffLineKind::Added) => ThemeColor::DiffAddedLine,
@@ -571,6 +583,26 @@ mod tests {
                     "{preset:?} {foreground:?} on {background:?}: {ratio}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_title_of_an_inactive_tab_is_readable_and_follows_the_gutter_setting() {
+        for preset in PRESETS {
+            let preset_theme = theme(preset, &[]);
+            let overridden = theme(preset, &[(ThemeColor::GutterForeground, 0x11223344)]);
+
+            let ratio = contrast(
+                preset_theme.inactive_tab_text(),
+                preset_theme.color(ThemeColor::TabInactiveBackground),
+            );
+
+            assert!(ratio >= MIN_CONTRAST, "{preset:?}: {ratio}");
+            assert_eq!(
+                overridden.inactive_tab_text(),
+                rgba(0x11223344),
+                "{preset:?}"
+            );
         }
     }
 

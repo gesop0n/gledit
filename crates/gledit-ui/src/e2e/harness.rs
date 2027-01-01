@@ -52,16 +52,21 @@ impl E2eHarness {
         clipboard: Option<&str>,
     ) -> Self {
         let command_env = CommandEnvSource::Ready(CommandEnv::inherit());
-        Self::launch_with_env(
+        let mut harness = Self::launch_with_env(
             workspace,
             language_servers,
             command_env,
             width,
             height,
             clipboard,
-        )
+        );
+        // ヘッドレスのウィンドウは非アクティブで開くため、起動したアプリと同じ状態にする。
+        harness.activate();
+        harness
     }
 
+    /// ウィンドウを非アクティブのまま開く。アクティブにするとGitの状態を取り直すため、起動時に
+    /// 出る外部コマンドを調べるシナリオが使う。
     pub(super) fn launch_with_env(
         workspace: Workspace,
         language_servers: bool,
@@ -182,6 +187,11 @@ impl E2eHarness {
             .read_entity(&self.view, |view, _| view.layout.status_branch.clone())
     }
 
+    pub(super) fn status_position(&self) -> Option<String> {
+        self.cx
+            .read_entity(&self.view, |view, _| view.layout.status_position.clone())
+    }
+
     /// ほかのウィンドウへ移ってから、このウィンドウへ戻る。
     pub(super) fn refocus(&mut self) {
         self.deactivate();
@@ -193,7 +203,7 @@ impl E2eHarness {
         self.activate_window(self.window.into());
     }
 
-    /// 別のウィンドウへ移り、非アクティブにする。
+    /// ほかのウィンドウへ移り、このウィンドウを非アクティブにする。
     pub(super) fn deactivate(&mut self) {
         let other = self
             .cx
@@ -201,7 +211,6 @@ impl E2eHarness {
             .expect("open another window");
         self.activate_window(other.into());
     }
-
     fn activate_window(&mut self, window: AnyWindowHandle) {
         self.cx
             .update_window(window, |_, window, _| window.activate_window())
@@ -553,6 +562,15 @@ impl E2eHarness {
             .read_entity(&self.view, |view, _| view.layout.status_path.clone())
     }
 
+    /// [`Self::status_path`] の文字列が、描画できる領域とウィンドウの幅に収まっているか。
+    pub(super) fn status_path_fits(&self) -> bool {
+        let (bounds, text_width) = self
+            .cx
+            .read_entity(&self.view, |view, _| view.layout.status_path_area)
+            .expect("a painted status path");
+        text_width <= bounds.size.width && f32::from(bounds.right()) <= self.width
+    }
+
     pub(super) fn select_in_tree(&mut self, path: &str) {
         self.press_key("g", Some("g"), Modifiers::none());
         self.press_key("g", Some("g"), Modifiers::none());
@@ -687,8 +705,49 @@ impl E2eHarness {
             image,
             f32::from(pane.left() + pane.size.width / 2.0),
             f32::from(pane.top()) + 1.0,
-            self.theme().color(ThemeColor::CursorBar),
+            self.theme().color(ThemeColor::PaneAccent),
         )
+    }
+
+    /// 撮影した画像の、左上 `(left, top)` から右下 `(right, bottom)` の画素。表示が同じかを比べる。
+    pub(super) fn region_pixels(
+        &self,
+        image: &(u32, u32, Vec<u8>),
+        (left, top, right, bottom): (f32, f32, f32, f32),
+    ) -> Vec<u8> {
+        let (image_width, _, raw) = image;
+        let scale = *image_width as f32 / self.width;
+        let pixels = |from: f32, to: f32| (from * scale) as usize..(to * scale) as usize;
+        pixels(top, bottom)
+            .flat_map(|y| {
+                let row = y * *image_width as usize;
+                let columns = pixels(left, right);
+                raw[(row + columns.start) * 4..(row + columns.end) * 4].to_vec()
+            })
+            .collect()
+    }
+
+    /// 撮影した画像の、左上 `(left, top)` から右下 `(right, bottom)` で `color` に近い画素の、
+    /// 左端から右端までの幅。ない場合は0。
+    pub(super) fn painted_width(
+        &self,
+        image: &(u32, u32, Vec<u8>),
+        (left, top, right, bottom): (f32, f32, f32, f32),
+        color: Rgba,
+    ) -> f32 {
+        let scale = image.0 as f32 / self.width;
+        let columns = (left * scale) as usize..(right * scale) as usize;
+        let rows = (top * scale) as usize..(bottom * scale) as usize;
+        let painted: Vec<usize> = columns
+            .filter(|&x| {
+                rows.clone()
+                    .any(|y| self.is_painted(image, x as f32 / scale, y as f32 / scale, color))
+            })
+            .collect();
+        match (painted.first(), painted.last()) {
+            (Some(first), Some(last)) => (last + 1 - first) as f32 / scale,
+            _ => 0.0,
+        }
     }
 
     /// 日本語入力の変換中の文字列を置く。

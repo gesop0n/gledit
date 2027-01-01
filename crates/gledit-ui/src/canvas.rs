@@ -8,10 +8,10 @@ use gledit_core::{
     VisibleLine,
 };
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, ContentMask, Element, ElementId, ElementInputHandler,
-    Entity, GlobalElementId, Hsla, IntoElement, LayoutId, PaintQuad, Pixels, Point, ShapedLine,
-    SharedString, Style, Styled, TextRun, UnderlineStyle, Window, fill, point, px, size,
-    underline_y_offset,
+    AnyElement, App, AvailableSpace, BorderStyle, Bounds, ContentMask, Element, ElementId,
+    ElementInputHandler, Entity, GlobalElementId, Hsla, IntoElement, LayoutId, PaintQuad, Pixels,
+    Point, Rgba, ShapedLine, SharedString, Style, Styled, TextRun, UnderlineStyle, Window, fill,
+    outline, point, px, size, underline_y_offset,
 };
 
 use crate::GleditAppView;
@@ -22,9 +22,7 @@ use crate::layout::{
 use crate::pane_layout::{PaneFrame, TAB_BAR_HEIGHT_PX, below_tab_bar, pane_frames};
 use crate::popup::PopupPrepaint;
 use crate::theme::Theme;
-
-/// アクティブペインのタブ一覧の上端に引く線の太さ。
-pub const ACCENT_HEIGHT_PX: f32 = 2.0;
+use crate::theme::tokens::ACCENT_WIDTH_PX;
 
 pub struct EditorCanvasElement {
     pub view: Entity<GleditAppView>,
@@ -105,7 +103,7 @@ impl GleditAppView {
             .then(|| {
                 Bounds::new(
                     frame.bounds.origin,
-                    size(frame.bounds.size.width, px(ACCENT_HEIGHT_PX)),
+                    size(frame.bounds.size.width, px(ACCENT_WIDTH_PX)),
                 )
             });
 
@@ -257,13 +255,18 @@ impl Element for EditorCanvasElement {
             ElementInputHandler::new(bounds, self.view.clone()),
             cx,
         );
+        let accent = if window.is_window_active() {
+            ThemeColor::PaneAccent
+        } else {
+            ThemeColor::PaneAccentInactive
+        };
         let (line_height, gutter_background, divider_color, accent_color) = {
             let view = self.view.read(cx);
             (
                 view.layout.line_height(),
                 view.theme.color(ThemeColor::GutterBackground),
                 view.theme.color(ThemeColor::PanelBorder),
-                view.theme.color(ThemeColor::CursorBar),
+                view.theme.color(accent),
             )
         };
 
@@ -429,10 +432,13 @@ impl LinePainter<'_> {
                 .get(index)
                 .map_or(TextStyleKind::Default, |span| span.style)
         };
+        // ウィンドウが非アクティブな間は、ブロックカーソルを枠線にして、キー入力を受け取らないことを
+        // 示す（ADR-0040）。下の文字は塗りつぶさないため、色を変えない。
+        let outlined = !window.is_window_active();
         let under_block = line
             .cursor
             .as_ref()
-            .filter(|cursor| cursor.style == CursorStyle::Block)
+            .filter(|cursor| cursor.style == CursorStyle::Block && !outlined)
             .map(|cursor| {
                 let color = self.theme.block_cursor_text_color();
                 (cursor.range.clone(), Hsla::from(color))
@@ -477,14 +483,18 @@ impl LinePainter<'_> {
                 CursorStyle::Bar => px(2.0),
                 CursorStyle::Block => (x(cursor.range.end) - left).max(cell),
             };
-            let quad = fill(
-                Bounds::new(point(left, origin.y), size(width, line_height)),
-                self.theme.cursor_color(cursor.style),
-            );
+            let bounds = Bounds::new(point(left, origin.y), size(width, line_height));
+            let color = self.theme.cursor_color(cursor.style);
             match cursor.style {
+                // 細い線でも見えるように、透過させない。
+                CursorStyle::Block if outlined => prepaint.backgrounds.push(outline(
+                    bounds,
+                    Rgba { a: 1.0, ..color },
+                    BorderStyle::Solid,
+                )),
                 // 不透明な色を指定しても下の文字が読めるように、文字より先に塗る。
-                CursorStyle::Block => prepaint.backgrounds.push(quad),
-                CursorStyle::Bar => prepaint.cursor = Some(quad),
+                CursorStyle::Block => prepaint.backgrounds.push(fill(bounds, color)),
+                CursorStyle::Bar => prepaint.cursor = Some(fill(bounds, color)),
             }
         }
     }
