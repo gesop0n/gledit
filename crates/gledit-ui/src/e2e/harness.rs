@@ -77,6 +77,8 @@ impl E2eHarness {
         );
         cx.update(|app: &mut App| {
             app_menu::install(app);
+            // E2Eは装飾のモーションを止めて実行する（ADR-0040）。
+            app.set_reduce_motion(true);
             if let Some(text) = clipboard {
                 app.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
             }
