@@ -77,8 +77,8 @@ struct Confirmation {
     matches: Vec<Range<ByteOffset>>,
     /// 確認中の一致の添字。これより前は答えが決まっている。
     current: usize,
-    /// 置き換えると答えた一致。
-    accepted: Vec<Range<ByteOffset>>,
+    /// 置き換えると答えた一致の置き換え。文書の順に並ぶ。
+    accepted: Vec<TextEdit>,
 }
 
 impl Workspace {
@@ -214,9 +214,8 @@ impl Workspace {
                 accepted: Vec::new(),
             });
         } else {
-            self.edit_under_search_input(|ws| {
-                ws.apply_substitution(&matches, &pending.spec.replacement);
-            });
+            let edits = replacements(&matches, &pending.spec.replacement).collect();
+            self.edit_under_search_input(|ws| ws.apply_substitution(edits));
         }
     }
 
@@ -249,15 +248,20 @@ impl Workspace {
             _ if key.modifiers.ctrl => return VimOutcome::Consumed,
             KeyCode::Char(answer @ ('y' | 'n')) => {
                 if answer == 'y' {
-                    let accepted = confirmation.matches[confirmation.current].clone();
-                    confirmation.accepted.push(accepted);
+                    let current = confirmation.current..=confirmation.current;
+                    confirmation.accepted.extend(replacements(
+                        &confirmation.matches[current],
+                        &confirmation.replacement,
+                    ));
                 }
                 confirmation.current += 1;
                 confirmation.current == confirmation.matches.len()
             }
             KeyCode::Char('a') => {
-                let rest = &confirmation.matches[confirmation.current..];
-                confirmation.accepted.extend_from_slice(rest);
+                confirmation.accepted.extend(replacements(
+                    &confirmation.matches[confirmation.current..],
+                    &confirmation.replacement,
+                ));
                 true
             }
             KeyCode::Char('q') => true,
@@ -266,26 +270,22 @@ impl Workspace {
         if finished && let Some(confirmation) = self.substitute.confirmation.take() {
             // 表示は確認中の一致へ移しているため、次の追従でカーソルへ戻す。
             self.active_view_mut().seen_cursor = None;
-            self.apply_substitution(&confirmation.accepted, &confirmation.replacement);
+            self.apply_substitution(confirmation.accepted);
         }
         VimOutcome::Consumed
     }
 
-    /// 文書の順に並ぶ `matches` を `replacement` に置き換え、1回のUndoで戻せる編集にする。
-    fn apply_substitution(&mut self, matches: &[Range<ByteOffset>], replacement: &str) {
-        let Some((last, earlier)) = matches.split_last() else {
+    /// 文書の順に並ぶ重ならない `edits` を適用し、1回のUndoで戻せる編集にする。置き換える
+    /// 文字列は、一致ごとに異なってよい。
+    fn apply_substitution(&mut self, edits: Vec<TextEdit>) {
+        let Some(head) = last_start_after_edits(&edits) else {
             return self.report_substitute("0 substitutions");
         };
         let document = self.view().document_id();
         let buffer = self.document().buffer();
-        let line_of = |range: &Range<ByteOffset>| buffer.byte_to_point(range.start).line;
-        let lines = matches.chunk_by(|a, b| line_of(a) == line_of(b)).count();
-        // 最後の一致の先頭は、それより前の置き換えで増減した長さだけずれる。
-        let removed: usize = earlier
-            .iter()
-            .map(|range| range.end.0 - range.start.0)
-            .sum();
-        let head = ByteOffset(last.start.0 + earlier.len() * replacement.len() - removed);
+        let line_of = |edit: &TextEdit| buffer.byte_to_point(edit.range.start).line;
+        let lines = edits.chunk_by(|a, b| line_of(a) == line_of(b)).count();
+        let count = edits.len();
 
         let from = self.current_place();
         let revision = self.document().revision();
@@ -293,14 +293,7 @@ impl Workspace {
         let text = &mut self.entry_mut(document).document;
         text.begin_transaction(selection);
         // 後ろから適用すると、残りの一致の位置がずれない。
-        text.apply_edits(
-            matches
-                .iter()
-                .rev()
-                .map(|range| TextEdit::new(range.clone(), replacement)),
-            selection,
-            selection,
-        );
+        text.apply_edits(edits.into_iter().rev(), selection, selection);
         let cursor = Selection::cursor(clamp_normal_cursor(text.buffer(), head));
         text.commit_transaction(cursor);
 
@@ -315,7 +308,6 @@ impl Workspace {
         }
         self.record_jump(from);
 
-        let count = matches.len();
         let substitutions = if count == 1 {
             "substitution"
         } else {
@@ -418,4 +410,26 @@ impl Workspace {
     fn report_substitute(&mut self, message: &str) {
         self.report_unless_save_failed(self.view().document_id(), message);
     }
+}
+
+fn replacements(
+    matches: &[Range<ByteOffset>],
+    replacement: &str,
+) -> impl Iterator<Item = TextEdit> {
+    matches
+        .iter()
+        .map(move |range| TextEdit::new(range.clone(), replacement))
+}
+
+/// 文書の順に並ぶ重ならない `edits` をすべて適用した本文で、最後の置き換えが始まる位置を返す。
+/// `edits` が空なら `None`。
+fn last_start_after_edits(edits: &[TextEdit]) -> Option<ByteOffset> {
+    let (last, earlier) = edits.split_last()?;
+    // 最後の置き換えの先頭は、それより前の置き換えで増減した長さだけずれる。
+    let inserted: usize = earlier.iter().map(|edit| edit.new_text.len()).sum();
+    let removed: usize = earlier
+        .iter()
+        .map(|edit| edit.range.end.0 - edit.range.start.0)
+        .sum();
+    Some(ByteOffset(last.range.start.0 + inserted - removed))
 }
