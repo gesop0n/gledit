@@ -886,7 +886,7 @@ impl Workspace {
                 EditorCommand::OpenDiagnosticsPicker
                     | EditorCommand::GoToHunk { .. }
                     | EditorCommand::PreviewHunk
-                    | EditorCommand::ExecuteExCommand(ExCommand::DocumentSymbols)
+                    | EditorCommand::OpenSymbolPicker
             )
         {
             self.clear_status();
@@ -958,6 +958,7 @@ impl Workspace {
             }
             EditorCommand::OpenGrepPicker => self.open_picker(Overlay::GrepPicker),
             EditorCommand::OpenDiagnosticsPicker => self.open_diagnostics_picker(),
+            EditorCommand::OpenSymbolPicker => self.request_document_symbols(),
             EditorCommand::NextTab { index: None } => self.cycle_tabs(1),
             EditorCommand::NextTab { index: Some(index) } => self.go_to_tab(index),
             EditorCommand::PreviousTab { count } => self.cycle_tabs(-(count as isize)),
@@ -1016,7 +1017,6 @@ impl Workspace {
             ExCommand::ReloadConfig => self.reload_config(),
             ExCommand::LspRestart => self.restart_language_server(),
             ExCommand::Substitute(parsed) => self.run_substitute(parsed, visual_lines),
-            ExCommand::DocumentSymbols => self.request_document_symbols(),
             ExCommand::Unknown(cmd) => {
                 self.status_message = Some(format!("Unknown command: :{cmd}"));
             }

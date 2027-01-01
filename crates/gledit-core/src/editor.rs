@@ -170,6 +170,7 @@ impl Editor<'_> {
             | EditorCommand::ConfirmFileTreeInput(_)
             | EditorCommand::OpenGrepPicker
             | EditorCommand::OpenDiagnosticsPicker
+            | EditorCommand::OpenSymbolPicker
             | EditorCommand::JumpBack
             | EditorCommand::JumpForward
             | EditorCommand::MoveToPane(_)
