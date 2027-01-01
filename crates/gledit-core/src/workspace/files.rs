@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use super::lsp::LspSave;
 use super::{DiskState, Workspace, absolute};
-use crate::effect::{LoadResult, RequestId, WorkspaceEffect, WorkspaceEvent};
+use crate::effect::{LoadResult, RequestId, WorkspaceEffect};
 use crate::file_io::{ExternalChange, FileFormat, FileIoError, FileMeta};
 use crate::file_operation::OpenPath;
 use crate::history::HistoryNodeId;
@@ -72,6 +72,17 @@ pub(super) struct InFlightSave {
     lsp: LspSave,
 }
 
+/// [`crate::effect::WorkspaceEvent::FileSaved`] の内容。
+pub(super) struct FinishedSave {
+    pub(super) request: RequestId,
+    pub(super) document: DocumentId,
+    pub(super) revision: DocumentRevision,
+    pub(super) path: PathBuf,
+    pub(super) to_own_file: bool,
+    pub(super) result: Result<FileMeta, FileIoError>,
+    pub(super) target_exists: bool,
+}
+
 /// 実行中の保存が書き込むファイル。タブを閉じた文書の保存も、終わるまで残る。
 #[derive(Debug)]
 pub(super) struct SaveTarget {
@@ -81,6 +92,16 @@ pub(super) struct SaveTarget {
 }
 
 impl SaveTarget {
+    /// `own` は保存する文書自身のファイル。
+    fn new(path: &Path, kind: SaveKind, own: Option<&FileMeta>) -> Self {
+        Self {
+            path: absolute(path),
+            canonical: own
+                .filter(|_| kind == SaveKind::Own)
+                .map(|file| file.canonical_path.clone()),
+        }
+    }
+
     /// `path` への書き込みだと分かるか。
     pub(super) fn is(&self, path: &Path) -> bool {
         self.path == path || self.canonical.as_deref() == Some(path)
@@ -194,43 +215,13 @@ impl Workspace {
         self.start_save(document, save)
     }
 
+    /// 保存を始めるか、同じファイルへの保存の完了を待つ場合は `true` を返す。保存できない場合は、
+    /// 理由を表示して `false` を返す。
     fn start_save(&mut self, document: DocumentId, save: SaveRequest) -> bool {
-        let own = self.documents[&document].file.clone();
-        let (path, kind) = match (&save.path, &own) {
-            (None, Some(file)) => (file.path.clone(), SaveKind::Own),
-            (None, None) => {
-                // 名前を付ける保存が失敗した場合は、そのエラーの表示を残す。
-                if !self.showing_save_error {
-                    self.report_save_error(document, "No file name");
-                }
-                return false;
-            }
-            // 違う表記は指定どおりに書き込む。同じファイルを指すかは、保存の時点で解決して
-            // 判断する。
-            (Some(path), Some(file)) if absolute(path) == absolute(&file.path) => {
-                (file.path.clone(), SaveKind::Own)
-            }
-            (Some(path), Some(_)) => (path.clone(), SaveKind::Copy),
-            (Some(path), None) => (path.clone(), SaveKind::TakeName),
-        };
-        // 同じファイルを2つの文書が持つと、自分の編集どうしで競合する。
-        if kind != SaveKind::Own
-            && self
-                .find_document(&path)
-                .is_some_and(|other| other != document)
-        {
-            let message = format!("{} is open in another tab", path.display());
-            self.report_save_error(document, &message);
+        let Some((path, kind)) = self.resolve_save_destination(document, save.path()) else {
             return false;
-        }
-
-        let target = SaveTarget {
-            path: absolute(&path),
-            canonical: own
-                .as_ref()
-                .filter(|_| kind == SaveKind::Own)
-                .map(|file| file.canonical_path.clone()),
         };
+        let target = SaveTarget::new(&path, kind, self.documents[&document].file.as_ref());
         // 同じファイルへ同時に書き込むと古い内容が後に残るため、実行中の保存を待つ。
         if self
             .saves_in_flight
@@ -240,7 +231,56 @@ impl Workspace {
             self.entry_mut(document).queued_save = Some(save);
             return true;
         }
+        self.dispatch_save(document, path, kind, target, save.force);
+        true
+    }
 
+    /// 保存要求の書き込み先を決める。保存できない場合は、理由を表示して `None` を返す。
+    fn resolve_save_destination(
+        &mut self,
+        document: DocumentId,
+        requested: Option<&Path>,
+    ) -> Option<(PathBuf, SaveKind)> {
+        let (path, kind) = match (requested, &self.documents[&document].file) {
+            (None, Some(file)) => (file.path.clone(), SaveKind::Own),
+            (None, None) => {
+                // 名前を付ける保存が失敗した場合は、そのエラーの表示を残す。
+                if !self.showing_save_error {
+                    self.report_save_error(document, "No file name");
+                }
+                return None;
+            }
+            // 違う表記は指定どおりに書き込む。同じファイルを指すかは、保存の時点で解決して
+            // 判断する。
+            (Some(path), Some(file)) if absolute(path) == absolute(&file.path) => {
+                (file.path.clone(), SaveKind::Own)
+            }
+            (Some(path), Some(_)) => (path.to_path_buf(), SaveKind::Copy),
+            (Some(path), None) => (path.to_path_buf(), SaveKind::TakeName),
+        };
+        // 同じファイルを2つの文書が持つと、自分の編集どうしで競合する。
+        if kind != SaveKind::Own
+            && self
+                .find_document(&path)
+                .is_some_and(|other| other != document)
+        {
+            let message = format!("{} is open in another tab", path.display());
+            self.report_save_error(document, &message);
+            return None;
+        }
+        Some((path, kind))
+    }
+
+    /// 保存を実行する要求を出し、完了するまで `target` を予約する。
+    fn dispatch_save(
+        &mut self,
+        document: DocumentId,
+        path: PathBuf,
+        kind: SaveKind,
+        target: SaveTarget,
+        force: bool,
+    ) {
+        let own = self.documents[&document].file.clone();
         // 無名バッファを初めて保存する場合は、本文の改行コードを引き継ぐ。
         let format = own.as_ref().map_or_else(
             || FileFormat {
@@ -299,11 +339,10 @@ impl Workspace {
             snapshot,
             format,
             expected,
-            force: save.force,
+            force,
             own: own_for_copy,
             others,
         });
-        true
     }
 
     fn selection_of(&self, document: DocumentId) -> Selection {
@@ -325,10 +364,187 @@ impl Workspace {
             let Some(save) = entry.queued_save.take() else {
                 continue;
             };
-            if !self.start_save(document, save) {
+            self.start_queued_save(document, save);
+        }
+    }
+
+    fn start_queued_save(&mut self, document: DocumentId, save: SaveRequest) -> bool {
+        let started = self.start_save(document, save);
+        if !started {
+            self.abandon_pending_close(document);
+        }
+        started
+    }
+
+    /// 保存の結果を反映する。予約した保存先を解放してから結果を反映し、その後で完了を待っていた
+    /// 保存、ファイルを開く操作、終了を再開する。
+    pub(super) fn on_file_saved(&mut self, finished: FinishedSave) {
+        let FinishedSave {
+            request,
+            document,
+            revision,
+            path,
+            to_own_file,
+            result,
+            target_exists,
+        } = finished;
+        self.saves_in_flight.remove(&request);
+        let saved = result.is_ok();
+        if saved {
+            self.refresh_tree_for_saved_file(&path);
+        }
+        let save = self
+            .documents
+            .get_mut(&document)
+            .and_then(|entry| entry.save.take_if(|save| save.request == request));
+        let written_by_open_document = save
+            .as_ref()
+            .is_some_and(|save| save.kind != SaveKind::Copy);
+        match save {
+            Some(mut save) => {
+                // 別の表記で指定した保存先が、文書自身のファイルだった。
+                if to_own_file {
+                    save.kind = SaveKind::Own;
+                }
+                self.on_open_document_saved(document, save, revision, result, target_exists);
+            }
+            None => self.on_closed_document_saved(&path, result),
+        }
+        self.start_waiting_saves();
+        self.retry_pending_open(written_by_open_document);
+        self.quit_if_all_saved();
+        // 失敗した保存では変更一覧が変わらないため、Gitビューの表示中だけ取得する。
+        if saved {
+            self.refresh_git_status();
+        } else {
+            self.refresh_git_view();
+        }
+    }
+
+    fn on_open_document_saved(
+        &mut self,
+        document: DocumentId,
+        save: InFlightSave,
+        revision: DocumentRevision,
+        result: Result<FileMeta, FileIoError>,
+        target_exists: bool,
+    ) {
+        match result {
+            Ok(file) => self.finish_save(document, &save, revision, file),
+            Err(err) => {
+                self.report_save_failure(document, &save, err, target_exists);
+                // この保存を待っていた操作は、後続の保存が成功しても実行しない。
                 self.abandon_pending_close(document);
             }
         }
+        self.start_next_save_or_close(document);
+    }
+
+    fn start_next_save_or_close(&mut self, document: DocumentId) {
+        if let Some(queued) = self.entry_mut(document).queued_save.take()
+            && self.start_queued_save(document, queued)
+        {
+            return;
+        }
+        self.close_saved_document(document);
+    }
+
+    /// タブを閉じた後に終わった保存。失敗した場合だけ知らせる。
+    fn on_closed_document_saved(&mut self, path: &Path, result: Result<FileMeta, FileIoError>) {
+        if let Err(err) = result {
+            self.status_message = Some(format!("Save failed: {}: {err}", path.display()));
+            self.showing_save_error = true;
+            self.cancel_pending_quit();
+        }
+    }
+
+    fn finish_save(
+        &mut self,
+        document: DocumentId,
+        save: &InFlightSave,
+        revision: DocumentRevision,
+        file: FileMeta,
+    ) {
+        let written = format!("Written {}", save.path.display());
+        let message = if save.kind == SaveKind::Copy {
+            format!("{written} (still editing {})", self.label(document))
+        } else {
+            let entry = self
+                .documents
+                .get_mut(&document)
+                .expect("the document is open");
+            entry.document.mark_saved_at(save.node);
+            // 別の表記で保存しても、文書のパスは変えない。
+            entry.file = Some(match entry.file.take() {
+                Some(own) => FileMeta {
+                    path: own.path,
+                    ..file
+                },
+                None => file,
+            });
+            // 無名バッファは、名前が付いた時点でインデント方式が決まる。
+            if let Some(file) = &entry.file {
+                entry.indent = self.settings.config().indent_for_path(&file.path);
+            }
+            entry.disk = DiskState::InSync;
+            let message = if entry.document.revision() != revision && entry.document.is_dirty() {
+                format!("{written} (newer changes are not saved)")
+            } else {
+                written
+            };
+            self.on_lsp_document_saved(document, &save.lsp);
+            self.request_document_diff(document);
+            message
+        };
+        if save.kind == SaveKind::TakeName {
+            self.attach_jumps(document);
+        }
+        if !self.showing_save_error {
+            self.status_message = Some(message);
+        }
+    }
+
+    fn report_save_failure(
+        &mut self,
+        document: DocumentId,
+        save: &InFlightSave,
+        err: FileIoError,
+        target_exists: bool,
+    ) {
+        let message = match err {
+            FileIoError::ExternalConflict if save.kind == SaveKind::Own => {
+                return self.report_save_aborted(document, target_exists);
+            }
+            FileIoError::ExternalConflict => {
+                format!("{} exists (add ! to overwrite)", save.path.display())
+            }
+            FileIoError::OpenElsewhere => {
+                format!("{} is open in another tab", save.path.display())
+            }
+            err => format!("Save failed: {err}"),
+        };
+        self.report_save_error(document, &message);
+    }
+
+    /// 文書自身のファイルが、読み込んだ後に外部で変更または削除されていた。
+    fn report_save_aborted(&mut self, document: DocumentId, target_exists: bool) {
+        let entry = self.entry_mut(document);
+        let existed = entry.file.as_ref().is_some_and(|file| file.existed_on_disk);
+        entry.disk = if existed && !target_exists {
+            DiskState::Deleted
+        } else {
+            DiskState::Conflict
+        };
+        self.cancel_substitute_for(document);
+        if let Some(message) = self.save_aborted_message(document) {
+            self.report_save_error(document, message);
+            self.track_disk_status(DiskStatusKind::SaveAborted(document));
+        }
+    }
+
+    fn report_save_error(&mut self, document: DocumentId, message: &str) {
+        self.report(document, message);
+        self.showing_save_error = true;
     }
 
     /// `:e` / `:e!`。
@@ -426,176 +642,7 @@ impl Workspace {
         }
     }
 
-    /// [`WorkspaceEffect`] の実行結果を反映する。古い要求の結果と、閉じた文書の結果は
-    /// 反映しない。
-    pub fn handle_event(&mut self, event: WorkspaceEvent) {
-        match event {
-            WorkspaceEvent::ConfigLoaded { request, result } => {
-                self.on_config_loaded(request, result);
-                // タブやディスクの状態は変わらない。
-                return;
-            }
-            WorkspaceEvent::LspRootResolved {
-                request,
-                document,
-                root,
-            } => {
-                self.on_lsp_root_resolved(request, document, root);
-                return;
-            }
-            WorkspaceEvent::Lsp(event) => {
-                self.on_lsp_event(event);
-                return;
-            }
-            WorkspaceEvent::LspSyncDue { request, document } => {
-                self.on_lsp_sync_due(request, document);
-                return;
-            }
-            WorkspaceEvent::LspRequestTimedOut { request } => {
-                self.on_lsp_request_timed_out(request);
-                return;
-            }
-            WorkspaceEvent::SearchCompleted {
-                request,
-                document,
-                revision,
-                matches,
-            } => {
-                self.on_search_completed(request, document, revision, matches);
-                // タブやディスクの状態は変わらない。
-                return;
-            }
-            WorkspaceEvent::SubstituteMatchesFound {
-                request,
-                document,
-                revision,
-                result,
-            } => self.on_substitute_matches_found(request, document, revision, result),
-            WorkspaceEvent::SyntaxParsed {
-                request,
-                document,
-                revision,
-                language,
-                tree,
-            } => {
-                self.on_syntax_parsed(request, document, revision, &language, tree);
-                return;
-            }
-            WorkspaceEvent::DocumentFormatted {
-                request,
-                document,
-                revision,
-                result,
-            } => self.on_document_formatted(request, document, revision, result),
-            WorkspaceEvent::GitStatusLoaded { request, result } => {
-                self.on_git_status_loaded(request, result);
-                self.sync_file_tree_git_marks();
-                return;
-            }
-            WorkspaceEvent::GitDiffLoaded { request, result } => {
-                self.on_git_diff_loaded(request, result);
-                return;
-            }
-            WorkspaceEvent::DirectoryLoaded {
-                request,
-                path,
-                result,
-            } => {
-                self.on_directory_loaded(request, &path, result);
-                return;
-            }
-            WorkspaceEvent::FileOperationFinished {
-                request,
-                operation,
-                result,
-            } => self.on_file_operation_finished(request, &operation, result),
-            WorkspaceEvent::DocumentDiffLoaded {
-                request,
-                document,
-                path,
-                result,
-            } => {
-                self.on_document_diff_loaded(request, document, &path, result);
-                return;
-            }
-            WorkspaceEvent::FilesListed { request, result } => {
-                self.on_files_listed(request, result);
-            }
-            WorkspaceEvent::FilesFiltered { request, matches } => {
-                self.on_files_filtered(request, matches);
-            }
-            WorkspaceEvent::ProjectGrepped { request, result } => {
-                self.on_project_grepped(request, result);
-            }
-            WorkspaceEvent::FileLoaded {
-                request,
-                canonical_path,
-                result,
-            } => {
-                self.on_file_loaded(request, canonical_path, result);
-                self.keep_startup_config_notice();
-            }
-            WorkspaceEvent::FileReloaded {
-                request,
-                document,
-                revision,
-                result,
-            } => self.on_file_reloaded(request, document, revision, result),
-            WorkspaceEvent::ExternalChangeChecked {
-                request,
-                document,
-                result,
-            } => self.on_external_change_checked(request, document, result),
-            WorkspaceEvent::FileSaved {
-                request,
-                document,
-                revision,
-                path,
-                to_own_file,
-                result,
-                target_exists,
-            } => {
-                self.saves_in_flight.remove(&request);
-                let saved = result.is_ok();
-                if saved {
-                    self.refresh_tree_for_saved_file(&path);
-                }
-                let save = self
-                    .documents
-                    .get_mut(&document)
-                    .and_then(|entry| entry.save.take_if(|save| save.request == request));
-                let written_by_open_document = save
-                    .as_ref()
-                    .is_some_and(|save| save.kind != SaveKind::Copy);
-                match save {
-                    Some(mut save) => {
-                        // 別の表記で指定した保存先が、文書自身のファイルだった。
-                        if to_own_file {
-                            save.kind = SaveKind::Own;
-                        }
-                        self.on_file_saved(document, save, revision, result, target_exists);
-                    }
-                    None => self.on_closed_document_saved(&path, result),
-                }
-                self.start_waiting_saves();
-                self.retry_pending_open(written_by_open_document);
-                self.quit_if_all_saved();
-                // 失敗した保存では変更一覧が変わらないため、Gitビューの表示中だけ取得する。
-                if saved {
-                    self.refresh_git_status();
-                } else {
-                    self.refresh_git_view();
-                }
-            }
-        }
-        // 再読み込みや整形で本文が変わった場合は、置換の確認をすぐに終える。
-        self.discard_stale_substitution();
-        // 読み込みや保存で、タブの追加・削除や名前の変更が起こる。
-        self.refresh_buffer_picker();
-        self.refresh_disk_status();
-    }
-
-    fn on_file_reloaded(
+    pub(super) fn on_file_reloaded(
         &mut self,
         request: RequestId,
         document: DocumentId,
@@ -736,7 +783,7 @@ impl Workspace {
         }
     }
 
-    fn on_external_change_checked(
+    pub(super) fn on_external_change_checked(
         &mut self,
         request: RequestId,
         document: DocumentId,
@@ -882,7 +929,7 @@ impl Workspace {
 
     /// ディスクの状態が変わった後に、表示中の通知を現在の状態に合わせる。ほかのメッセージに
     /// 置き換わっていれば何もしない。
-    fn refresh_disk_status(&mut self) {
+    pub(super) fn refresh_disk_status(&mut self) {
         let Some(shown) = self.disk_status.take() else {
             return;
         };
@@ -929,128 +976,5 @@ impl Workspace {
         if !self.showing_save_error {
             self.report(document, message);
         }
-    }
-
-    fn on_file_saved(
-        &mut self,
-        document: DocumentId,
-        save: InFlightSave,
-        revision: DocumentRevision,
-        result: Result<FileMeta, FileIoError>,
-        target_exists: bool,
-    ) {
-        match result {
-            Ok(file) => self.finish_save(document, &save, revision, file),
-            Err(err) => {
-                self.report_save_failure(document, &save, err, target_exists);
-                // この保存を待っていた操作は、後続の保存が成功しても実行しない。
-                self.abandon_pending_close(document);
-            }
-        }
-        if let Some(queued) = self.entry_mut(document).queued_save.take() {
-            if self.start_save(document, queued) {
-                return;
-            }
-            self.abandon_pending_close(document);
-        }
-        self.close_saved_document(document);
-    }
-
-    /// タブを閉じた後に終わった保存。失敗した場合だけ知らせる。
-    fn on_closed_document_saved(&mut self, path: &Path, result: Result<FileMeta, FileIoError>) {
-        if let Err(err) = result {
-            self.status_message = Some(format!("Save failed: {}: {err}", path.display()));
-            self.showing_save_error = true;
-            self.cancel_pending_quit();
-        }
-    }
-
-    fn finish_save(
-        &mut self,
-        document: DocumentId,
-        save: &InFlightSave,
-        revision: DocumentRevision,
-        file: FileMeta,
-    ) {
-        let written = format!("Written {}", save.path.display());
-        let message = if save.kind == SaveKind::Copy {
-            format!("{written} (still editing {})", self.label(document))
-        } else {
-            let entry = self
-                .documents
-                .get_mut(&document)
-                .expect("the document is open");
-            entry.document.mark_saved_at(save.node);
-            // 別の表記で保存しても、文書のパスは変えない。
-            entry.file = Some(match entry.file.take() {
-                Some(own) => FileMeta {
-                    path: own.path,
-                    ..file
-                },
-                None => file,
-            });
-            // 無名バッファは、名前が付いた時点でインデント方式が決まる。
-            if let Some(file) = &entry.file {
-                entry.indent = self.settings.config().indent_for_path(&file.path);
-            }
-            entry.disk = DiskState::InSync;
-            let message = if entry.document.revision() != revision && entry.document.is_dirty() {
-                format!("{written} (newer changes are not saved)")
-            } else {
-                written
-            };
-            self.on_lsp_document_saved(document, &save.lsp);
-            self.request_document_diff(document);
-            message
-        };
-        if save.kind == SaveKind::TakeName {
-            self.attach_jumps(document);
-        }
-        if !self.showing_save_error {
-            self.status_message = Some(message);
-        }
-    }
-
-    fn report_save_failure(
-        &mut self,
-        document: DocumentId,
-        save: &InFlightSave,
-        err: FileIoError,
-        target_exists: bool,
-    ) {
-        let message = match err {
-            FileIoError::ExternalConflict if save.kind == SaveKind::Own => {
-                return self.report_save_aborted(document, target_exists);
-            }
-            FileIoError::ExternalConflict => {
-                format!("{} exists (add ! to overwrite)", save.path.display())
-            }
-            FileIoError::OpenElsewhere => {
-                format!("{} is open in another tab", save.path.display())
-            }
-            err => format!("Save failed: {err}"),
-        };
-        self.report_save_error(document, &message);
-    }
-
-    /// 文書自身のファイルが、読み込んだ後に外部で変更または削除されていた。
-    fn report_save_aborted(&mut self, document: DocumentId, target_exists: bool) {
-        let entry = self.entry_mut(document);
-        let existed = entry.file.as_ref().is_some_and(|file| file.existed_on_disk);
-        entry.disk = if existed && !target_exists {
-            DiskState::Deleted
-        } else {
-            DiskState::Conflict
-        };
-        self.cancel_substitute_for(document);
-        if let Some(message) = self.save_aborted_message(document) {
-            self.report_save_error(document, message);
-            self.track_disk_status(DiskStatusKind::SaveAborted(document));
-        }
-    }
-
-    fn report_save_error(&mut self, document: DocumentId, message: &str) {
-        self.report(document, message);
-        self.showing_save_error = true;
     }
 }

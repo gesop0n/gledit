@@ -7,6 +7,7 @@ mod config;
 mod diagnostics;
 mod diagnostics_picker;
 mod directory;
+mod events;
 mod file_tree;
 mod files;
 mod focus;
