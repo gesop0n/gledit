@@ -59,3 +59,12 @@ Gleditの設計判断を記録するディレクトリである。
 | [0044](./0044-vim-editing-shortcuts-and-comment-toggle.md) | Vim基本編集ショートカット（D/C/S・r・J・~）とコメントトグル（gcc/gc）を採用する | 採用 | 2027-01-01 |
 | [0045](./0045-document-lsp-requests-and-symbol-picker.md) | 文書単位LSPリクエスト分離とドキュメント内シンボルピッカー（<Space>s）を採用する | 採用 | 2027-01-01 |
 | [0046](./0046-command-history-and-visual-substitute.md) | コマンドライン・検索履歴とVisual選択範囲からの置換（:'<,'>s）を採用する | 採用 | 2027-01-01 |
+| [0047](./0047-git-hunk-revert-and-lossless-diff.md) | Gitハンク差し戻し（<Space>hr）と無損失復元データの取得を採用する | 採用 | 2027-01-01 |
+| [0048](./0048-git-index-staging-and-view-sync.md) | Gitビューでのステージング操作（s/u）と状態分離・再同期を採用する | 採用 | 2027-01-01 |
+| [0049](./0049-format-on-save-and-save-lifecycle.md) | 保存時自動フォーマット（format_on_save）と保存・終了状態管理を採用する | 採用 | 2027-01-01 |
+| [0050](./0050-command-history-disk-persistence.md) | Ex・検索履歴のXDG永続化とロック付き差分統合を採用する | 採用 | 2027-01-01 |
+| [0051](./0051-multi-file-text-edit-plan-and-safe-apply.md) | 多ファイルテキスト編集計画と安全な適用基盤を採用する | 採用 | 2027-01-01 |
+| [0052](./0052-lsp-request-scopes-and-capabilities.md) | LSPリクエスト対象範囲の拡張と詳細なサーバー能力保持を採用する | 採用 | 2027-01-01 |
+| [0053](./0053-workspace-symbol-picker.md) | ワークスペース全体シンボル検索ピッカー（<Space>S）を採用する | 採用 | 2027-01-01 |
+| [0054](./0054-regex-search-and-capture-substitute.md) | 明示切替の正規表現照合とキャプチャ展開置換を採用する | 採用 | 2027-01-01 |
+| [0055](./0055-macos-unified-titlebar.md) | OS標準ドラッグ領域を活かしたmacOS統合タイトルバーを採用する | 採用 | 2027-01-01 |
