@@ -123,6 +123,9 @@ pub struct LanguageConfig {
     pub indent: IndentOverride,
     pub formatter: CommandOverride,
     pub lsp: CommandOverride,
+    /// 行コメントの記号。`None` は組み込みの定義を使い、空文字列は組み込みの定義があっても
+    /// 使わない。
+    pub comment_prefix: Option<String>,
 }
 
 /// 言語キーと、組み込みの言語サーバーのプログラム名。
@@ -139,6 +142,35 @@ fn builtin_lsp(key: &str) -> Option<(&'static str, &'static [&'static str])> {
         .iter()
         .find(|(language, _)| *language == key)
         .map(|&(_, program)| (program, &[][..]))
+}
+
+/// 言語キーと、組み込みの行コメントの記号。
+const COMMENT_PREFIXES: &[(&str, &str)] = &[
+    ("go", "//"),
+    ("cpp", "//"),
+    ("rust", "//"),
+    ("javascript", "//"),
+    ("typescript", "//"),
+    ("java", "//"),
+    ("swift", "//"),
+    ("nix", "#"),
+    ("toml", "#"),
+    ("makefile", "#"),
+    ("yaml", "#"),
+    ("sh", "#"),
+    ("python", "#"),
+    ("ruby", "#"),
+    ("dockerfile", "#"),
+    ("lua", "--"),
+    ("sql", "--"),
+];
+
+/// 言語キー `key` の組み込みの行コメントの記号。
+fn builtin_comment_prefix(key: &str) -> Option<&'static str> {
+    COMMENT_PREFIXES
+        .iter()
+        .find(|(language, _)| *language == key)
+        .map(|&(_, prefix)| prefix)
 }
 
 /// 言語サーバーを起動するコマンド。
@@ -278,6 +310,16 @@ impl Config {
             .unwrap_or(&CommandOverride::default())
             .resolve(builtin_formatter(key))?;
         Some(FormatterSpec { program, args })
+    }
+
+    /// `path` のファイルの行コメントの記号。組み込みも指定もないか、無効にした場合は `None`。
+    pub fn comment_prefix_for_path(&self, path: &Path) -> Option<&str> {
+        let key = language_key_for_path(path)?;
+        self.languages
+            .get(key)
+            .and_then(|language| language.comment_prefix.as_deref())
+            .or_else(|| builtin_comment_prefix(key))
+            .filter(|prefix| !prefix.is_empty())
     }
 
     /// `path` のファイルの言語サーバー。組み込みも指定もないか、無効にした場合は `None`。
@@ -539,6 +581,13 @@ impl Validator {
                 builtin_formatter(&key).is_some(),
             );
             let lsp = self.command(&mut table, &path, "lsp", builtin_lsp(&key).is_some());
+            let comment_prefix = self.field(
+                &mut table,
+                &path,
+                "comment_prefix",
+                "a string without line breaks",
+                line_comment_prefix,
+            );
             self.unknown_keys(&path, &table);
             languages.insert(
                 key,
@@ -546,6 +595,7 @@ impl Validator {
                     indent,
                     formatter,
                     lsp,
+                    comment_prefix,
                 },
             );
         }
@@ -599,6 +649,14 @@ fn into_table(value: toml::Value) -> Option<toml::Table> {
 fn text(value: toml::Value) -> Option<String> {
     match value {
         toml::Value::String(text) if !text.trim().is_empty() => Some(text),
+        _ => None,
+    }
+}
+
+/// 改行を含まない文字列。前後の空白は、コメントの判定と追加で使わないため取り除く。
+fn line_comment_prefix(value: toml::Value) -> Option<String> {
+    match value {
+        toml::Value::String(text) if !text.contains(['\n', '\r']) => Some(text.trim().to_string()),
         _ => None,
     }
 }

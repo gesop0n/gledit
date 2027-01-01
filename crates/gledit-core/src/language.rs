@@ -12,7 +12,7 @@ use tree_sitter::{Language, Query, QueryError};
 use crate::render::TokenKind;
 
 /// 言語キーと、そのファイル名、拡張子。インデント、フォーマッタ、LSP、構文ハイライト、
-/// 括弧の対応は、このキーで言語を引く。
+/// 括弧の対応、行コメントの記号は、このキーで言語を引く。
 const LANGUAGE_FILES: &[(&str, &[&str], &[&str])] = &[
     ("go", &[], &["go"]),
     (
@@ -30,6 +30,29 @@ const LANGUAGE_FILES: &[(&str, &[&str], &[&str])] = &[
     ("javascript", &[], &["js", "jsx"]),
     ("typescript", &[], &["ts", "tsx"]),
     ("java", &[], &["java"]),
+    ("swift", &[], &["swift"]),
+    (
+        "sh",
+        &[
+            ".bashrc",
+            ".bash_profile",
+            ".profile",
+            ".zshrc",
+            ".zprofile",
+            ".zshenv",
+            ".envrc",
+        ],
+        &["sh", "bash", "zsh"],
+    ),
+    ("python", &[], &["py", "pyi"]),
+    ("ruby", &["Gemfile", "Rakefile"], &["rb"]),
+    (
+        "dockerfile",
+        &["Dockerfile", "Containerfile"],
+        &["dockerfile"],
+    ),
+    ("lua", &[], &["lua"]),
+    ("sql", &[], &["sql"]),
 ];
 
 /// `path` の言語キー。ファイル名が一致する言語を優先し、次に拡張子で選ぶ。対応する言語が

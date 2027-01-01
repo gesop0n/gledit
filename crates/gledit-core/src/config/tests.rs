@@ -289,12 +289,102 @@ fn file_names_and_extensions_share_one_language_key() {
         ("a.yml", Some("yaml")),
         ("a.jsx", Some("javascript")),
         ("a.tsx", Some("typescript")),
+        ("a.bash", Some("sh")),
+        ("dir/.zshrc", Some("sh")),
+        ("a.pyi", Some("python")),
+        ("Gemfile", Some("ruby")),
+        ("dir/Dockerfile", Some("dockerfile")),
         ("a.unknown", None),
         ("go", None),
     ];
 
     for (name, key) in cases {
         assert_eq!(language_key_for_path(Path::new(name)), key, "{name}");
+    }
+}
+
+fn comment_prefix<'a>(config: &'a Config, name: &str) -> Option<&'a str> {
+    config.comment_prefix_for_path(Path::new(name))
+}
+
+#[test]
+fn each_language_has_a_built_in_line_comment_prefix() {
+    let config = Config::default();
+    let cases: [(&str, &[&str]); 3] = [
+        (
+            "//",
+            &[
+                "main.go",
+                "a.c",
+                "a.h",
+                "a.cpp",
+                "lib.rs",
+                "a.js",
+                "a.jsx",
+                "a.ts",
+                "a.tsx",
+                "Main.java",
+                "a.swift",
+            ],
+        ),
+        (
+            "#",
+            &[
+                "flake.nix",
+                "Cargo.toml",
+                "Makefile",
+                "a.yaml",
+                "a.sh",
+                "a.py",
+                "a.rb",
+                "Dockerfile",
+            ],
+        ),
+        ("--", &["a.lua", "a.sql"]),
+    ];
+
+    for (prefix, names) in cases {
+        for name in names {
+            assert_eq!(comment_prefix(&config, name), Some(prefix), "{name}");
+        }
+    }
+    for name in ["a.json", "README.md", "notes.txt"] {
+        assert_eq!(comment_prefix(&config, name), None, "{name}");
+    }
+}
+
+#[test]
+fn a_comment_prefix_can_be_replaced_added_or_disabled() {
+    let config = valid(
+        r#"
+        [languages.rust]
+        comment_prefix = "///"
+
+        [languages.json]
+        comment_prefix = " // "
+
+        [languages.python]
+        comment_prefix = ""
+        "#,
+    );
+
+    assert_eq!(comment_prefix(&config, "lib.rs"), Some("///"));
+    assert_eq!(comment_prefix(&config, "a.json"), Some("//"));
+    assert_eq!(comment_prefix(&config, "a.py"), None);
+    assert_eq!(comment_prefix(&config, "main.go"), Some("//"));
+}
+
+#[test]
+fn an_invalid_comment_prefix_falls_back_to_the_built_in_one() {
+    for value in ["1", "\"#\\n\""] {
+        let (config, warnings) = loaded(&format!("[languages.rust]\ncomment_prefix = {value}\n"));
+
+        assert_eq!(
+            warnings,
+            ["languages.rust.comment_prefix must be a string without line breaks"],
+            "{value}"
+        );
+        assert_eq!(comment_prefix(&config, "lib.rs"), Some("//"), "{value}");
     }
 }
 
@@ -325,7 +415,7 @@ fn unknown_keys_are_reported_and_the_rest_is_applied() {
         [theme.colors]
         backgroud = "#000000"
 
-        [languages.python]
+        [languages.haskell]
         indent = { width = 4 }
 
         [languages.go]
@@ -343,7 +433,7 @@ fn unknown_keys_are_reported_and_the_rest_is_applied() {
             "unknown key theme.colors.backgroud",
             "unknown key languages.go.formatter.command",
             "unknown key languages.go.linter",
-            "unknown language languages.python",
+            "unknown language languages.haskell",
             "unknown key colour",
         ]
     );

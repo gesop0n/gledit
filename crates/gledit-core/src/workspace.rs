@@ -47,6 +47,8 @@ mod directory_tests;
 #[cfg(test)]
 mod document_hunks_tests;
 #[cfg(test)]
+mod editing_shortcuts_tests;
+#[cfg(test)]
 mod editing_tests;
 #[cfg(test)]
 mod external_open_tests;
@@ -1053,9 +1055,14 @@ impl Workspace {
             .expect("a view refers to an open document");
         let line_ending = entry.line_ending();
         let syntax = entry.syntax();
+        let comment_prefix = entry
+            .file
+            .as_ref()
+            .and_then(|file| self.settings.config().comment_prefix_for_path(&file.path));
         Editor {
             line_ending,
             syntax,
+            comment_prefix,
             document: &mut entry.document,
             view,
             vim: &mut self.vim,

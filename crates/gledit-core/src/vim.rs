@@ -143,6 +143,10 @@ pub enum Operator {
     Dedent {
         levels: usize,
     },
+    /// `gc`。対象の行のコメントを切り替える（ADR-0044）。
+    ToggleComment,
+    /// Visualモードの `~`。大文字と小文字を入れ替える。
+    SwapCase,
 }
 
 impl Operator {
@@ -151,13 +155,20 @@ impl Operator {
         matches!(self, Self::Indent { .. } | Self::Dedent { .. })
     }
 
-    const fn key(self) -> char {
+    /// 文字単位の選択でも、行全体を対象にする演算子か。
+    pub(crate) const fn covers_whole_lines(self) -> bool {
+        self.is_shift() || matches!(self, Self::ToggleComment)
+    }
+
+    const fn keys(self) -> &'static str {
         match self {
-            Self::Delete => 'd',
-            Self::Change => 'c',
-            Self::Yank => 'y',
-            Self::Indent { .. } => '>',
-            Self::Dedent { .. } => '<',
+            Self::Delete => "d",
+            Self::Change => "c",
+            Self::Yank => "y",
+            Self::Indent { .. } => ">",
+            Self::Dedent { .. } => "<",
+            Self::ToggleComment => "gc",
+            Self::SwapCase => "~",
         }
     }
 }
@@ -423,6 +434,16 @@ pub enum RepeatableAction {
         keep_register: bool,
         count: usize,
     },
+    ReplaceChar {
+        ch: char,
+        count: usize,
+    },
+    JoinLines {
+        count: usize,
+    },
+    SwapCase {
+        count: usize,
+    },
 }
 
 /// カーソル行を表示範囲のどこに置くか。
@@ -466,6 +487,20 @@ pub enum EditorCommand {
     DeleteChar {
         count: usize,
         register: RegisterName,
+    },
+    /// `r`。カーソル位置から `count` 書記素を `ch` に置き換える。`ch` が `\n` の場合は、
+    /// まとめて1つの改行にする。
+    ReplaceChar {
+        ch: char,
+        count: usize,
+    },
+    /// `J`。カーソル行から `count` 行（2未満は2行）を1行にする。
+    JoinLines {
+        count: usize,
+    },
+    /// Normalモードの `~`。カーソル位置から `count` 書記素の大文字と小文字を入れ替える。
+    SwapCase {
+        count: usize,
     },
     Paste {
         before: bool,
@@ -610,6 +645,8 @@ enum PendingPrefix {
     Bracket {
         forward: bool,
     },
+    /// `r` の後の、置き換える文字の待ち。
+    ReplaceChar,
 }
 
 impl PendingPrefix {
@@ -629,6 +666,7 @@ impl PendingPrefix {
             Self::Window => "Ctrl+w",
             Self::Bracket { forward: true } => "]",
             Self::Bracket { forward: false } => "[",
+            Self::ReplaceChar => "r",
         }
     }
 }
@@ -669,7 +707,7 @@ impl PendingInput {
             keys.push_str(&count.to_string());
         }
         if let Some(operator) = self.operator {
-            keys.push(operator.key());
+            keys.push_str(operator.keys());
         }
         if let Some(count) = self.operator_count {
             keys.push_str(&count.to_string());
@@ -1061,6 +1099,7 @@ impl VimState {
             'd' | 'x' => self.finish_visual_operator(Operator::Delete),
             'c' => self.finish_visual_operator(Operator::Change),
             'y' => self.finish_visual_operator(Operator::Yank),
+            '~' => self.finish_visual_operator(Operator::SwapCase),
             '>' | '<' => {
                 let levels = self.pending.effective_count();
                 self.finish_visual_operator(if ch == '>' {
@@ -1176,11 +1215,37 @@ impl VimState {
         VimOutcome::Command(command)
     }
 
+    /// `r` に続くキー。文字、`Enter`、`Tab` 以外は、置き換えを取り消す。
+    fn handle_replace_char_key(&mut self, key: KeyEvent) -> VimOutcome {
+        let count = self.pending.effective_count();
+        self.pending.clear();
+        if key.modifiers.ctrl || key.modifiers.meta {
+            return VimOutcome::Ignored;
+        }
+        let ch = match key.code {
+            KeyCode::Char(ch) => ch,
+            KeyCode::Enter => '\n',
+            KeyCode::Tab => '\t',
+            _ => return VimOutcome::Ignored,
+        };
+        self.record_command(
+            RepeatableAction::ReplaceChar { ch, count },
+            EditorCommand::ReplaceChar { ch, count },
+        )
+    }
+
+    /// レジスタを使わない編集コマンドを、ドットリピートの対象にして返す。
+    fn record_command(&mut self, action: RepeatableAction, command: EditorCommand) -> VimOutcome {
+        self.set_last_edit(LastEdit::new(action, RegisterName::Unnamed));
+        VimOutcome::Command(command)
+    }
+
     fn handle_normal_key(&mut self, key: KeyEvent) -> VimOutcome {
         match self.pending.prefix {
             Some(PendingPrefix::Leader) => return self.handle_leader_key(key),
             Some(PendingPrefix::LeaderHunk) => return self.handle_leader_hunk_key(key),
             Some(PendingPrefix::Window) => return self.handle_window_key(key),
+            Some(PendingPrefix::ReplaceChar) => return self.handle_replace_char_key(key),
             _ => {}
         }
 
@@ -1273,6 +1338,9 @@ impl VimState {
                 '<' if matches!(op, Operator::Dedent { .. }) => {
                     return self.finish_operator(op, OperatorTarget::CurrentLine);
                 }
+                'c' if op == Operator::ToggleComment => {
+                    return self.finish_operator(op, OperatorTarget::CurrentLine);
+                }
                 _ => {
                     if let Some(motion) = self.pending.motion_for_key(ch) {
                         return self.finish_operator(op, OperatorTarget::Motion(motion));
@@ -1304,6 +1372,29 @@ impl VimState {
             '<' => {
                 self.pending.operator = Some(Operator::Dedent { levels: 1 });
                 VimOutcome::Pending
+            }
+            'D' => self.finish_operator(Operator::Delete, OperatorTarget::Motion(Motion::LineEnd)),
+            'C' => self.finish_operator(Operator::Change, OperatorTarget::Motion(Motion::LineEnd)),
+            'S' => self.finish_operator(Operator::Change, OperatorTarget::CurrentLine),
+            'r' => {
+                self.pending.prefix = Some(PendingPrefix::ReplaceChar);
+                VimOutcome::Pending
+            }
+            'J' => {
+                let count = self.pending.effective_count();
+                self.pending.clear();
+                self.record_command(
+                    RepeatableAction::JoinLines { count },
+                    EditorCommand::JoinLines { count },
+                )
+            }
+            '~' => {
+                let count = self.pending.effective_count();
+                self.pending.clear();
+                self.record_command(
+                    RepeatableAction::SwapCase { count },
+                    EditorCommand::SwapCase { count },
+                )
             }
             'i' => self.enter_insert(InsertPosition::BeforeCursor),
             'a' => self.enter_insert(InsertPosition::AfterCursor),
@@ -1458,6 +1549,14 @@ impl VimState {
                     VimOutcome::Pending
                 }
                 PendingPrefix::G if ch == 'g' => self.finish_motion(Motion::DocumentStart, visual),
+                PendingPrefix::G if ch == 'c' && self.pending.operator.is_none() => {
+                    if visual {
+                        self.finish_visual_operator(Operator::ToggleComment)
+                    } else {
+                        self.pending.operator = Some(Operator::ToggleComment);
+                        VimOutcome::Pending
+                    }
+                }
                 PendingPrefix::G
                     if matches!(ch, 'd' | 'r' | 'y' | 'I')
                         && !visual
@@ -1617,9 +1716,11 @@ impl VimState {
                 self.mode = VimMode::Insert;
                 self.active_recording = Some(edit);
             }
-            Operator::Delete | Operator::Indent { .. } | Operator::Dedent { .. } => {
-                self.set_last_edit(edit)
-            }
+            Operator::Delete
+            | Operator::Indent { .. }
+            | Operator::Dedent { .. }
+            | Operator::ToggleComment
+            | Operator::SwapCase => self.set_last_edit(edit),
             Operator::Yank => {}
         }
 

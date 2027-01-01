@@ -480,3 +480,24 @@ fn a_wider_viewport_after_a_resize_keeps_the_horizontal_position_within_the_line
     assert_eq!(ws.view().scroll_left_column(), left);
     assert!(left.0 > 0 && left.0 < 40, "{left:?}");
 }
+
+#[test]
+fn reload_changes_the_comment_prefix_used_by_gc() {
+    let dir = TempDir::new();
+    let rust = dir.file("lib.rs", "x");
+    let mut ws = configured("");
+    edit(&mut ws, &rust);
+
+    reload(&mut ws, "[languages.rust]\ncomment_prefix = \"#\"\n");
+    press(&mut ws, "gcc");
+    assert_eq!(text(&ws), "# x");
+    press(&mut ws, "gcc");
+
+    reload(&mut ws, "[languages.rust]\ncomment_prefix = \"\"\n");
+    press(&mut ws, "gcc");
+    assert_eq!(text(&ws), "x");
+
+    reload(&mut ws, "");
+    press(&mut ws, "gcc");
+    assert_eq!(text(&ws), "// x");
+}

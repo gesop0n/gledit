@@ -50,10 +50,9 @@ impl IndentStyle {
     /// `indent`（空白とタブの並び）を `levels` 段深くした文字列。負の値は浅くする。
     pub(crate) fn shift(self, indent: &str, levels: isize) -> String {
         let width = self.width();
-        let columns = indent.chars().fold(0, |column, ch| match ch {
-            '\t' => column + width - column % width,
-            _ => column + 1,
-        });
+        let columns = indent
+            .chars()
+            .fold(0, |column, ch| column_after(column, ch, width));
         self.whitespace(columns.saturating_add_signed(levels.saturating_mul(width as isize)))
     }
 
@@ -62,6 +61,14 @@ impl IndentStyle {
             Self::Tabs { width } => "\t".repeat(columns / width) + &" ".repeat(columns % width),
             Self::Spaces { .. } => " ".repeat(columns),
         }
+    }
+}
+
+/// 表示列 `column` に置いたインデントの文字 `ch`（空白かタブ）の、次の表示列。
+pub(crate) fn column_after(column: usize, ch: char, tab_width: usize) -> usize {
+    match ch {
+        '\t' => column + tab_width - column % tab_width,
+        _ => column + 1,
     }
 }
 

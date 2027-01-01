@@ -1,5 +1,7 @@
 //! Vim command execution on one document seen through one view.
 
+mod shortcuts;
+
 use std::ops::Range;
 
 use crate::file_io::LineEnding;
@@ -54,6 +56,8 @@ pub(crate) struct Editor<'a> {
     pub(crate) indent: IndentStyle,
     /// 括弧やクォートの対応で使う、文字列とコメントの書き方。
     pub(crate) syntax: Syntax,
+    /// `gc` で使う行コメントの記号。言語に定義がなければ `None`。
+    pub(crate) comment_prefix: Option<&'a str>,
 }
 
 impl Editor<'_> {
@@ -92,6 +96,21 @@ impl Editor<'_> {
                 register,
             } => {
                 if !self.execute_paste(before, count, register) {
+                    self.vim.abort_edit();
+                }
+            }
+            EditorCommand::ReplaceChar { ch, count } => {
+                if !self.replace_chars(ch, count) {
+                    self.vim.abort_edit();
+                }
+            }
+            EditorCommand::JoinLines { count } => {
+                if !self.join_lines(count) {
+                    self.vim.abort_edit();
+                }
+            }
+            EditorCommand::SwapCase { count } => {
+                if !self.swap_case_at_cursor(count) {
                     self.vim.abort_edit();
                 }
             }
@@ -430,7 +449,8 @@ impl Editor<'_> {
         self.view.set_goal_column(None);
     }
 
-    /// Returns `false` when the motion or text object of `target` does not exist.
+    /// `target` の移動やテキストオブジェクトがない場合と、コメントの切り替えが本文を変えない場合は
+    /// `false` を返す。
     fn execute_operator(
         &mut self,
         operator: Operator,
@@ -442,12 +462,20 @@ impl Editor<'_> {
         let Some(range) = self.resolve_operator_range(operator, cursor, target, count) else {
             return false;
         };
-        self.apply_operator(operator, range, register);
-        true
+        let keep_indent = target == OperatorTarget::CurrentLine;
+        self.apply_operator(operator, range, register, keep_indent)
     }
 
-    /// `Change` leaves the transaction open for the text typed afterwards.
-    fn apply_operator(&mut self, operator: Operator, range: OperatorRange, register: RegisterName) {
+    /// `Change` は、続けて入力する文字のためにトランザクションを閉じない。`keep_indent` は、
+    /// 行単位の変更で先頭の行のインデントを残す。コメントの切り替えが本文を変えない場合は、
+    /// ドットリピートの対象にしないように `false` を返す。
+    fn apply_operator(
+        &mut self,
+        operator: Operator,
+        range: OperatorRange,
+        register: RegisterName,
+        keep_indent: bool,
+    ) -> bool {
         match operator {
             Operator::Yank => self.store_register(&range, register, true),
             Operator::Delete => match range {
@@ -462,7 +490,7 @@ impl Editor<'_> {
                 OperatorRange::Lines { first, last } => {
                     let bytes = self.line_delete_range(first, last);
                     if bytes.is_empty() {
-                        return;
+                        return true;
                     }
                     self.store_register(&range, register, false);
                     self.edit_and_place_cursor(TextEdit::delete(bytes), |editor| {
@@ -475,7 +503,16 @@ impl Editor<'_> {
                 let bytes = match range {
                     OperatorRange::Chars(bytes) => bytes,
                     // Keep the last line break so that typing stays on its own line.
-                    OperatorRange::Lines { first, last } => self.line_content_range(first, last),
+                    OperatorRange::Lines { first, last } => {
+                        // `cc` と `S` は、Vimの `autoindent` と同じくインデントを残す。
+                        let indent = if keep_indent {
+                            leading_whitespace(&self.line_text(first)).len()
+                        } else {
+                            0
+                        };
+                        let start = ByteOffset(self.line_start(first).0 + indent);
+                        start..self.line_end(last)
+                    }
                 };
                 let sel_before = self.view.selection();
                 let sel_after = Selection::cursor(bytes.start);
@@ -487,7 +524,10 @@ impl Editor<'_> {
             }
             Operator::Indent { levels } => self.shift_lines(range, levels as isize),
             Operator::Dedent { levels } => self.shift_lines(range, -(levels as isize)),
+            Operator::ToggleComment => return self.toggle_comment(range),
+            Operator::SwapCase => self.swap_case_range(range),
         }
+        true
     }
 
     /// `range` の各行のインデントを `levels` 段変更する。インデントの演算子の対象は常に行。
@@ -547,8 +587,8 @@ impl Editor<'_> {
 
     fn execute_visual_operator(&mut self, operator: Operator, register: RegisterName) {
         let selection = self.view.selection();
-        // インデントは、文字単位の選択でも行全体が対象になる。
-        let granularity = if operator.is_shift() {
+        // インデントとコメントの切り替えは、文字単位の選択でも行全体が対象になる。
+        let granularity = if operator.covers_whole_lines() {
             SelectionGranularity::Line
         } else {
             self.view.granularity()
@@ -567,8 +607,8 @@ impl Editor<'_> {
             self.store_register(&range, register, true);
             let cursor = self.clamp_normal_cursor(start);
             self.view.set_selection(Selection::cursor(cursor));
-        } else {
-            self.apply_operator(operator, range, register);
+        } else if !self.apply_operator(operator, range, register, false) {
+            self.vim.abort_edit();
         }
         self.view.set_goal_column(None);
     }
@@ -718,12 +758,22 @@ impl Editor<'_> {
             } => {
                 let range = self.resolve_operator_range(operator, sel_before.head, target, count);
                 if let Some(range) = range {
-                    self.repeat_operator(operator, range, &last_edit);
+                    let keep_indent = target == OperatorTarget::CurrentLine;
+                    self.repeat_operator(operator, range, &last_edit, keep_indent);
                 }
             }
             RepeatableAction::Visual { operator, extent } => {
                 let range = self.range_for_extent(sel_before.head, extent);
-                self.repeat_operator(operator, range, &last_edit);
+                self.repeat_operator(operator, range, &last_edit, false);
+            }
+            RepeatableAction::ReplaceChar { ch, count } => {
+                self.replace_chars(ch, count);
+            }
+            RepeatableAction::JoinLines { count } => {
+                self.join_lines(count);
+            }
+            RepeatableAction::SwapCase { count } => {
+                self.swap_case_at_cursor(count);
             }
             RepeatableAction::VisualPaste {
                 extent,
@@ -742,8 +792,14 @@ impl Editor<'_> {
         self.document.commit_transaction(final_sel);
     }
 
-    fn repeat_operator(&mut self, operator: Operator, range: OperatorRange, last_edit: &LastEdit) {
-        self.apply_operator(operator, range, last_edit.register);
+    fn repeat_operator(
+        &mut self,
+        operator: Operator,
+        range: OperatorRange,
+        last_edit: &LastEdit,
+        keep_indent: bool,
+    ) {
+        self.apply_operator(operator, range, last_edit.register, keep_indent);
         if operator == Operator::Change {
             self.replay_insert(last_edit);
         }
@@ -824,7 +880,14 @@ impl Editor<'_> {
             }
             Motion::LineStart => self.line_start(point.line),
             Motion::FirstNonBlank => self.first_non_blank_on_line(point.line),
-            Motion::LineEnd => self.line_end(point.line),
+            // `{count}$` は count-1 行下の行末。Vimと同じく、最終行からは下へ進めない。
+            Motion::LineEnd => {
+                if count > 1 && point.line + 1 >= line_count {
+                    return None;
+                }
+                let line = point.line.saturating_add(count.saturating_sub(1));
+                self.line_end(line.min(line_count - 1))
+            }
             Motion::DocumentStart => {
                 let line = count.saturating_sub(1).min(line_count - 1);
                 self.first_non_blank_on_line(line)
@@ -900,6 +963,17 @@ impl Editor<'_> {
                 if motion == Motion::MatchingBracket {
                     let end = buf.next_grapheme_boundary(cursor.max(to));
                     return Some(OperatorRange::Chars(cursor.min(to)..end));
+                }
+                // Vimの `d` と同じく、複数行にわたる `d$` と `D` は、始点の前が空白だけなら
+                // 行単位にする。
+                if operator == Operator::Delete && motion == Motion::LineEnd {
+                    let last = buf.byte_to_point(to).line;
+                    if last > cursor_line && self.only_blanks_before(cursor_line, cursor) {
+                        return Some(OperatorRange::Lines {
+                            first: cursor_line,
+                            last,
+                        });
+                    }
                 }
                 if operator == Operator::Delete
                     && matches!(motion, Motion::ParagraphBackward | Motion::ParagraphForward)
