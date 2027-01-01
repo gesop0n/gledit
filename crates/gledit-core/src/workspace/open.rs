@@ -191,7 +191,7 @@ impl Workspace {
             self.launch_file_directory = first.parent().map(Path::to_path_buf);
         }
         self.cancel_waiting_quit();
-        self.cancel_definition();
+        self.cancel_lsp_request();
         self.external_opens.interrupted = false;
         self.external_opens.paths.extend(files);
         self.start_external_open();
@@ -280,8 +280,8 @@ impl Workspace {
         position: Option<TargetPosition>,
         discard: Option<(DocumentId, DocumentRevision)>,
     ) {
-        // 後から開いたファイルを優先するため、読み込み中の要求と定義の要求は破棄する。
-        self.cancel_definition();
+        // 後から開いたファイルを優先するため、読み込み中の要求とLSPの要求は破棄する。
+        self.cancel_lsp_request();
         self.pending_open = None;
         if let Some(document) = self.find_document(&path) {
             let from = self.current_place();

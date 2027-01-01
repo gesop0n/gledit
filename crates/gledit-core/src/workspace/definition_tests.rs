@@ -1,4 +1,4 @@
-//! 定義ジャンプ `gd`（ADR-0024）の振る舞い。
+//! 定義ジャンプ `gd`（ADR-0024）と、カーソル位置から起動する要求の管理（ADR-0028）の振る舞い。
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -10,6 +10,7 @@ use super::lifecycle_tests::{point, status, text, titles};
 use super::lsp_tests::{Started, request_id, response, started, summary};
 use super::picker_tests::{labels, selected_label, write};
 use super::{Overlay, Workspace};
+use crate::lsp::LspRequestKind;
 use crate::{
     JsonRpcError, JsonRpcId, JsonRpcMessage, KeyCode, KeyEvent, LspCommand, LspEvent, TaskSlot,
     VimMode, WorkspaceEffect, WorkspaceEvent, file_uri,
@@ -493,7 +494,7 @@ fn a_definition_is_labelled_with_its_workspace_path_or_else_its_absolute_path() 
 #[test]
 fn an_operation_while_waiting_discards_the_response() {
     type Action = fn(&mut Session);
-    let actions: [(&str, Action); 13] = [
+    let actions: [(&str, Action); 14] = [
         ("cursor move", |s| s.keys("l")),
         ("move and return", |s| s.keys("lh")),
         ("edit", |s| s.keys("x")),
@@ -512,6 +513,7 @@ fn an_operation_while_waiting_discards_the_response() {
             s.keys("\x1b");
         }),
         ("git view", |s| s.keys(" g")),
+        ("file tree", |s| s.keys(" e")),
         ("another file", |s| s.open_file("other.go")),
         ("closing the document", |s| s.keys(":bd\n")),
     ];
@@ -527,6 +529,27 @@ fn an_operation_while_waiting_discards_the_response() {
         session.respond(id, session.definition_in_main());
 
         assert_eq!(session.place(), before, "{name}");
+    }
+}
+
+#[test]
+fn a_search_that_has_not_moved_the_cursor_yet_discards_the_response() {
+    for key in ["*", "#", "n", "N"] {
+        let mut session = Session::at_call();
+        // 一度検索してから強調を消して本文を変え、次の検索が結果を待つようにする。
+        session.keys("*:noh\nggA x\x1bgg3j0fh");
+        assert_eq!(session.at(), main_go(3, CALL_BYTE), "{key}");
+        let id = session.gd();
+
+        type_keys(&mut session.ws, key);
+        let search = session.ws.take_effects();
+        let before = session.place();
+        let response = session.response_event(id, session.location("main.go", 0, 0));
+        session.ws.handle_event(WorkspaceEvent::Lsp(response));
+        assert_eq!(session.place(), before, "{key}");
+
+        session.run(search);
+        assert_eq!(session.at(), main_go(5, DEFINITION_BYTE), "{key}");
     }
 }
 
@@ -799,4 +822,52 @@ fn a_discarded_or_timed_out_request_is_no_longer_awaited_from_the_server() {
     });
 
     assert_eq!(awaited, [false, false, false, true]);
+}
+
+#[test]
+fn a_request_of_another_kind_replaces_the_waiting_one() {
+    let mut session = Session::ready_with(
+        &[("main.go", MAIN)],
+        json!({"definitionProvider": true, "hoverProvider": true}),
+    );
+    session.keys("3jfh");
+    let definition = session.gd();
+
+    session.ws.request_at_cursor(LspRequestKind::Hover);
+    session.drive();
+
+    let response = session.response_event(definition, session.definition_in_main());
+    assert!(session.ws.lsp.manager.handle_event(response).is_none());
+    // 取り消した要求の時間切れは知らせず、後の要求の時間切れは種別の名前で知らせる。
+    session.time_out(0);
+    assert_eq!(status(&session.ws), "");
+    session.time_out(0);
+    assert_eq!(status(&session.ws), "LSP: hover timed out");
+}
+
+#[test]
+fn a_request_that_gets_no_definition_keeps_a_save_failure_on_screen() {
+    type Answer = fn(&mut Session, i64);
+    let answers: [(&str, Answer); 3] = [
+        ("error", |s, id| s.respond_error(id, "boom")),
+        ("timeout", |s, _| s.time_out(0)),
+        ("unsupported", |s, _| {
+            s.ws.request_at_cursor(LspRequestKind::References);
+            s.drive();
+        }),
+    ];
+    for (name, answer) in answers {
+        let mut session = Session::at_call();
+        let id = session.gd();
+        // 外部で変更されたファイルの保存は失敗する。
+        write(&session.dir, "main.go", "changed\n");
+        session.ws.save(false);
+        session.drive();
+        let failure = status(&session.ws).to_string();
+        assert!(failure.contains(":w!"), "{failure}");
+
+        answer(&mut session, id);
+
+        assert_eq!(status(&session.ws), failure, "{name}");
+    }
 }

@@ -16,6 +16,7 @@ mod ime;
 mod jump;
 mod lifecycle;
 mod lsp;
+mod lsp_request;
 mod open;
 mod panes;
 mod picker;
@@ -88,6 +89,7 @@ use crate::history::Splice;
 use crate::indent::IndentStyle;
 use crate::jump::{JumpDirection, JumpList};
 use crate::language::{LanguageDefinition, LanguageRegistry};
+use crate::lsp::LspRequestKind;
 use crate::pair::Syntax;
 use crate::pane::{PaneId, PaneTree};
 use crate::project::ProjectScope;
@@ -100,12 +102,12 @@ use crate::vim::{
 use crate::{DisplayColumn, Document, DocumentId, EditorView, ViewId};
 
 use config::Settings;
-use definition::PendingDefinition;
 use file_tree::FileTreeState;
 use files::{DiskStatus, InFlightSave, PendingReload, SaveKind, SaveRequest, SaveTarget};
 use git::GitState;
 use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
 use lsp::LspState;
+use lsp_request::PendingLspRequest;
 use open::{ExternalOpens, PendingGoto, PendingOpen};
 use panes::Pane;
 use picker::Picker;
@@ -272,8 +274,8 @@ pub struct Workspace {
     pending_open: Option<PendingOpen>,
     external_opens: ExternalOpens,
     pending_goto: Option<PendingGoto>,
-    /// 応答を待っている定義ジャンプ。
-    definition: Option<PendingDefinition>,
+    /// 応答を待っている、カーソル位置から起動したLSPのリクエスト（ADR-0028）。
+    lsp_request: Option<PendingLspRequest>,
     /// 実行中の保存。タブを閉じた文書の保存も、終わるまで残る。
     saves_in_flight: HashMap<RequestId, SaveTarget>,
     /// 実行中のファイル操作。
@@ -334,7 +336,7 @@ impl Workspace {
             pending_open: None,
             external_opens: ExternalOpens::default(),
             pending_goto: None,
-            definition: None,
+            lsp_request: None,
             saves_in_flight: HashMap::new(),
             file_operations: HashSet::new(),
             quit_after_save: None,
@@ -472,7 +474,7 @@ impl Workspace {
         self.refresh_syntax();
         self.sync_language_servers();
         // キー以外の操作、読み込みの結果、サーバーの停止で条件が変わった場合も取り消す。
-        self.cancel_stale_definition();
+        self.cancel_stale_lsp_request();
         self.forget_stale_diagnostic();
         if let Some(text) = self.registers.take_clipboard_write() {
             self.effects.push(WorkspaceEffect::WriteClipboard(text));
@@ -721,7 +723,7 @@ impl Workspace {
             self.report_canceled_quit();
         }
         // 移動して戻る操作でも取り消せるように、キーごとに確かめる。
-        self.cancel_stale_definition();
+        self.cancel_stale_lsp_request();
         outcome
     }
 
@@ -764,10 +766,13 @@ impl Workspace {
                 self.confirm_search(direction, &pattern);
             }
             EditorCommand::SearchNext { reverse, count } => {
+                // 検索結果を待つ間はカーソルが動かず、表示の照合では要求を取り消せない。
+                self.cancel_lsp_request();
                 self.interrupt_pending_open();
                 self.search_next(reverse, count, waiting_jump);
             }
             EditorCommand::SearchWord { direction, count } => {
+                self.cancel_lsp_request();
                 self.interrupt_pending_open();
                 self.search_word(direction, count);
             }
@@ -775,7 +780,7 @@ impl Workspace {
             EditorCommand::JumpForward => self.navigate_jumps(JumpDirection::Newer),
             EditorCommand::MoveToPane(direction) => self.move_to_pane(direction),
             EditorCommand::NextPane => self.cycle_panes(),
-            EditorCommand::GoToDefinition => self.go_to_definition(),
+            EditorCommand::GoToDefinition => self.request_at_cursor(LspRequestKind::Definition),
             EditorCommand::GoToDiagnostic { forward } => self.jump_to_diagnostic(forward),
             EditorCommand::ExecuteExCommand(ex) => {
                 self.command_composition = None;

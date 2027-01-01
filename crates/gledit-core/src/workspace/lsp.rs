@@ -247,14 +247,14 @@ impl Workspace {
                 entry.document.stop_change_tracking();
                 continue;
             };
-            if server.sync.change == SyncKind::None {
+            if server.capabilities.sync.change == SyncKind::None {
                 entry.document.stop_change_tracking();
             } else {
                 entry.document.start_change_tracking();
             }
             let uri = file_uri(&registered.path);
             let final_line_break = current_final_line_break(entry);
-            if server.sync.open_close {
+            if server.capabilities.sync.open_close {
                 let params = json!({"textDocument": {
                     "uri": uri,
                     "languageId": language_id(registered.language, &registered.path),
@@ -515,10 +515,12 @@ impl Workspace {
                 generation,
                 params,
             }) => self.receive_diagnostics(server, generation, &params),
-            // リクエストを送るのは定義ジャンプだけ。
-            Some(LspNotice::Response { request, result }) => {
-                self.on_definition_response(request, result);
-            }
+            Some(LspNotice::Response {
+                server,
+                generation,
+                request,
+                result,
+            }) => self.on_lsp_response(server, generation, request, result),
             None => {}
         }
     }

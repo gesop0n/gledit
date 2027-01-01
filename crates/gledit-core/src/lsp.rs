@@ -1,9 +1,10 @@
 //! 常駐する言語サーバーとの接続を管理する、純同期の状態機械（ADR-0020）と、文書同期の
-//! 通知（ADR-0022）、定義の応答の解釈（ADR-0024）。
+//! 通知（ADR-0022）、定義の応答の解釈（ADR-0024）、サーバーの対応機能（ADR-0028）。
 //!
 //! このクレートはプロセスを起動しない。状態機械は [`LspCommand`] で起動、送信、停止を指示し、
 //! 呼び出し側がその結果を [`LspEvent`] として返す。
 
+mod capabilities;
 mod definition;
 mod diagnostics;
 mod rpc;
@@ -16,6 +17,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+pub(crate) use capabilities::{LspRequestKind, ServerCapabilities};
 pub(crate) use definition::{DefinitionTarget, parse_definitions};
 pub use diagnostics::{DiagnosticSeverity, DocumentDiagnostic, DocumentDiagnostics};
 pub(crate) use diagnostics::{PublishedDiagnostics, parse_publish_diagnostics};
@@ -155,8 +157,10 @@ pub(crate) enum LspNotice {
         generation: ServerGeneration,
         params: Value,
     },
-    /// [`LspManager::request`] で送ったリクエストへの応答。
+    /// [`LspManager::request`] で送ったリクエストへの応答と、送ったサーバーのプロセス。
     Response {
+        server: LspServerId,
+        generation: ServerGeneration,
         request: RequestId,
         result: Result<Value, JsonRpcError>,
     },
@@ -189,10 +193,8 @@ struct Server {
     restarts: Vec<Instant>,
     /// 終了を確かめた後は、起動し直さずに `Failed` にする。
     fails_after_exit: bool,
-    /// `initialize` の応答で決まる文書同期の方式。
-    sync: TextDocumentSync,
-    /// `initialize` の応答の `capabilities.definitionProvider` があるか。
-    definition: bool,
+    /// `initialize` の応答で決まる対応機能。
+    capabilities: ServerCapabilities,
     /// 起動できなかったか、繰り返し終了した場合に表示した説明。
     failure: Option<String>,
 }
@@ -202,9 +204,7 @@ struct Server {
 pub(crate) struct ReadyServer {
     pub(crate) id: LspServerId,
     pub(crate) generation: ServerGeneration,
-    pub(crate) sync: TextDocumentSync,
-    /// `textDocument/definition` に対応する。
-    pub(crate) definition: bool,
+    pub(crate) capabilities: ServerCapabilities,
 }
 
 /// サーバーへリクエストを送れるかの判定。
@@ -246,8 +246,7 @@ impl LspManager {
             LspServerState::Ready => Availability::Ready(ReadyServer {
                 id: server.id,
                 generation: server.generation,
-                sync: server.sync,
-                definition: server.definition,
+                capabilities: server.capabilities,
             }),
             // `initialize` に失敗したサーバーは、終了を待つ間も失敗として扱う。
             LspServerState::Stopping if !server.fails_after_exit => Availability::Starting,
@@ -270,7 +269,7 @@ impl LspManager {
             .get(&server)
             .filter(|server| server.generation == generation)
             .filter(|server| server.state == LspServerState::Ready)
-            .map(|server| server.sync)
+            .map(|server| server.capabilities.sync)
     }
 
     /// `generation` のプロセスが準備を終えていれば、リクエストを送る指示を追加する。応答は
@@ -347,8 +346,7 @@ impl LspManager {
                         pending: HashMap::new(),
                         restarts: Vec::new(),
                         fails_after_exit: false,
-                        sync: TextDocumentSync::default(),
-                        definition: false,
+                        capabilities: ServerCapabilities::default(),
                         failure: None,
                     };
                     server.start(&mut self.next_generation, &mut self.commands);
@@ -604,7 +602,12 @@ impl Server {
                     return None;
                 };
                 if let Some(request) = self.pending.remove(&id) {
-                    return Some(LspNotice::Response { request, result });
+                    return Some(LspNotice::Response {
+                        server: self.id,
+                        generation: self.generation,
+                        request,
+                        result,
+                    });
                 }
                 if self.awaiting != Some(id) {
                     return None;
@@ -612,15 +615,8 @@ impl Server {
                 self.awaiting = None;
                 match (self.state, result) {
                     (LspServerState::Initializing, Ok(Value::Object(result))) => {
-                        let capabilities = result.get("capabilities");
-                        let capability =
-                            |name| capabilities.and_then(|capabilities| capabilities.get(name));
-                        self.sync =
-                            TextDocumentSync::from_capability(capability("textDocumentSync"));
-                        self.definition = matches!(
-                            capability("definitionProvider"),
-                            Some(Value::Bool(true) | Value::Object(_))
-                        );
+                        self.capabilities =
+                            ServerCapabilities::from_value(result.get("capabilities"));
                         self.notify("initialized", Some(json!({})), commands);
                         self.state = LspServerState::Ready;
                         None

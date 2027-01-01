@@ -103,8 +103,8 @@ impl Workspace {
     }
 
     pub(super) fn navigate_jumps(&mut self, direction: JumpDirection) {
-        // 読み込みを待つ移動は表示がまだ変わらないため、ここで定義の要求を取り消す。
-        self.cancel_definition();
+        // 読み込みを待つ移動は表示がまだ変わらないため、ここでLSPの要求を取り消す。
+        self.cancel_lsp_request();
         self.interrupt_pending_open();
         self.follow_jumps(direction);
     }
