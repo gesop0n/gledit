@@ -391,6 +391,7 @@ impl Workspace {
         self.git.drop_pending();
         self.file_tree.drop_pending();
         self.picker = Some(Picker::new(kind));
+        self.picker_generation += 1;
         match kind {
             Overlay::FilePicker => self.start_listing(),
             Overlay::BufferPicker => self.refresh_buffer_picker(),
@@ -398,6 +399,8 @@ impl Workspace {
             Overlay::GrepPicker => {}
             // 候補は [`Self::open_location_picker`] と [`Self::open_symbol_picker`] が設定する。
             Overlay::LocationPicker(_) | Overlay::DocumentSymbolPicker => {}
+            // 候補は言語サーバーの検索結果で、反映する処理はADR-0053で追加する。
+            Overlay::WorkspaceSymbolPicker => {}
             Overlay::DiagnosticsPicker => self.refresh_diagnostics_picker(),
         }
     }
@@ -584,6 +587,7 @@ impl Workspace {
 
     /// 検索語を変更した後に呼ぶ。変更前の検索語に対する操作は破棄する。
     fn on_query_changed(&mut self) {
+        self.picker_generation += 1;
         if let Some(picker) = &mut self.picker {
             picker.deferred = Deferred::default();
         }

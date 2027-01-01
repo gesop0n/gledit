@@ -111,7 +111,8 @@ impl GleditAppView {
             Overlay::FilePicker
             | Overlay::BufferPicker
             | Overlay::GrepPicker
-            | Overlay::DocumentSymbolPicker => {}
+            | Overlay::DocumentSymbolPicker
+            | Overlay::WorkspaceSymbolPicker => {}
         }
         Some(PickerContent {
             overlay,
@@ -406,6 +407,7 @@ fn header(overlay: Overlay, state: &PickerState, theme: &PickerTheme) -> Div {
         },
         Overlay::DiagnosticsPicker => "Diagnostics (Open Buffers)",
         Overlay::DocumentSymbolPicker => "Document Symbols",
+        Overlay::WorkspaceSymbolPicker => "Workspace Symbols",
     };
     let loading = if state.loading { "Loading…  " } else { "" };
     let truncated = if state.truncated { "Truncated  " } else { "" };
@@ -413,12 +415,18 @@ fn header(overlay: Overlay, state: &PickerState, theme: &PickerTheme) -> Div {
         // Grepには絞り込み前の件数がない。
         Overlay::GrepPicker if state.filtering => "Searching…".to_string(),
         Overlay::GrepPicker => state.matched.to_string(),
-        Overlay::LocationPicker(_) | Overlay::DiagnosticsPicker | Overlay::DocumentSymbolPicker
+        Overlay::LocationPicker(_)
+        | Overlay::DiagnosticsPicker
+        | Overlay::DocumentSymbolPicker
+        | Overlay::WorkspaceSymbolPicker
             if state.truncated && state.matched == state.total =>
         {
             format!("{}+", state.total)
         }
-        Overlay::LocationPicker(_) | Overlay::DiagnosticsPicker | Overlay::DocumentSymbolPicker
+        Overlay::LocationPicker(_)
+        | Overlay::DiagnosticsPicker
+        | Overlay::DocumentSymbolPicker
+        | Overlay::WorkspaceSymbolPicker
             if state.truncated =>
         {
             format!("{}/{}+", state.matched, state.total)
@@ -427,7 +435,8 @@ fn header(overlay: Overlay, state: &PickerState, theme: &PickerTheme) -> Div {
         | Overlay::BufferPicker
         | Overlay::LocationPicker(_)
         | Overlay::DiagnosticsPicker
-        | Overlay::DocumentSymbolPicker => {
+        | Overlay::DocumentSymbolPicker
+        | Overlay::WorkspaceSymbolPicker => {
             format!("{}/{}", state.matched, state.total)
         }
     };
@@ -468,6 +477,7 @@ fn footer(overlay: Overlay, theme: &PickerTheme) -> Div {
         Overlay::LocationPicker(_) => "Language server",
         Overlay::DiagnosticsPicker => "Open buffers",
         Overlay::DocumentSymbolPicker => "Document symbols",
+        Overlay::WorkspaceSymbolPicker => "Workspace symbols",
     };
     div()
         .flex()

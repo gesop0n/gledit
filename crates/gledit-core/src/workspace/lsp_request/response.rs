@@ -39,15 +39,16 @@ impl Workspace {
     /// 有効な待機中の要求が `matches` を満たせば、待つのをやめて種別を返す。
     fn take_lsp_request(
         &mut self,
-        matches: impl FnOnce(&PendingLspRequest) -> bool,
+        matches: impl Fn(&PendingLspRequest) -> bool,
     ) -> Option<LspRequestKind> {
-        self.cancel_stale_lsp_request();
-        let kind = self
-            .lsp_request
-            .as_ref()
-            .filter(|pending| matches(pending))?
-            .kind;
-        self.cancel_lsp_request();
+        self.cancel_stale_lsp_requests();
+        let (&slot, pending) = self
+            .lsp_requests
+            .iter()
+            .find(|(_, pending)| matches(pending))?;
+        let kind = pending.kind;
+        // 時間切れの要求は、サーバーではまだ処理中のことがあるため、取り消しの対象にする。
+        self.cancel_lsp_slot(slot);
         Some(kind)
     }
 
@@ -65,6 +66,12 @@ impl Workspace {
             LspRequestKind::Implementation => LocationPickerKind::Implementations,
             LspRequestKind::Hover => return self.show_hover(result, server, generation),
             LspRequestKind::DocumentSymbol => return self.show_document_symbols(result),
+            // 反映する画面と操作は、ADR-0053とPhase 6Bで追加する。
+            LspRequestKind::WorkspaceSymbol
+            | LspRequestKind::Completion
+            | LspRequestKind::PrepareRename
+            | LspRequestKind::Rename
+            | LspRequestKind::CodeAction => return,
         };
         self.apply_locations(kind, list, result);
     }

@@ -333,7 +333,7 @@ fn slot_is_wanted(workspace: &Workspace, slot: &TaskSlot) -> bool {
         // 古い結果は、Workspaceが無視する。
         TaskSlot::ReadDirectory(_) => true,
         // 取り消した要求の知らせは、Workspaceが無視する。
-        TaskSlot::LspRequestTimeout => true,
+        TaskSlot::LspRequestTimeout(_) => true,
         TaskSlot::DocumentDiff(document)
         | TaskSlot::LspRoot(document)
         | TaskSlot::LspSync(document)

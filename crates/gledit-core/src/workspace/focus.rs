@@ -31,6 +31,8 @@ pub enum Overlay {
     DiagnosticsPicker,
     /// アクティブな文書のシンボルの一覧（ADR-0045）。
     DocumentSymbolPicker,
+    /// ワークスペース全体のシンボルの検索（ADR-0053）。
+    WorkspaceSymbolPicker,
 }
 
 /// 位置の候補の一覧が並べる候補の種類。

@@ -1,6 +1,7 @@
 //! 常駐する言語サーバーとの接続を管理する、純同期の状態機械（ADR-0020）と、文書同期の
 //! 通知（ADR-0022）、位置の応答の解釈（ADR-0024、ADR-0030）、サーバーの対応機能（ADR-0028）、
-//! ホバーの応答の解釈（ADR-0032）、ドキュメント内シンボルの応答の解釈（ADR-0045）。
+//! ホバーの応答の解釈（ADR-0032）、ドキュメント内シンボルの応答の解釈（ADR-0045）、要求の
+//! 取り消し（ADR-0052）。
 //!
 //! このクレートはプロセスを起動しない。状態機械は [`LspCommand`] で起動、送信、停止を指示し、
 //! 呼び出し側がその結果を [`LspEvent`] として返す。
@@ -14,13 +15,14 @@ mod symbols;
 mod sync;
 mod uri;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-pub(crate) use capabilities::{LspRequestKind, ServerCapabilities};
+pub(crate) use capabilities::LspRequestKind;
+pub use capabilities::{CodeActionOptions, CompletionOptions, RenameOptions, ServerCapabilities};
 pub use diagnostics::{DiagnosticSeverity, DocumentDiagnostic, DocumentDiagnostics};
 pub(crate) use diagnostics::{PublishedDiagnostics, parse_publish_diagnostics};
 pub(crate) use hover::parse_hover;
@@ -152,6 +154,15 @@ impl LspEvent {
     }
 }
 
+/// 応答を待つのをやめた要求を、サーバーへも取り消すか（ADR-0052）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cancellation {
+    /// クライアントで応答を捨てるだけにする。
+    Local,
+    /// サーバーへ `$/cancelRequest` を送る。
+    Notify,
+}
+
 /// 状態機械がWorkspaceへ知らせること。
 pub(crate) enum LspNotice {
     /// ステータスバーに表示する説明。
@@ -193,7 +204,7 @@ struct Server {
     /// 応答を待っている `initialize` か `shutdown` のリクエスト。
     awaiting: Option<i64>,
     /// 応答を待っている、ほかのリクエスト。JSON-RPCの識別子ごとに、呼び出し元の要求を持つ。
-    pending: HashMap<i64, RequestId>,
+    pending: BTreeMap<i64, (RequestId, Cancellation)>,
     /// 直近の自動再起動の時刻。
     restarts: Vec<Instant>,
     /// 終了を確かめた後は、起動し直さずに `Failed` にする。
@@ -205,7 +216,7 @@ struct Server {
 }
 
 /// 準備を終えたサーバー。
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ReadyServer {
     pub(crate) id: LspServerId,
     pub(crate) generation: ServerGeneration,
@@ -251,7 +262,7 @@ impl LspManager {
             LspServerState::Ready => Availability::Ready(ReadyServer {
                 id: server.id,
                 generation: server.generation,
-                capabilities: server.capabilities,
+                capabilities: server.capabilities.clone(),
             }),
             // `initialize` に失敗したサーバーは、終了を待つ間も失敗として扱う。
             LspServerState::Stopping if !server.fails_after_exit => Availability::Starting,
@@ -262,6 +273,14 @@ impl LspManager {
                 Availability::Starting
             }
         }
+    }
+
+    /// 準備を終えた `key` のサーバーの対応機能。
+    pub(crate) fn capabilities(&self, key: &LspServerKey) -> Option<&ServerCapabilities> {
+        self.servers
+            .values()
+            .find(|server| server.key == *key && server.state == LspServerState::Ready)
+            .map(|server| &server.capabilities)
     }
 
     /// `generation` のプロセスが準備を終えている場合の、文書同期の方式。
@@ -279,7 +298,7 @@ impl LspManager {
 
     /// `generation` のプロセスが準備を終えていれば、リクエストを送る指示を追加する。応答は
     /// `request` を付けた [`LspNotice::Response`] で知らせる。応答の前にサーバーを停止するか、
-    /// サーバーが終了するか、[`Self::forget_request`] を呼んだ場合は、知らせない。
+    /// サーバーが終了するか、[`Self::cancel_request`] を呼んだ場合は、知らせない。
     pub(crate) fn request(
         &mut self,
         server: LspServerId,
@@ -287,20 +306,32 @@ impl LspManager {
         method: &str,
         params: Value,
         request: RequestId,
+        cancellation: Cancellation,
     ) {
         if self.sync_options(server, generation).is_some()
             && let Some(server) = self.servers.get_mut(&server)
         {
             let id = server.request(method, Some(params), &mut self.commands);
-            server.pending.insert(id, request);
+            server.pending.insert(id, (request, cancellation));
         }
     }
 
-    /// `request` の応答を待つのをやめる。後から応答が届いても知らせない。サーバーへは取り消しを
-    /// 送らない。
-    pub(crate) fn forget_request(&mut self, request: RequestId) {
+    /// `request` の応答を待つのをやめる。後から応答が届いても知らせない。[`Cancellation::Notify`]
+    /// で送った要求は、サーバーへ取り消しを送る指示を追加する。応答を受け取った要求と、サーバーを
+    /// 停止した要求には何も送らない。
+    pub(crate) fn cancel_request(&mut self, request: RequestId) {
         for server in self.servers.values_mut() {
-            server.pending.retain(|_, pending| *pending != request);
+            let Some((&id, &(_, cancellation))) = server
+                .pending
+                .iter()
+                .find(|(_, (pending, _))| *pending == request)
+            else {
+                continue;
+            };
+            server.pending.remove(&id);
+            if cancellation == Cancellation::Notify {
+                server.notify_cancel(id, &mut self.commands);
+            }
         }
     }
 
@@ -348,7 +379,7 @@ impl LspManager {
                         referenced: true,
                         next_request: 0,
                         awaiting: None,
-                        pending: HashMap::new(),
+                        pending: BTreeMap::new(),
                         restarts: Vec::new(),
                         fails_after_exit: false,
                         capabilities: ServerCapabilities::default(),
@@ -482,6 +513,12 @@ impl Server {
     fn stop(&mut self, commands: &mut Vec<LspCommand>) {
         match self.state {
             LspServerState::Ready => {
+                // `shutdown` の後に届く取り消しは処理されないことがあるため、先に送る。
+                for (&id, &(_, cancellation)) in &self.pending {
+                    if cancellation == Cancellation::Notify {
+                        self.notify_cancel(id, commands);
+                    }
+                }
                 self.awaiting = Some(self.request("shutdown", None, commands));
             }
             LspServerState::Starting | LspServerState::Initializing => {
@@ -527,6 +564,10 @@ impl Server {
     fn notify(&self, method: &str, params: Option<Value>, commands: &mut Vec<LspCommand>) {
         let method = method.to_string();
         self.send(JsonRpcMessage::Notification { method, params }, commands);
+    }
+
+    fn notify_cancel(&self, id: i64, commands: &mut Vec<LspCommand>) {
+        self.notify("$/cancelRequest", Some(json!({"id": id})), commands);
     }
 
     fn stopped(&mut self, next_generation: &mut u64, commands: &mut Vec<LspCommand>) {
@@ -606,7 +647,7 @@ impl Server {
                 let Some(JsonRpcId::Number(id)) = id else {
                     return None;
                 };
-                if let Some(request) = self.pending.remove(&id) {
+                if let Some((request, _)) = self.pending.remove(&id) {
                     return Some(LspNotice::Response {
                         server: self.id,
                         generation: self.generation,

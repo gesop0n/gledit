@@ -19,7 +19,8 @@ use crate::file_io::FileFormat;
 use crate::language::{LanguageId, language_key_for_path};
 use crate::lsp::{
     Availability, LspCommand, LspEvent, LspManager, LspNotice, LspServerId, LspServerKey,
-    LspServerState, ReadyServer, ServerGeneration, SyncKind, file_uri, language_id,
+    LspServerState, ReadyServer, ServerCapabilities, ServerGeneration, SyncKind, file_uri,
+    language_id,
 };
 use crate::{ByteOffset, DocumentId, DocumentRevision, TextSnapshot};
 
@@ -109,6 +110,17 @@ impl Workspace {
             .state(&self.lsp.documents.get(&document)?.key()?)
     }
 
+    /// `document` の言語サーバーが対応する機能。サーバーを使わない文書と、準備を終えていない
+    /// サーバーでは `None`。
+    pub fn language_server_capabilities(
+        &self,
+        document: DocumentId,
+    ) -> Option<&ServerCapabilities> {
+        self.lsp
+            .manager
+            .capabilities(&self.lsp.documents.get(&document)?.key()?)
+    }
+
     /// アプリを終了する前に呼び、すべての言語サーバーへ終了を指示する。以後は起動し直さない。
     ///
     /// 呼び出し側は返した指示を実行し、[`Self::has_running_language_servers`] が `false` に
@@ -139,6 +151,11 @@ impl Workspace {
             self.open_language_documents();
             self.schedule_lsp_syncs();
         }
+        self.emit_lsp_commands();
+    }
+
+    /// 言語サーバーの状態機械にたまった指示を、呼び出し側へ渡す要求にする。
+    pub(super) fn emit_lsp_commands(&mut self) {
         let commands = self.lsp.manager.take_commands();
         self.effects
             .extend(commands.into_iter().map(WorkspaceEffect::Lsp));
@@ -231,7 +248,7 @@ impl Workspace {
                 .opened
                 .as_ref()
                 .map(|opened| (opened.server, opened.generation));
-            if ready.map(|server| (server.id, server.generation)) == current {
+            if ready.as_ref().map(|server| (server.id, server.generation)) == current {
                 continue;
             }
             let entry = self

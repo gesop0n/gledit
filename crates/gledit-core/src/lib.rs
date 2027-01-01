@@ -49,7 +49,8 @@ pub use config::{
 };
 pub use display::{DisplayCell, DisplayLine, PopupLine, PopupLineKind, fit_end, fit_path};
 pub use effect::{
-    ConfigFileResult, DirectoryId, LoadResult, RequestId, TaskSlot, WorkspaceEffect, WorkspaceEvent,
+    ConfigFileResult, DirectoryId, LoadResult, LspRequestSlot, RequestId, TaskSlot,
+    WorkspaceEffect, WorkspaceEvent,
 };
 pub use file_io::{
     ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, FinalNewline, LineEnding,
@@ -76,8 +77,9 @@ pub use language::{
     HighlightQuery, LanguageDefinition, LanguageId, LanguageRegistry, language_key_for_path,
 };
 pub use lsp::{
-    DiagnosticSeverity, DocumentDiagnostic, DocumentDiagnostics, FrameDecoder, JsonRpcError,
-    JsonRpcId, JsonRpcMessage, LspCommand, LspEvent, LspServerId, LspServerKey, LspServerState,
+    CodeActionOptions, CompletionOptions, DiagnosticSeverity, DocumentDiagnostic,
+    DocumentDiagnostics, FrameDecoder, JsonRpcError, JsonRpcId, JsonRpcMessage, LspCommand,
+    LspEvent, LspServerId, LspServerKey, LspServerState, RenameOptions, ServerCapabilities,
     ServerGeneration, encode_frame, file_uri, path_from_file_uri,
 };
 pub use pane::{PaneDirection, PaneId, PaneRect, PaneTree, SplitAxis};

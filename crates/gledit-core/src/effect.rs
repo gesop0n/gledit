@@ -39,6 +39,20 @@ pub struct RequestId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DirectoryId(pub u64);
 
+/// 言語サーバーへの要求の応答を待つ枠。枠ごとに同時に1件だけ待ち、ある枠の要求はほかの枠の
+/// 要求を置き換えない（ADR-0052）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum LspRequestSlot {
+    /// カーソル位置か文書全体についての、Normalモードで指示した要求。
+    Normal,
+    /// リネームやコードアクションなど、文書を書き換える要求。
+    Edit,
+    /// ワークスペース全体の検索。
+    WorkspaceSearch,
+    /// Insertモードの補完。
+    Completion,
+}
+
 /// 後から出した要求が前の要求を置き換える単位。呼び出し側は、同じスロットの古いタスクを
 /// 破棄してよい。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,7 +87,7 @@ pub enum TaskSlot {
     /// 言語サーバーへの `didChange` の送信待ち。
     LspSync(DocumentId),
     /// 言語サーバーへのリクエストの応答を待つ時間の計測。
-    LspRequestTimeout,
+    LspRequestTimeout(LspRequestSlot),
     /// ファイルツリーの1階層の読み込み。
     ReadDirectory(DirectoryId),
 }
@@ -213,6 +227,7 @@ pub enum WorkspaceEffect {
     /// から [`Self::run`] を呼ぶ。
     ScheduleLspRequestTimeout {
         request: RequestId,
+        slot: LspRequestSlot,
     },
     LoadFile {
         request: RequestId,
@@ -414,7 +429,7 @@ impl WorkspaceEffect {
             | Self::LoadDocumentDiff { request, .. }
             | Self::ResolveLspRoot { request, .. }
             | Self::ScheduleLspSync { request, .. }
-            | Self::ScheduleLspRequestTimeout { request }
+            | Self::ScheduleLspRequestTimeout { request, .. }
             | Self::ReadDirectory { request, .. }
             | Self::FileOperation { request, .. }
             | Self::LoadConfig { request, .. } => Some(*request),
@@ -441,7 +456,9 @@ impl WorkspaceEffect {
             Self::LoadConfig { .. } => Some(TaskSlot::LoadConfig),
             Self::ResolveLspRoot { document, .. } => Some(TaskSlot::LspRoot(*document)),
             Self::ScheduleLspSync { document, .. } => Some(TaskSlot::LspSync(*document)),
-            Self::ScheduleLspRequestTimeout { .. } => Some(TaskSlot::LspRequestTimeout),
+            Self::ScheduleLspRequestTimeout { slot, .. } => {
+                Some(TaskSlot::LspRequestTimeout(*slot))
+            }
             Self::ReadDirectory { directory, .. } => Some(TaskSlot::ReadDirectory(*directory)),
             Self::SaveFile { .. }
             | Self::FileOperation { .. }
@@ -470,7 +487,7 @@ impl WorkspaceEffect {
             Self::ScheduleLspSync { request, document } => {
                 WorkspaceEvent::LspSyncDue { request, document }
             }
-            Self::ScheduleLspRequestTimeout { request } => {
+            Self::ScheduleLspRequestTimeout { request, .. } => {
                 WorkspaceEvent::LspRequestTimedOut { request }
             }
             Self::ParseSyntax {

@@ -1,4 +1,4 @@
-//! `initialize` の応答が示すサーバーの対応機能（ADR-0022、ADR-0028、ADR-0045）。
+//! `initialize` の応答が示すサーバーの対応機能（ADR-0022、ADR-0028、ADR-0045、ADR-0052）。
 
 use serde_json::Value;
 
@@ -6,6 +6,13 @@ use super::TextDocumentSync;
 
 /// 利用者の操作で起動するリクエストの種別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "ADR-0053とPhase 6Bが接続するまで、一部の種別を作る呼び出し元がない"
+    )
+)]
 pub(crate) enum LspRequestKind {
     Definition,
     References,
@@ -13,6 +20,11 @@ pub(crate) enum LspRequestKind {
     Implementation,
     Hover,
     DocumentSymbol,
+    WorkspaceSymbol,
+    Completion,
+    PrepareRename,
+    Rename,
+    CodeAction,
 }
 
 impl LspRequestKind {
@@ -24,6 +36,11 @@ impl LspRequestKind {
             Self::Implementation => "textDocument/implementation",
             Self::Hover => "textDocument/hover",
             Self::DocumentSymbol => "textDocument/documentSymbol",
+            Self::WorkspaceSymbol => "workspace/symbol",
+            Self::Completion => "textDocument/completion",
+            Self::PrepareRename => "textDocument/prepareRename",
+            Self::Rename => "textDocument/rename",
+            Self::CodeAction => "textDocument/codeAction",
         }
     }
 
@@ -36,52 +53,88 @@ impl LspRequestKind {
             Self::Implementation => "implementation",
             Self::Hover => "hover",
             Self::DocumentSymbol => "document symbols",
-        }
-    }
-
-    /// `capabilities` で対応を示す項目の名前。
-    fn provider(self) -> &'static str {
-        match self {
-            Self::Definition => "definitionProvider",
-            Self::References => "referencesProvider",
-            Self::TypeDefinition => "typeDefinitionProvider",
-            Self::Implementation => "implementationProvider",
-            Self::Hover => "hoverProvider",
-            Self::DocumentSymbol => "documentSymbolProvider",
+            Self::WorkspaceSymbol => "workspace symbols",
+            Self::Completion => "completion",
+            Self::PrepareRename => "prepare rename",
+            Self::Rename => "rename",
+            Self::CodeAction => "code action",
         }
     }
 }
 
-/// `initialize` の応答の `capabilities`。
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct ServerCapabilities {
+/// `initialize` の応答の `capabilities` のうち、gleditが使う項目。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerCapabilities {
     pub(crate) sync: TextDocumentSync,
-    definition: bool,
-    references: bool,
-    type_definition: bool,
-    implementation: bool,
-    hover: bool,
-    document_symbol: bool,
+    pub definition: bool,
+    pub references: bool,
+    pub type_definition: bool,
+    pub implementation: bool,
+    pub hover: bool,
+    pub document_symbol: bool,
+    pub workspace_symbol: bool,
+    /// リネームに対応しなければ `None`。
+    pub rename: Option<RenameOptions>,
+    /// コードアクションに対応しなければ `None`。
+    pub code_action: Option<CodeActionOptions>,
+    /// 補完に対応しなければ `None`。
+    pub completion: Option<CompletionOptions>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RenameOptions {
+    /// `textDocument/prepareRename` に対応する。
+    pub prepare_provider: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CodeActionOptions {
+    /// `codeAction/resolve` に対応する。
+    pub resolve_provider: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompletionOptions {
+    /// 入力すると補完を要求する文字。
+    pub trigger_characters: Vec<String>,
+    /// `completionItem/resolve` に対応する。
+    pub resolve_provider: bool,
 }
 
 impl ServerCapabilities {
     pub(crate) fn from_value(capabilities: Option<&Value>) -> Self {
         let capability = |name| capabilities.and_then(|capabilities| capabilities.get(name));
         // LSPの型は `boolean | XxxOptions` のため、`true` かオブジェクトなら対応する。
-        let provides = |kind: LspRequestKind| {
-            matches!(
-                capability(kind.provider()),
-                Some(Value::Bool(true) | Value::Object(_))
-            )
+        let provider = |name| {
+            capability(name).filter(|value| matches!(value, Value::Bool(true) | Value::Object(_)))
         };
+        let enabled = |options: &Value, name| options.get(name) == Some(&Value::Bool(true));
         Self {
             sync: TextDocumentSync::from_capability(capability("textDocumentSync")),
-            definition: provides(LspRequestKind::Definition),
-            references: provides(LspRequestKind::References),
-            type_definition: provides(LspRequestKind::TypeDefinition),
-            implementation: provides(LspRequestKind::Implementation),
-            hover: provides(LspRequestKind::Hover),
-            document_symbol: provides(LspRequestKind::DocumentSymbol),
+            definition: provider("definitionProvider").is_some(),
+            references: provider("referencesProvider").is_some(),
+            type_definition: provider("typeDefinitionProvider").is_some(),
+            implementation: provider("implementationProvider").is_some(),
+            hover: provider("hoverProvider").is_some(),
+            document_symbol: provider("documentSymbolProvider").is_some(),
+            workspace_symbol: provider("workspaceSymbolProvider").is_some(),
+            rename: provider("renameProvider").map(|options| RenameOptions {
+                prepare_provider: enabled(options, "prepareProvider"),
+            }),
+            code_action: provider("codeActionProvider").map(|options| CodeActionOptions {
+                resolve_provider: enabled(options, "resolveProvider"),
+            }),
+            completion: provider("completionProvider").map(|options| CompletionOptions {
+                trigger_characters: options
+                    .get("triggerCharacters")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+                resolve_provider: enabled(options, "resolveProvider"),
+            }),
         }
     }
 
@@ -94,48 +147,13 @@ impl ServerCapabilities {
             LspRequestKind::Implementation => self.implementation,
             LspRequestKind::Hover => self.hover,
             LspRequestKind::DocumentSymbol => self.document_symbol,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::{LspRequestKind, ServerCapabilities};
-
-    const PROVIDERS: [(LspRequestKind, &str); 5] = [
-        (LspRequestKind::Definition, "definitionProvider"),
-        (LspRequestKind::References, "referencesProvider"),
-        (LspRequestKind::TypeDefinition, "typeDefinitionProvider"),
-        (LspRequestKind::Implementation, "implementationProvider"),
-        (LspRequestKind::Hover, "hoverProvider"),
-    ];
-
-    #[test]
-    fn a_feature_is_supported_only_when_its_provider_is_true_or_an_object() {
-        for (kind, provider) in PROVIDERS {
-            for (value, supported) in [
-                (json!(true), true),
-                (json!({}), true),
-                (json!({"workDoneProgress": true}), true),
-                (json!(false), false),
-                (json!(null), false),
-            ] {
-                let capabilities = json!({ provider: value });
-                let parsed = ServerCapabilities::from_value(Some(&capabilities));
-
-                // ほかの項目は省略しているため、対応しない。
-                for (other, _) in PROVIDERS {
-                    let expected = other == kind && supported;
-                    assert_eq!(parsed.supports(other), expected, "{capabilities}");
-                }
+            LspRequestKind::WorkspaceSymbol => self.workspace_symbol,
+            LspRequestKind::Completion => self.completion.is_some(),
+            LspRequestKind::PrepareRename => {
+                self.rename.is_some_and(|rename| rename.prepare_provider)
             }
-        }
-
-        let without_capabilities = ServerCapabilities::from_value(None);
-        for (kind, _) in PROVIDERS {
-            assert!(!without_capabilities.supports(kind), "{kind:?}");
+            LspRequestKind::Rename => self.rename.is_some(),
+            LspRequestKind::CodeAction => self.code_action.is_some(),
         }
     }
 }

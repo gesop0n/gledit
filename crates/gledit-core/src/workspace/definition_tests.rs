@@ -262,9 +262,17 @@ impl Session {
         });
     }
 
+    /// 待ち時間が過ぎていない要求の、タスクのスロット。
+    pub(super) fn timeout_slots(&self) -> Vec<Option<TaskSlot>> {
+        self.timeouts.iter().map(WorkspaceEffect::slot).collect()
+    }
+
     pub(super) fn time_out(&mut self, index: usize) {
         let effect = self.timeouts.remove(index);
-        assert_eq!(effect.slot(), Some(TaskSlot::LspRequestTimeout));
+        assert!(matches!(
+            effect.slot(),
+            Some(TaskSlot::LspRequestTimeout(_))
+        ));
         let event = effect.run().expect("a timeout event");
         self.ws.handle_event(event);
         self.drive();

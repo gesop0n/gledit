@@ -81,6 +81,8 @@ mod lifecycle_tests;
 #[cfg(test)]
 mod location_tests;
 #[cfg(test)]
+mod lsp_scope_tests;
+#[cfg(test)]
 mod lsp_sync_tests;
 #[cfg(test)]
 mod lsp_tests;
@@ -109,7 +111,7 @@ mod syntax_tests;
 #[cfg(test)]
 mod tab_tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -118,7 +120,7 @@ use crate::command_history::{CommandHistory, HistoryStep};
 use crate::composition::Composition;
 use crate::config::Config;
 use crate::editor::{Editor, clamp_normal_cursor};
-use crate::effect::{RequestId, WorkspaceEffect};
+use crate::effect::{LspRequestSlot, RequestId, WorkspaceEffect};
 use crate::file_io::{FileMeta, LineEnding};
 use crate::history::Splice;
 use crate::indent::IndentStyle;
@@ -316,8 +318,10 @@ pub struct Workspace {
     pending_open: Option<PendingOpen>,
     external_opens: ExternalOpens,
     pending_goto: Option<PendingGoto>,
-    /// 応答を待っている、カーソル位置から起動したLSPのリクエスト（ADR-0028）。
-    lsp_request: Option<PendingLspRequest>,
+    /// 応答を待っているLSPのリクエスト（ADR-0028、ADR-0052）。
+    lsp_requests: BTreeMap<LspRequestSlot, PendingLspRequest>,
+    /// ピッカーを開くか検索語が変わるたびに増える番号。古い検索語の応答を捨てる（ADR-0052）。
+    picker_generation: u64,
     /// 表示中の読み取り専用ポップアップ（ADR-0032）。
     popup: Option<PopupState>,
     /// 実行中の保存。タブを閉じた文書の保存も、終わるまで残る。
@@ -382,7 +386,8 @@ impl Workspace {
             pending_open: None,
             external_opens: ExternalOpens::default(),
             pending_goto: None,
-            lsp_request: None,
+            lsp_requests: BTreeMap::new(),
+            picker_generation: 0,
             popup: None,
             saves_in_flight: HashMap::new(),
             file_operations: HashSet::new(),
@@ -527,7 +532,9 @@ impl Workspace {
         // ピッカーを開く操作や、保存の完了でタブを閉じる処理の後も、確認を残さない。
         self.discard_stale_substitution();
         // キー以外の操作、読み込みの結果、サーバーの停止で条件が変わった場合も取り消す。
-        self.cancel_stale_lsp_request();
+        self.cancel_stale_lsp_requests();
+        // 取り消しの通知は、次の呼び出しまで持ち越さない。
+        self.emit_lsp_commands();
         self.dismiss_stale_popup();
         self.forget_stale_diagnostic();
         if let Some(text) = self.registers.take_clipboard_write() {
@@ -813,7 +820,7 @@ impl Workspace {
             self.report_canceled_quit();
         }
         // 移動して戻る操作でも取り消せるように、キーごとに確かめる。
-        self.cancel_stale_lsp_request();
+        self.cancel_stale_lsp_requests();
         outcome
     }
 

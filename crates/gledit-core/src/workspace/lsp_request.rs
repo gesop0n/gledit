@@ -1,8 +1,8 @@
-//! 利用者の操作で起動するLSPリクエストの送信、待機、応答の振り分け（ADR-0028、ADR-0045）。
+//! 利用者の操作で起動するLSPリクエストの送信、待機、応答の振り分け（ADR-0028、ADR-0045、
+//! ADR-0052）。
 //!
-//! 待つ要求は同時に1件だけにする。応答を待つ間に利用者が操作した場合は取り消して、後から突然
-//! 表示が変わらないようにする。取り消す操作は、要求がカーソル位置と文書全体のどちらについて
-//! 尋ねたかで異なる。
+//! 待つ要求は枠（[`LspRequestSlot`]）ごとに1件だけにする。応答を待つ間に利用者が操作した場合は
+//! 取り消して、後から突然表示が変わらないようにする。取り消す操作は、要求のスコープで異なる。
 
 mod response;
 mod scope;
@@ -12,7 +12,7 @@ pub(super) use scope::Origin;
 use scope::RequestScope;
 
 use super::Workspace;
-use crate::effect::RequestId;
+use crate::effect::{LspRequestSlot, RequestId};
 use crate::lsp::{LspRequestKind, LspServerId, ServerGeneration};
 
 /// 応答を待っている要求。
@@ -26,10 +26,17 @@ pub(super) struct PendingLspRequest {
 }
 
 impl Workspace {
-    /// 要求を待つのをやめる。後から届く応答は使わない。
+    /// 表示を移す操作やファイルを開く操作の前に呼ぶ。後から届く応答で表示や本文が変わらない
+    /// ように、Normalモードで指示した要求と編集の要求を待つのをやめる。
     pub(super) fn cancel_lsp_request(&mut self) {
-        if let Some(pending) = self.lsp_request.take() {
-            self.lsp.manager.forget_request(pending.request);
+        self.cancel_lsp_slot(LspRequestSlot::Normal);
+        self.cancel_lsp_slot(LspRequestSlot::Edit);
+    }
+
+    /// `slot` の要求を待つのをやめる。後から届く応答は使わない。
+    pub(super) fn cancel_lsp_slot(&mut self, slot: LspRequestSlot) {
+        if let Some(pending) = self.lsp_requests.remove(&slot) {
+            self.lsp.manager.cancel_request(pending.request);
         }
     }
 
