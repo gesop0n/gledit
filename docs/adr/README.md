@@ -39,3 +39,5 @@ Gleditの設計判断を記録するディレクトリである。
 | [0024](./0024-lsp-goto-definition-and-picker.md) | LSP定義ジャンプ（gd）のリクエスト前フラッシュ・3形式正規化・複数候補ピッカーを採用する | 採用 | 2027-01-01 |
 | [0025](./0025-lsp-diagnostics-underline-and-navigation.md) | 文書単位のLSP診断保持・バイト追従・可視行下線描画・]d/[d移動を採用する | 採用 | 2027-01-01 |
 | [0026](./0026-file-tree-sidebar-and-deep-nesting-ux.md) | 独立左サイドバーの遅延非同期ファイルツリー・深い階層対策・基本ファイル操作を採用する | 採用 | 2027-01-01 |
+| [0027](./0027-gui-launch-path-and-command-env.md) | Finder起動時の非同期ログインシェルPATH解決と外部コマンド共通環境を採用する | 採用 | 2027-01-01 |
+| [0028](./0028-shared-lsp-cursor-requests-and-capabilities.md) | カーソル起点LSPリクエストの単一待機管理とサーバー能力保持の共通化を採用する | 採用 | 2027-01-01 |
