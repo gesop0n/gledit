@@ -11,6 +11,10 @@
 - 選んだ理由・選ばなかった理由と、既存ADRとのスコープの切り分けをユーザーと合意してから下書きを作る。ユーザーが納得していない不採用理由は勝手に書かない。
 - `docs/adr/0000-template.md` に沿って作成し、AIが作る下書きのステータスは「提案中」にする。同時に `docs/adr/README.md` の一覧テーブルも更新する。
 - ユーザーの最終確認後にステータスを「採用」へ変更する。方針を変更するときは既存ADRを書き換えず、新しいADRを追加して古い方のステータスを「000Xにより置き換え」にする。
+- ADRや `docs/adr/README.md` を作成・更新したら、次のコマンドを実行し、指摘がなくなってからユーザーに確認を依頼する。
+  - `cargo run --manifest-path tools/doc-lint/Cargo.toml`
+- このコマンドは構造・整合性を全ADRについて検査する。文章・スタイルの検査対象は、提案中のADRと未コミットの変更があるADRである。ただし、提案中でないADRで `- ステータス:` の行だけを変更した場合は対象外になる。
+- 末尾に `-- docs/adr/NNNN-slug.md` を追加すると、指定したADRだけが文章・スタイルの検査対象になる。構造・整合性の検査対象は全ADRのままである。
 
 ## ビルドと検証
 
@@ -18,6 +22,11 @@
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets`
   - `cargo test`
+- `docs/adr/` を変更したときは、`cargo run --manifest-path tools/doc-lint/Cargo.toml` を通す。
+- `tools/doc-lint/` はルートのワークスペースに含まれないため、変更したときは次のコマンドをすべて通す。
+  - `cargo fmt --manifest-path tools/doc-lint/Cargo.toml -- --check`
+  - `cargo clippy --manifest-path tools/doc-lint/Cargo.toml --all-targets -- -D warnings`
+  - `cargo test --manifest-path tools/doc-lint/Cargo.toml`
 - `flake.nix`、依存関係、ビルド設定を変更したときは `nix build` も通す。
 - 検証コマンドの実行結果を確認してから、完了報告やコミットへ進む。
 
