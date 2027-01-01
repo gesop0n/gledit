@@ -93,7 +93,9 @@ impl Client {
                     | WorkspaceEffect::SaveFile { .. }
                     | WorkspaceEffect::ResolveLspRoot { .. }
                     | WorkspaceEffect::ScheduleLspSync { .. }) => {
-                        if let Some(event) = crate::run_effect(effect, &CommandEnv::inherit()) {
+                        if let Some(event) =
+                            crate::effects::run_effect(effect, &CommandEnv::inherit())
+                        {
                             self.ws.handle_event(event);
                         }
                     }
@@ -491,11 +493,11 @@ fn events_are_taken_in_bounded_batches() {
         sender.try_send(event(server)).unwrap();
     }
 
-    let batch = crate::event_batch(events.try_recv().unwrap(), &events);
+    let batch = crate::effects::event_batch(events.try_recv().unwrap(), &events);
 
-    assert_eq!(batch.len(), crate::LSP_EVENT_BATCH);
+    assert_eq!(batch.len(), crate::effects::LSP_EVENT_BATCH);
     assert_eq!(batch[0], event(0));
-    assert_eq!(events.len(), 100 - crate::LSP_EVENT_BATCH);
+    assert_eq!(events.len(), 100 - crate::effects::LSP_EVENT_BATCH);
 }
 
 /// `path` を開いて、起動を指示されたサーバーのルートを返す。プロセスは起動しない。
@@ -512,7 +514,8 @@ fn started_roots(ws: &mut Workspace, path: &Path) -> Vec<PathBuf> {
                 WorkspaceEffect::Lsp(LspCommand::StartServer { root, .. }) => roots.push(root),
                 effect @ (WorkspaceEffect::LoadFile { .. }
                 | WorkspaceEffect::ResolveLspRoot { .. }) => {
-                    if let Some(event) = crate::run_effect(effect, &CommandEnv::inherit()) {
+                    if let Some(event) = crate::effects::run_effect(effect, &CommandEnv::inherit())
+                    {
                         ws.handle_event(event);
                     }
                 }

@@ -525,7 +525,7 @@ mod tests {
             }
             for event in effects
                 .into_iter()
-                .filter_map(|effect| crate::run_effect(effect, &CommandEnv::inherit()))
+                .filter_map(|effect| crate::effects::run_effect(effect, &CommandEnv::inherit()))
             {
                 ws.handle_event(event);
             }
