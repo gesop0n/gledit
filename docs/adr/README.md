@@ -41,3 +41,5 @@ Gleditの設計判断を記録するディレクトリである。
 | [0026](./0026-file-tree-sidebar-and-deep-nesting-ux.md) | 独立左サイドバーの遅延非同期ファイルツリー・深い階層対策・基本ファイル操作を採用する | 採用 | 2027-01-01 |
 | [0027](./0027-gui-launch-path-and-command-env.md) | Finder起動時の非同期ログインシェルPATH解決と外部コマンド共通環境を採用する | 採用 | 2027-01-01 |
 | [0028](./0028-shared-lsp-cursor-requests-and-capabilities.md) | カーソル起点LSPリクエストの単一待機管理とサーバー能力保持の共通化を採用する | 採用 | 2027-01-01 |
+| [0029](./0029-macos-menu-bar-file-and-folder-open.md) | macOSネイティブメニューバーからのファイル・フォルダ選択ダイアログを採用する | 採用 | 2027-01-01 |
+| [0030](./0030-lsp-references-type-definition-and-implementation.md) | LSP参照・型定義・実装ジャンプ（gr/gy/gI）と共通位置候補ピッカーを採用する | 採用 | 2027-01-01 |
