@@ -68,3 +68,6 @@ Gleditの設計判断を記録するディレクトリである。
 | [0053](./0053-workspace-symbol-picker.md) | ワークスペース全体シンボル検索ピッカー（<Space>S）を採用する | 採用 | 2027-01-01 |
 | [0054](./0054-regex-search-and-capture-substitute.md) | 明示切替の正規表現照合とキャプチャ展開置換を採用する | 採用 | 2027-01-01 |
 | [0055](./0055-macos-unified-titlebar.md) | OS標準ドラッグ領域を活かしたmacOS統合タイトルバーを採用する | 採用 | 2027-01-01 |
+| [0056](./0056-lsp-rename-code-actions-and-workspace-edit.md) | LSPリネーム（<Space>rn）・コードアクション（<Space>ca）とWorkspaceEdit変換を採用する | 採用 | 2027-01-01 |
+| [0057](./0057-lsp-insert-completion-ime-and-undo.md) | InsertモードLSP補完と日本語IME・Undo・ポップアップ制御を採用する | 採用 | 2027-01-01 |
+| [0058](./0058-project-wide-replace-preview-and-apply.md) | プロジェクト横断置換の全件計画プレビューと安全適用を採用する | 採用 | 2027-01-01 |
