@@ -1,0 +1,15 @@
+[package]
+name = "doc-lint"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# ルートのワークスペースに含めず、配布ビルドと依存を分ける（ADR-0039）。
+[workspace]
+
+[dependencies]
+pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1"
+
+[dev-dependencies]
+tempfile = "3"
