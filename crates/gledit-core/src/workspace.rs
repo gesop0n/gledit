@@ -19,6 +19,7 @@ mod lifecycle;
 mod location;
 mod lsp;
 mod lsp_request;
+mod motion;
 mod open;
 mod panes;
 mod picker;
@@ -80,6 +81,8 @@ mod lsp_sync_tests;
 #[cfg(test)]
 mod lsp_tests;
 #[cfg(test)]
+mod motion_tests;
+#[cfg(test)]
 mod pane_tests;
 #[cfg(test)]
 mod pending_keys_tests;
@@ -121,8 +124,8 @@ use crate::project::ProjectScope;
 use crate::register::Registers;
 use crate::selection::Selection;
 use crate::vim::{
-    EditorCommand, ExCommand, KeyCode, KeyEvent, Operator, RegisterName, VimMode, VimOutcome,
-    VimState,
+    EditorCommand, ExCommand, KeyCode, KeyEvent, Motion, Operator, RegisterName, VimMode,
+    VimOutcome, VimState,
 };
 use crate::{DisplayColumn, Document, DocumentId, EditorView, ViewId};
 
@@ -921,6 +924,8 @@ impl Workspace {
             EditorCommand::GoToDiagnostic { forward } => self.jump_to_diagnostic(forward),
             EditorCommand::GoToHunk { forward } => self.jump_to_hunk(forward),
             EditorCommand::PreviewHunk => self.preview_hunk(),
+            EditorCommand::ScrollHalfPage { down, count } => self.scroll_half_page(down, count),
+            EditorCommand::AlignCursorLine(alignment) => self.align_cursor_line(alignment),
             EditorCommand::ExecuteExCommand(ex) => {
                 self.command_composition = None;
                 self.execute_ex_command(ex);
@@ -939,6 +944,11 @@ impl Workspace {
             EditorCommand::NextTab { index: None } => self.cycle_tabs(1),
             EditorCommand::NextTab { index: Some(index) } => self.go_to_tab(index),
             EditorCommand::PreviousTab { count } => self.cycle_tabs(-(count as isize)),
+            // `{` / `}` は、Visualモードの移動を履歴に残さない（ADR-0043）。
+            EditorCommand::Move {
+                motion: Motion::ParagraphBackward | Motion::ParagraphForward,
+                ..
+            } if self.vim.mode() != VimMode::Normal => self.execute_on_document(cmd),
             EditorCommand::Move { motion, .. } if motion.is_jump() => {
                 self.interrupt_pending_open();
                 self.record_jump_by(|ws| ws.execute_on_document(cmd));

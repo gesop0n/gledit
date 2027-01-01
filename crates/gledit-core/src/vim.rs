@@ -184,6 +184,10 @@ pub enum Motion {
     TillCharBackward(char),
     /// `%`。対応する括弧。
     MatchingBracket,
+    /// `{`。前にある空行の並びの先頭へ移る（ADR-0043）。
+    ParagraphBackward,
+    /// `}`。後にある空行の並びの先頭へ移る。
+    ParagraphForward,
 }
 
 impl Motion {
@@ -195,11 +199,17 @@ impl Motion {
         )
     }
 
-    /// 移動する前の位置を移動履歴に残す移動か（ADR-0017）。
+    /// 移動する前の位置を移動履歴に残す移動か（ADR-0017）。`{` / `}` は、Normalモードで
+    /// 移動した場合だけ残す（ADR-0043）。
     pub const fn is_jump(self) -> bool {
         matches!(
             self,
-            Self::DocumentStart | Self::DocumentEnd | Self::GotoLine(_) | Self::MatchingBracket
+            Self::DocumentStart
+                | Self::DocumentEnd
+                | Self::GotoLine(_)
+                | Self::MatchingBracket
+                | Self::ParagraphBackward
+                | Self::ParagraphForward
         )
     }
 
@@ -415,6 +425,17 @@ pub enum RepeatableAction {
     },
 }
 
+/// カーソル行を表示範囲のどこに置くか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LineAlignment {
+    /// `zt`。
+    Top,
+    /// `zz`。
+    Center,
+    /// `zb`。
+    Bottom,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorCommand {
     Move {
@@ -540,6 +561,14 @@ pub enum EditorCommand {
     },
     /// `<Space>hp`。カーソル行のハンクの変更前の内容をポップアップに表示する（ADR-0037）。
     PreviewHunk,
+    /// `Ctrl+d`（`down`）と `Ctrl+u`。カーソルと表示位置を `count` 行、指定がなければ表示行数の
+    /// 半分だけ移す（ADR-0043）。
+    ScrollHalfPage {
+        down: bool,
+        count: Option<usize>,
+    },
+    /// `zt` / `zz` / `zb`。カーソルを動かさず、表示位置だけを移す（ADR-0043）。
+    AlignCursorLine(LineAlignment),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -567,6 +596,8 @@ enum PendingPrefix {
     TillBackward,
     InnerObject,
     AroundObject,
+    /// `z` の後の、表示位置の操作を選ぶキー待ち。
+    Z,
     /// `<Space>` の後の、ワークスペース操作を選ぶキー待ち。
     Leader,
     /// `<Space>h` の後の、ハンクの操作を選ぶキー待ち。
@@ -591,6 +622,7 @@ impl PendingPrefix {
             Self::TillBackward => "T",
             Self::InnerObject => "i",
             Self::AroundObject => "a",
+            Self::Z => "z",
             Self::Leader => "Space",
             Self::LeaderHunk => "Space h",
             Self::Register => "\"",
@@ -983,6 +1015,9 @@ impl VimState {
         if let Some(outcome) = self.consume_prefix_or_count(key, true) {
             return outcome;
         }
+        if let Some(outcome) = self.consume_half_page_key(key) {
+            return outcome;
+        }
 
         let KeyCode::Char(ch) = key.code else {
             self.pending.clear();
@@ -1189,6 +1224,9 @@ impl VimState {
         if let Some(outcome) = self.consume_prefix_or_count(key, false) {
             return outcome;
         }
+        if let Some(outcome) = self.consume_half_page_key(key) {
+            return outcome;
+        }
 
         let KeyCode::Char(ch) = key.code else {
             self.pending.clear();
@@ -1383,6 +1421,23 @@ impl VimState {
         }
     }
 
+    /// `Ctrl+d` / `Ctrl+u`。演算子や後続キーを待っている場合は、入力途中のキー列を取り消す。
+    fn consume_half_page_key(&mut self, key: KeyEvent) -> Option<VimOutcome> {
+        let down = match key.code {
+            KeyCode::Char('d') if key.modifiers.ctrl => true,
+            KeyCode::Char('u') if key.modifiers.ctrl => false,
+            _ => return None,
+        };
+        let waiting = self.pending.operator.is_some() || self.pending.prefix.is_some();
+        let count = self.pending.count;
+        self.pending.clear();
+        Some(if waiting {
+            VimOutcome::Ignored
+        } else {
+            VimOutcome::Command(EditorCommand::ScrollHalfPage { down, count })
+        })
+    }
+
     fn consume_prefix_or_count(&mut self, key: KeyEvent, visual: bool) -> Option<VimOutcome> {
         let KeyCode::Char(ch) = key.code else {
             return None;
@@ -1432,6 +1487,17 @@ impl VimState {
                         }
                     })
                 }
+                // `{count}zz` などは指定した行へ移る別の操作で、未対応。
+                PendingPrefix::Z
+                    if matches!(ch, 't' | 'z' | 'b') && self.pending.count.is_none() =>
+                {
+                    self.pending.clear();
+                    VimOutcome::Command(EditorCommand::AlignCursorLine(match ch {
+                        't' => LineAlignment::Top,
+                        'z' => LineAlignment::Center,
+                        _ => LineAlignment::Bottom,
+                    }))
+                }
                 PendingPrefix::FindForward => {
                     self.finish_motion(Motion::FindCharForward(ch), visual)
                 }
@@ -1473,6 +1539,10 @@ impl VimState {
             }
             'g' => {
                 self.pending.prefix = Some(PendingPrefix::G);
+                Some(VimOutcome::Pending)
+            }
+            'z' if self.pending.operator.is_none() => {
+                self.pending.prefix = Some(PendingPrefix::Z);
                 Some(VimOutcome::Pending)
             }
             'f' => {
@@ -1578,6 +1648,8 @@ fn single_key_motion(ch: char) -> Option<Motion> {
         '^' => Some(Motion::FirstNonBlank),
         '$' => Some(Motion::LineEnd),
         'G' => Some(Motion::DocumentEnd),
+        '{' => Some(Motion::ParagraphBackward),
+        '}' => Some(Motion::ParagraphForward),
         _ => None,
     }
 }

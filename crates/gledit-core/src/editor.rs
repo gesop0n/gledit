@@ -13,7 +13,7 @@ use crate::vim::{
     Bracket, EditorCommand, InsertPosition, InsertStep, LastEdit, Motion, Operator, OperatorTarget,
     Quote, RegisterName, RepeatableAction, TextObject, VimMode, VimState, VisualExtent,
 };
-use crate::{Document, EditorView, TextBuffer, word};
+use crate::{Document, EditorView, TextBuffer, paragraph, word};
 
 /// Text an operator acts on.
 #[derive(Debug, Clone)]
@@ -163,6 +163,8 @@ impl Editor<'_> {
             | EditorCommand::GoToDiagnostic { .. }
             | EditorCommand::GoToHunk { .. }
             | EditorCommand::PreviewHunk
+            | EditorCommand::ScrollHalfPage { .. }
+            | EditorCommand::AlignCursorLine(_)
             | EditorCommand::EnterSearch { .. }
             | EditorCommand::ConfirmSearch { .. }
             | EditorCommand::SearchNext { .. }
@@ -846,6 +848,14 @@ impl Editor<'_> {
             Motion::TillCharForward(ch) => self.find_char_on_line(from, ch, count, true, true)?,
             Motion::TillCharBackward(ch) => self.find_char_on_line(from, ch, count, false, true)?,
             Motion::MatchingBracket => pair::percent_target(buf, self.syntax, from)?,
+            Motion::ParagraphBackward => {
+                let to = paragraph::backward(buf, from, count);
+                (to != from).then_some(to)?
+            }
+            Motion::ParagraphForward => {
+                let to = paragraph::forward(buf, from, count);
+                (to != from).then_some(to)?
+            }
         })
     }
 
@@ -890,6 +900,12 @@ impl Editor<'_> {
                 if motion == Motion::MatchingBracket {
                     let end = buf.next_grapheme_boundary(cursor.max(to));
                     return Some(OperatorRange::Chars(cursor.min(to)..end));
+                }
+                if operator == Operator::Delete
+                    && matches!(motion, Motion::ParagraphBackward | Motion::ParagraphForward)
+                    && let Some(lines) = self.blank_remainder_lines(cursor.min(to), cursor.max(to))
+                {
+                    return Some(lines);
                 }
                 if to < cursor {
                     return Some(self.exclusive_range(to, cursor));
@@ -1046,6 +1062,34 @@ impl Editor<'_> {
         }
     }
 
+    fn only_blanks_before(&self, line: usize, offset: ByteOffset) -> bool {
+        let prefix = self
+            .document
+            .buffer()
+            .slice_to_string(self.line_start(line)..offset);
+        leading_whitespace(&prefix) == prefix
+    }
+
+    /// 段落の削除を行単位にする場合の行の範囲。Vimと同じく、行の途中で終わる複数行の範囲で、
+    /// 始点が行頭の空白内にあり、終点の後ろに空白しか残らないときが当たる。行頭で終わる範囲には
+    /// [`Self::exclusive_range`] の規則を使う。
+    fn blank_remainder_lines(&self, start: ByteOffset, end: ByteOffset) -> Option<OperatorRange> {
+        let buf = self.document.buffer();
+        let first = buf.byte_to_point(start).line;
+        let end_point = buf.byte_to_point(end);
+        if end_point.line <= first
+            || end_point.byte_col == 0
+            || !self.only_blanks_before(first, start)
+        {
+            return None;
+        }
+        let rest = buf.slice_to_string(end..self.line_end(end_point.line));
+        (leading_whitespace(&rest) == rest).then_some(OperatorRange::Lines {
+            first,
+            last: end_point.line,
+        })
+    }
+
     /// Vim's rule for exclusive motions that end in the first column of a later line: the line break
     /// before it stays, and whole lines are taken when only blanks precede the start.
     fn exclusive_range(&self, start: ByteOffset, end: ByteOffset) -> OperatorRange {
@@ -1056,7 +1100,7 @@ impl Editor<'_> {
             return OperatorRange::Chars(start..end);
         }
         let last = end_point.line - 1;
-        if start <= self.first_non_blank_on_line(first) {
+        if self.only_blanks_before(first, start) {
             OperatorRange::Lines { first, last }
         } else {
             OperatorRange::Chars(start..self.line_end(last))

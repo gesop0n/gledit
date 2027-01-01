@@ -23,6 +23,7 @@ pub mod language;
 pub mod lsp;
 mod pair;
 pub mod pane;
+mod paragraph;
 pub mod position;
 pub mod project;
 mod register;
@@ -94,8 +95,8 @@ pub use substitute::{
 };
 pub use vim::{
     Bracket, CommandLineKind, EditorCommand, ExCommand, InsertPosition, InsertStep, KeyCode,
-    KeyEvent, KeyModifiers, LastEdit, Motion, Operator, OperatorTarget, Quote, RegisterName,
-    RepeatableAction, TextObject, VimMode, VimOutcome, VimState, VisualExtent,
+    KeyEvent, KeyModifiers, LastEdit, LineAlignment, Motion, Operator, OperatorTarget, Quote,
+    RegisterName, RepeatableAction, TextObject, VimMode, VimOutcome, VimState, VisualExtent,
 };
 pub use virtual_text::{Replacement, VirtualText, utf16_offset_to_str_byte};
 pub use workspace::{
