@@ -36,6 +36,18 @@ enum Prefix {
     Z,
 }
 
+impl Prefix {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Leader => "Space",
+            Self::G => "g",
+            Self::NextHunk => "]",
+            Self::PreviousHunk => "[",
+            Self::Z => "z",
+        }
+    }
+}
+
 /// リポジトリの状態と、Gitビューの状態。Gitビューを閉じた後も、ステータスバーの表示と、次に
 /// 開いたときに選択位置を保つために残す。
 #[derive(Debug, Default)]
@@ -64,6 +76,10 @@ impl GitState {
     fn selection(&self) -> Option<(&Path, &GitStatusEntry)> {
         let status = self.status.as_ref()?;
         Some((&status.root, status.entries.get(self.selected)?))
+    }
+
+    pub(super) fn pending_keys(&self) -> Option<&'static str> {
+        self.pending.map(Prefix::label)
     }
 
     pub(super) fn drop_pending(&mut self) {

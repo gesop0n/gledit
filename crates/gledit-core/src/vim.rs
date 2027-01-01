@@ -150,6 +150,16 @@ impl Operator {
     pub const fn is_shift(self) -> bool {
         matches!(self, Self::Indent { .. } | Self::Dedent { .. })
     }
+
+    const fn key(self) -> char {
+        match self {
+            Self::Delete => 'd',
+            Self::Change => 'c',
+            Self::Yank => 'y',
+            Self::Indent { .. } => '>',
+            Self::Dedent { .. } => '<',
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -571,6 +581,26 @@ enum PendingPrefix {
     },
 }
 
+impl PendingPrefix {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::G => "g",
+            Self::FindForward => "f",
+            Self::FindBackward => "F",
+            Self::TillForward => "t",
+            Self::TillBackward => "T",
+            Self::InnerObject => "i",
+            Self::AroundObject => "a",
+            Self::Leader => "Space",
+            Self::LeaderHunk => "Space h",
+            Self::Register => "\"",
+            Self::Window => "Ctrl+w",
+            Self::Bracket { forward: true } => "]",
+            Self::Bracket { forward: false } => "[",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct PendingInput {
     count: Option<usize>,
@@ -595,6 +625,27 @@ impl PendingInput {
             && self.operator_count.is_none()
             && self.prefix.is_none()
             && self.register == RegisterName::Unnamed
+    }
+
+    fn keys(&self) -> String {
+        let mut keys = String::new();
+        match self.register {
+            RegisterName::Unnamed => {}
+            RegisterName::Clipboard => keys.push_str("\"+"),
+        }
+        if let Some(count) = self.count {
+            keys.push_str(&count.to_string());
+        }
+        if let Some(operator) = self.operator {
+            keys.push(operator.key());
+        }
+        if let Some(count) = self.operator_count {
+            keys.push_str(&count.to_string());
+        }
+        if let Some(prefix) = self.prefix {
+            keys.push_str(prefix.label());
+        }
+        keys
     }
 
     fn push_digit(&mut self, digit: u32) {
@@ -669,6 +720,13 @@ impl VimState {
 
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// 入力途中のキー列の表示（例: `2d`、`"+y`、`Space h`、`Ctrl+w`）。入力途中でなければ
+    /// `None`。レジスタはcountより先に並べ、`"*` は同じレジスタを指す `"+` にする。
+    pub fn pending_keys(&self) -> Option<String> {
+        let keys = self.pending.keys();
+        (!keys.is_empty()).then_some(keys)
     }
 
     pub fn command_buffer(&self) -> &str {

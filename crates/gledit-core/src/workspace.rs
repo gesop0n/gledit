@@ -80,6 +80,8 @@ mod lsp_tests;
 #[cfg(test)]
 mod pane_tests;
 #[cfg(test)]
+mod pending_keys_tests;
+#[cfg(test)]
 mod picker_tests;
 #[cfg(test)]
 mod race_tests;
@@ -551,6 +553,20 @@ impl Workspace {
         self.vim.on_focus_lost();
         self.git.drop_pending();
         self.file_tree.drop_pending_keys();
+    }
+
+    /// キー入力を受け取るペインの、入力途中のキー列の表示（例: `2d`、`Space h`、`Ctrl+w`）。
+    /// 入力途中でない場合と、ピッカー、置換の確認、コマンドライン、ファイルの削除の確認が
+    /// キー入力を受け取る間は `None`。
+    pub fn pending_keys(&self) -> Option<String> {
+        match self.active_focus() {
+            Focus::Overlay(_) | Focus::ConfirmSubstitute | Focus::CommandLine => None,
+            Focus::Pane(PaneFocus::Editor) => self.vim.pending_keys(),
+            Focus::Pane(PaneFocus::GitChanges | PaneFocus::DiffView) => {
+                self.git.pending_keys().map(str::to_string)
+            }
+            Focus::Pane(PaneFocus::FileTree) => self.file_tree.pending_keys().map(str::to_string),
+        }
     }
 
     /// Scrolls the viewport without moving the cursor (ADR-0006).

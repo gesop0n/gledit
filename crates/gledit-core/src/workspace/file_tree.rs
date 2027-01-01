@@ -43,6 +43,17 @@ enum Prefix {
     Window,
 }
 
+impl Prefix {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Leader => "Space",
+            Self::G => "g",
+            Self::Z => "z",
+            Self::Window => "Ctrl+w",
+        }
+    }
+}
+
 /// コマンド欄で入力している操作の対象。
 #[derive(Debug)]
 enum TreeInput {
@@ -120,6 +131,10 @@ impl Default for FileTreeState {
 }
 
 impl FileTreeState {
+    pub(super) fn pending_keys(&self) -> Option<&'static str> {
+        self.pending.map(Prefix::label)
+    }
+
     /// 入力途中のキー列を取り消す。
     pub(super) fn drop_pending_keys(&mut self) {
         self.pending = None;
