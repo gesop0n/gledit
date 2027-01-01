@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use gpui::ease_out_quint;
+use gpui::{App, ease_out_quint};
 
 /// サイドバーの開閉にかける時間。
 const REVEAL_DURATION: Duration = Duration::from_millis(220);
@@ -14,6 +14,13 @@ const SCROLL_FADE: Duration = Duration::from_millis(300);
 /// モーションを使わない環境か。E2Eでは、撮影する画像が時刻で変わらないように使わない。
 pub fn reduces_motion() -> bool {
     cfg!(feature = "e2e") || system_reduces_motion()
+}
+
+/// 描画の時点で、装飾のモーションを使うか。`App::reduce_motion` かシステム設定の
+/// 「視差効果を減らす」が有効な場合は使わない。
+pub fn animates(cx: &App) -> bool {
+    // E2Eは実行する環境の設定で結果が変わらないように、`App::reduce_motion` だけで切り替える。
+    !cx.reduce_motion() && (cfg!(feature = "e2e") || !system_reduces_motion())
 }
 
 /// システム設定の「視差効果を減らす」が有効か。gpuiは `App::reduce_motion` へ反映しないため、

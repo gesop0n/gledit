@@ -13,11 +13,13 @@ use gledit_core::{
 use gpui::{
     AnyElement, App, Bounds, ContentMask, Div, Empty, Entity, FontWeight, HighlightStyle, Hsla,
     IntoElement, ParentElement, Pixels, RenderOnce, Rgba, ShapedLine, SharedString, Styled,
-    StyledText, Window, canvas, div, ease_out_quint, fill, point, prelude::*, px, rgba, size,
+    StyledText, Window, canvas, div, fill, point, prelude::*, px, rgba, size,
 };
 
 use crate::canvas::paint_text;
+use crate::contrast::{MIN_CONTRAST, contrast};
 use crate::layout::INPUT_CURSOR_WIDTH;
+use crate::motion;
 use crate::tab_bar::disk_flag;
 use crate::theme::Theme;
 use crate::theme::tokens::{
@@ -51,8 +53,6 @@ const PANEL_CHROME_PX: f32 = HEADER_HEIGHT_PX
 /// 診断の行の先頭に描く、重要度の文字と空白の表示列数。
 const SEVERITY_COLUMNS: usize = 3;
 const FADE_OUT: Duration = Duration::from_millis(150);
-/// 本文の大きさの文字が読める明暗差（WCAG 2.x のレベルAA）。
-const MIN_CONTRAST: f32 = 4.5;
 const KEY_HINTS: &str = "↑↓ Ctrl+n/p select · Enter open · Esc close";
 
 impl GleditAppView {
@@ -166,7 +166,7 @@ impl RenderOnce for PickerLayer {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let fade = window.use_keyed_state("picker-fade", cx, |_, _| Fade::default());
         let open = self.content.is_some();
-        let animate = motion_enabled(cx);
+        let animate = motion::animates(cx);
         let now = cx.background_executor().now();
         let frame = fade.update(cx, |fade, _| {
             fade.frame(self.content, now, animate)
@@ -232,32 +232,14 @@ impl Fade {
             self.closing = Some((last, now));
         }
         let (_, closed_at) = self.closing.as_ref()?;
-        let progress = now.duration_since(*closed_at).as_secs_f32() / FADE_OUT.as_secs_f32();
-        if !animate || progress >= 1.0 {
+        let elapsed = now.duration_since(*closed_at);
+        if !animate || elapsed >= FADE_OUT {
             self.closing = None;
         }
         self.closing
             .as_mut()
-            .map(|(content, _)| (content, 1.0 - ease_out_quint()(progress)))
+            .map(|(content, _)| (content, 1.0 - motion::ease_out(elapsed, FADE_OUT)))
     }
-}
-
-/// 装飾のためのモーションを使うか（ADR-0040）。macOSの「視差効果を減らす」が有効な場合は
-/// 使わない。
-fn motion_enabled(cx: &App) -> bool {
-    // E2Eは実行する環境の設定で結果が変わらないように、`App::reduce_motion` だけで切り替える。
-    !cx.reduce_motion() && (cfg!(feature = "e2e") || !system_reduces_motion())
-}
-
-/// gpuiはmacOSの「視差効果を減らす」を `App::reduce_motion` へ反映しないため、AppKitに尋ねる。
-#[cfg(target_os = "macos")]
-fn system_reduces_motion() -> bool {
-    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn system_reduces_motion() -> bool {
-    false
 }
 
 /// ピッカーの配色。上書きのない色のうち、ピッカーの背景では読みにくいものを補正する。
@@ -324,22 +306,6 @@ fn with_contrast(color: Rgba, toward: Rgba, backgrounds: [Rgba; 2]) -> Option<Rg
                 contrast(background.blend(candidate), background) >= MIN_CONTRAST
             })
         })
-}
-
-/// 不透明な2色の明暗差の比（WCAG 2.x）。`theme.rs` の同じ計算は非公開のため、ここにも持つ。
-fn contrast(a: Rgba, b: Rgba) -> f32 {
-    let luminance = |color: Rgba| {
-        let linear = |channel: f32| {
-            if channel <= 0.04045 {
-                channel / 12.92
-            } else {
-                ((channel + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
-    };
-    let (a, b) = (luminance(a), luminance(b));
-    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 fn panel(
