@@ -87,6 +87,10 @@ impl Workspace {
                 self.on_git_diff_loaded(request, result);
                 return;
             }
+            WorkspaceEvent::GitIndexWritten { request, result } => {
+                self.on_git_index_written(request, result);
+                return;
+            }
             WorkspaceEvent::DirectoryLoaded {
                 request,
                 path,

@@ -1,12 +1,13 @@
 //! `git` の出力の解釈と、行差分の印の振る舞い。
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::{
     DIFF_LINE_LIMIT, DiffRow, DiffRowKind, DocumentDiff, DocumentHunk, FileDiff, GitBranch,
-    GitStatus, GitStatusEntry, HunkKind, HunkTarget, new_file_diff, new_file_document_diff,
-    parse_document_diff, parse_git_status, parse_unified_diff,
+    GitIndexAction, GitIndexWrite, GitStatus, GitStatusEntry, GitSubmoduleState, HunkKind,
+    HunkTarget, filter_diff_sections, new_file_diff, new_file_document_diff, parse_document_diff,
+    parse_git_status, parse_unified_diff,
 };
 use crate::render::DiffLineKind::{self, Added, DeletedBelow, Modified};
 
@@ -18,6 +19,9 @@ fn entry(code: &str, path: &str, orig_path: Option<&str>) -> GitStatusEntry {
         index: code.next().unwrap(),
         worktree: code.next().unwrap(),
         directory: false,
+        index_object: None,
+        worktree_mode: None,
+        submodule: None,
     }
 }
 
@@ -45,7 +49,7 @@ fn summary(rows: &[DiffRow]) -> Vec<RowSummary<'_>> {
                 sign,
                 row.old_line,
                 row.new_line,
-                row.target_line,
+                row.target_line.expect("a target"),
                 row.text.as_str(),
             )
         })
@@ -89,8 +93,18 @@ fn porcelain_status_keeps_spaces_utf8_and_the_source_of_renames_and_copies() {
         directory: true,
         ..entry("??", "nested", None)
     };
+    let listed: Vec<GitStatusEntry> = status
+        .entries
+        .iter()
+        .cloned()
+        .map(|entry| GitStatusEntry {
+            index_object: None,
+            worktree_mode: None,
+            ..entry
+        })
+        .collect();
     assert_eq!(
-        status.entries,
+        listed,
         [
             entry(" M", "src/my file.rs", None),
             entry("R ", "docs/新しい 版.md", Some("docs/古い 版.md")),
@@ -104,6 +118,126 @@ fn porcelain_status_keeps_spaces_utf8_and_the_source_of_renames_and_copies() {
         ]
     );
     assert_eq!(status.entries.last().unwrap().display_path(), "nested/");
+}
+
+#[test]
+fn the_index_object_the_worktree_mode_and_the_state_inside_a_submodule_are_kept() {
+    let status = status(&[
+        "1 MM N... 100644 100755 100644 1111111 2222222 mode.txt",
+        "1 D. N... 100644 000000 000000 1111111 0000000 gone.txt",
+        "1 .M S.M. 160000 160000 160000 3333333 3333333 vendor/lib",
+        "u UU N... 100644 100644 100644 100755 1111111 2222222 3333333 conflict.txt",
+        "? new.txt",
+    ]);
+
+    let listed: Vec<_> = status
+        .entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.index_object.as_deref(),
+                entry.worktree_mode.as_deref(),
+                entry.submodule,
+            )
+        })
+        .collect();
+    let dirty = GitSubmoduleState {
+        commit_changed: false,
+        modified: true,
+        untracked: false,
+    };
+    assert_eq!(
+        listed,
+        [
+            (Some("100755 2222222"), Some("100644"), None),
+            (None, None, None),
+            (Some("160000 3333333"), Some("160000"), Some(dirty)),
+            (None, Some("100755"), None),
+            (None, None, None),
+        ]
+    );
+}
+
+#[test]
+fn a_write_is_verified_against_the_state_it_was_listed_with() {
+    let record = |xy: &str, worktree_mode: &str, object: &str| {
+        let line = format!("1 {xy} N... 100644 100644 {worktree_mode} 1111111 {object} a.txt");
+        status(&[&line]).entries
+    };
+    let verify = |listed: &[GitStatusEntry], current: &[GitStatusEntry]| {
+        GitIndexWrite {
+            action: GitIndexAction::Stage,
+            paths: vec![PathBuf::from("a.txt")],
+            listed: listed.to_vec(),
+            discards_partial: true,
+        }
+        .verify(current)
+        .is_ok()
+    };
+    let modified = record(".M", "100644", "2222222");
+    let partial = record("MM", "100644", "2222222");
+
+    assert!(verify(&modified, &modified));
+    assert!(verify(&partial, &partial));
+    for (listed, current) in [
+        // インデックスの内容、作業ツリーの状態、作業ツリーのモードのいずれかが変わった。
+        (&modified, record(".M", "100644", "3333333")),
+        (&modified, record(".D", "000000", "2222222")),
+        (&partial, record("MD", "000000", "2222222")),
+        (&modified, record(".M", "100755", "2222222")),
+        (&modified, Vec::new()),
+    ] {
+        assert!(!verify(listed, &current), "{current:?}");
+    }
+}
+
+#[test]
+fn a_target_in_a_staged_diff_follows_the_unstaged_changes() {
+    // インデックスの1行目から9行目が、そのまま移動先になる差分。
+    let staged: String = std::iter::once("@@ -0,0 +1,9 @@\n".to_string())
+        .chain((1..=9).map(|line| format!("+{line}\n")))
+        .collect();
+    let mut diff = parse_unified_diff(staged.as_bytes(), DIFF_LINE_LIMIT);
+    let targets = |diff: &FileDiff| -> Vec<Option<usize>> {
+        diff.rows()[1..].iter().map(|row| row.target_line).collect()
+    };
+    let mut unmapped = diff.clone();
+    // 先頭に2行を追加し、3行目を削除して、6行目と7行目を1行に置き換える。
+    diff.follow_worktree(Some(
+        b"diff --git a/a b/a\n@@ -0,0 +1,2 @@\n+x\n+y\n@@ -3 +4,0 @@\n-3\n@@ -6,2 +7 @@\n-6\n-7\n+s\n",
+    ));
+    // 打ち切られた差分からは、移動先を求めない。
+    unmapped.follow_worktree(None);
+
+    // 削除した3行目は次の行へ、置き換えた行は置き換え先へ移る。
+    assert_eq!(targets(&diff), [3, 4, 5, 5, 6, 7, 7, 8, 9].map(Some));
+    assert_eq!(targets(&unmapped), [None; 9]);
+}
+
+#[test]
+fn only_the_sections_of_the_selected_paths_are_kept_from_a_diff() {
+    let section = |header: &str| format!("{header}\n@@ -1 +1 @@\n-diff --git a/x b/x\n+new\n");
+    let output = [
+        section("diff --git a/config b/config"),
+        section("diff --git a/config/local.txt b/config/local.txt"),
+        section("diff --git a/old name b/新しい 名前"),
+        section(r#"diff --git "a/q\"t\tz" "b/q\"t\tz""#),
+    ]
+    .concat();
+    let kept = |paths: &[&str]| {
+        let paths: Vec<&Path> = paths.iter().map(Path::new).collect();
+        String::from_utf8(filter_diff_sections(output.as_bytes(), &paths)).unwrap()
+    };
+
+    assert_eq!(kept(&["config"]), section("diff --git a/config b/config"));
+    assert_eq!(
+        kept(&["old name", "新しい 名前"]),
+        section("diff --git a/old name b/新しい 名前")
+    );
+    assert_eq!(
+        kept(&["q\"t\tz"]),
+        section(r#"diff --git "a/q\"t\tz" "b/q\"t\tz""#)
+    );
 }
 
 #[test]

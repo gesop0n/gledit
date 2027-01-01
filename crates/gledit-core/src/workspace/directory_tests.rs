@@ -272,9 +272,9 @@ fn modified(request: RequestId, dir: &TempDir, name: &str) -> WorkspaceEvent {
 
 fn changed_files(ws: &Workspace) -> Vec<PathBuf> {
     let view = ws.git_view().expect("the git view is shown");
-    view.entries
+    view.changes
         .iter()
-        .map(|entry| entry.path.clone())
+        .map(|change| change.entry.path.clone())
         .collect()
 }
 
@@ -311,7 +311,7 @@ fn an_open_git_view_reloads_from_the_new_root_and_ignores_late_results() {
         )),
     });
     let view = ws.git_view().unwrap();
-    assert!(view.entries.is_empty());
+    assert!(view.changes.is_empty());
     assert!(view.diff.is_none());
     assert!(view.loading);
 

@@ -190,7 +190,8 @@ fn view(ws: &Workspace) -> GitViewState<'_> {
 
 fn selected_path(ws: &Workspace) -> String {
     let view = view(ws);
-    view.entries[view.selected.expect("an entry is selected")]
+    view.changes[view.selected.expect("an entry is selected")]
+        .entry
         .path
         .display()
         .to_string()
@@ -228,7 +229,7 @@ fn space_g_opens_the_changes_pane_without_text_input() {
     repo.settle(&mut ws);
 
     assert_eq!(view(&ws).repository, Some(repo.root().as_path()));
-    assert_eq!(view(&ws).entries.len(), 2);
+    assert_eq!(view(&ws).changes.len(), 2);
     assert_eq!(selected_path(&ws), "a.txt");
     assert_eq!(view(&ws).diff.unwrap().unwrap().rows().len(), 11);
     for keys in ["", "l"] {
@@ -261,7 +262,7 @@ fn moving_the_selection_requests_that_files_diff_and_ignores_older_results() {
         requested_diffs(&second),
         [(
             PathBuf::from("c.txt"),
-            GitDiffKind::Tracked {
+            GitDiffKind::Staged {
                 orig_path: Some(PathBuf::from("old.txt"))
             }
         )]
@@ -486,7 +487,7 @@ fn refreshing_keeps_the_selected_path_and_only_the_latest_status_is_applied() {
     repo.settle(&mut ws);
     ws.handle_event(stale);
 
-    assert_eq!(view(&ws).entries.len(), 3);
+    assert_eq!(view(&ws).changes.len(), 3);
     assert_eq!(selected_path(&ws), "b.txt");
 
     // 選択中のファイルがなくなれば、同じ位置の行を選ぶ。
@@ -1054,7 +1055,7 @@ fn the_source_of_a_copy_is_not_compared_with_the_copy() {
         requested_diffs(&git_requests(&mut ws)),
         [(
             PathBuf::from("c.txt"),
-            GitDiffKind::Tracked { orig_path: None }
+            GitDiffKind::Staged { orig_path: None }
         )]
     );
 }

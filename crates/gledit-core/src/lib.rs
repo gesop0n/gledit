@@ -74,9 +74,10 @@ pub use formatter::{FormatterSpec, formatter_input};
 pub use fuzzy::Candidates;
 pub use git::{
     DIFF_LINE_LIMIT, DiffRow, DiffRowKind, DocumentDiff, DocumentHunk, FileDiff, GitBranch,
-    GitDiffKind, GitStatus, GitStatusEntry, HunkKind, HunkRestoration, HunkRevertError, HunkTarget,
-    new_file_diff, new_file_document_diff, parse_document_diff, parse_git_status,
-    parse_unified_diff,
+    GitChange, GitDiffKind, GitIndexAction, GitIndexWrite, GitSection, GitStatus, GitStatusEntry,
+    GitSubmoduleState, HunkKind, HunkRestoration, HunkRevertError, HunkTarget,
+    filter_diff_sections, new_file_diff, new_file_document_diff, parse_document_diff,
+    parse_git_status, parse_unified_diff,
 };
 pub use grep::{GREP_HIT_LIMIT, GrepHit, GrepOverlay, GrepResult};
 pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};
@@ -126,8 +127,9 @@ pub use virtual_text::{Replacement, VirtualText, utf16_offset_to_str_byte};
 pub use workspace::{
     DiagnosticCounts, FILE_LIMIT, FILE_TREE_DEFAULT_WIDTH, FILE_TREE_INDENT,
     FILE_TREE_MARKER_COLUMNS, FILE_TREE_MIN_WIDTH, FILE_TREE_PADDING, FILE_TREE_WIDTH_STEP,
-    FileTreeView, Focus, GitViewState, LocationPickerKind, Overlay, PaneFocus, PickerDiagnostic,
-    PickerRow, PickerState, PopupKind, ReadOnlyPopup, SubstitutePrompt, TabSummary, Workspace,
+    FileTreeView, Focus, GitConfirmation, GitViewState, LocationPickerKind, Overlay, PaneFocus,
+    PickerDiagnostic, PickerRow, PickerState, PopupKind, ReadOnlyPopup, SubstitutePrompt,
+    TabSummary, Workspace,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

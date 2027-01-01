@@ -1,11 +1,13 @@
 //! リポジトリの状態の保持、Gitの変更一覧と差分ビューの操作、本文のハンクの移動とプレビュー、
 //! `git` を使う要求と結果の反映（ADR-0016、ADR-0031、ADR-0037）。ハンクの差し戻しは
-//! [`revert`] が扱う。
+//! [`revert`]、ステージングとアンステージは [`index`] が扱う。
 //!
 //! `git` の実行は、[`WorkspaceEffect`] で呼び出し側に任せる（ADR-0009）。
 
+mod index;
 mod revert;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::{DiskState, Overlay, PaneFocus, Workspace};
@@ -14,13 +16,16 @@ use crate::display::{PopupLineKind, PopupRows, display_width};
 use crate::editor::clamp_normal_cursor;
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::git::{
-    DiffRow, DiffRowKind, DocumentDiff, DocumentHunk, FileDiff, GitDiffKind, GitStatus,
-    GitStatusEntry, HunkKind, HunkTarget,
+    DiffRow, DiffRowKind, DocumentDiff, DocumentHunk, FileDiff, GitChange, GitIndexAction,
+    GitSection, GitStatus, HunkKind, HunkTarget,
 };
 use crate::jump::TargetPosition;
 use crate::selection::Selection;
 use crate::vim::{KeyCode, KeyEvent, VimOutcome};
 
+use index::{IndexPlan, PendingWrite};
+
+pub use index::GitConfirmation;
 pub(super) use revert::PendingRevert;
 
 /// 差分ビューの大きさを呼び出し側が渡す前に使う、表示行数と表示列数。
@@ -59,6 +64,8 @@ impl Prefix {
 pub(super) struct GitState {
     /// 最後に取得できたリポジトリの状態。取得に失敗すると `None` に戻す。
     status: Option<GitStatus>,
+    /// `status` から作った変更一覧の行。
+    changes: Vec<GitChange>,
     selected: usize,
     /// 最新の変更一覧の要求。これより古い結果は破棄する。
     status_request: Option<RequestId>,
@@ -66,6 +73,11 @@ pub(super) struct GitState {
     diff: DiffPane,
     pending: Option<Prefix>,
     viewport: Option<(usize, usize)>,
+    /// `s` / `u` の確認待ち。
+    confirmation: Option<IndexPlan>,
+    /// 実行中のインデックスの書き込み。`.git/index.lock` を取り合わないように、リポジトリごとに
+    /// 1件だけにする（ADR-0048）。
+    writes: HashMap<PathBuf, PendingWrite>,
 }
 
 impl GitState {
@@ -73,30 +85,28 @@ impl GitState {
         self.status.as_ref().map(|status| status.root.as_path())
     }
 
-    fn entries(&self) -> &[GitStatusEntry] {
-        self.status.as_ref().map_or(&[], |status| &status.entries)
-    }
-
-    /// リポジトリのルートと、選択中のファイル。
-    fn selection(&self) -> Option<(&Path, &GitStatusEntry)> {
-        let status = self.status.as_ref()?;
-        Some((&status.root, status.entries.get(self.selected)?))
+    /// リポジトリのルートと、選択中の行。
+    fn selection(&self) -> Option<(&Path, &GitChange)> {
+        let root = self.repository()?;
+        Some((root, self.changes.get(self.selected)?))
     }
 
     pub(super) fn pending_keys(&self) -> Option<&'static str> {
         self.pending.map(Prefix::label)
     }
 
+    /// 入力途中のキー列と、`s` / `u` の確認を取り消す。入力先が移るときに呼ぶ。
     pub(super) fn drop_pending(&mut self) {
         self.pending = None;
+        self.confirmation = None;
     }
 }
 
 /// 差分ビューの表示対象と位置。
 #[derive(Debug, Default)]
 struct DiffPane {
-    /// 表示する、または取得しているファイル。未追跡かどうかも区別する。
-    key: Option<(PathBuf, bool)>,
+    /// 表示する、または取得している行。
+    key: Option<DiffKey>,
     /// 最新の差分の要求。これより古い結果は破棄する。
     request: Option<RequestId>,
     content: Option<Result<FileDiff, String>>,
@@ -114,9 +124,12 @@ impl DiffPane {
     }
 }
 
-/// 差分の対象を区別する値。同じパスでも、未追跡かどうかで内容が異なる。
-fn diff_key(entry: &GitStatusEntry) -> (PathBuf, bool) {
-    (entry.path.clone(), entry.is_untracked())
+/// 差分の対象を区別する値。同じパスでも、区分と未追跡かどうかで内容が異なる。
+type DiffKey = (PathBuf, GitSection, bool);
+
+fn diff_key(change: &GitChange) -> DiffKey {
+    let entry = &change.entry;
+    (entry.path.clone(), change.section, entry.is_untracked())
 }
 
 /// ハンクの種類と、`HEAD` と保存済みの内容の行数。
@@ -136,7 +149,8 @@ pub struct GitViewState<'a> {
     pub focus: PaneFocus,
     /// 変更一覧を取得できたリポジトリの作業ツリーのルート。
     pub repository: Option<&'a Path>,
-    pub entries: &'a [GitStatusEntry],
+    /// 未ステージ、ステージ済みの順に並ぶ変更一覧の行（ADR-0048）。
+    pub changes: &'a [GitChange],
     /// 選択中の行。一覧が空なら `None`。
     pub selected: Option<usize>,
     /// 変更一覧の結果を待っている。
@@ -151,6 +165,10 @@ pub struct GitViewState<'a> {
     pub scroll_left: usize,
     /// 差分の本文のタブの表示幅。
     pub tab_width: usize,
+    /// `s` / `u` の実行前の確認。
+    pub confirmation: Option<GitConfirmation<'a>>,
+    /// インデックスの書き込みの結果を待っている。
+    pub updating: bool,
 }
 
 impl Workspace {
@@ -195,8 +213,8 @@ impl Workspace {
         Some(GitViewState {
             focus: self.pane_focus,
             repository: git.repository(),
-            entries: git.entries(),
-            selected: (!git.entries().is_empty()).then_some(git.selected),
+            changes: &git.changes,
+            selected: (!git.changes.is_empty()).then_some(git.selected),
             loading: git.status_request.is_some(),
             error: git.error.as_deref(),
             diff: git.diff.content.as_ref().map(|content| match content {
@@ -207,6 +225,10 @@ impl Workspace {
             scroll_top: git.diff.scroll_top,
             scroll_left: git.diff.scroll_left,
             tab_width: self.diff_tab_width(),
+            confirmation: git.confirmation.as_ref().map(IndexPlan::confirmation),
+            updating: git
+                .repository()
+                .is_some_and(|root| git.writes.contains_key(root)),
         })
     }
 
@@ -279,6 +301,8 @@ impl Workspace {
     pub(super) fn reset_git_state(&mut self) {
         self.git = GitState {
             viewport: self.git.viewport,
+            // 切り替えて戻った場合も、実行中の書き込みと重ならないようにする。
+            writes: std::mem::take(&mut self.git.writes),
             ..GitState::default()
         };
         if self.is_git_view_open() {
@@ -384,33 +408,46 @@ impl Workspace {
         {
             return;
         }
+        // 確認した内容は、取得し直す前の一覧のもの。
+        if let Some(plan) = self.git.confirmation.take()
+            && !self.showing_save_error
+        {
+            let key = match plan.confirmation().action {
+                GitIndexAction::Stage => 's',
+                GitIndexAction::Unstage => 'u',
+            };
+            self.status_message = Some(format!("Git status was reloaded; press {key} again"));
+        }
         let git = &mut self.git;
         match result {
             Ok(status) => {
                 let same_repository = git.repository() == Some(status.root.as_path());
-                // 同じファイルが残っていれば選び直し、なければ同じ位置の行を選ぶ。
-                let previous = git.entries().get(git.selected).filter(|_| same_repository);
+                // 同じ区分の同じファイル、別の区分の同じファイルの順に選び直し、どちらもなければ
+                // 同じ位置の行を選ぶ。ステージングで区分が移っても、同じファイルを追う。
+                let previous = git.changes.get(git.selected).filter(|_| same_repository);
+                let changes = status.changes();
                 let selected = previous
                     .and_then(|previous| {
-                        let same_path = |entry: &GitStatusEntry| entry.path == previous.path;
-                        status
-                            .entries
+                        let same_path =
+                            |change: &GitChange| change.entry.path == previous.entry.path;
+                        changes
                             .iter()
-                            .position(|entry| {
-                                same_path(entry) && entry.is_untracked() == previous.is_untracked()
+                            .position(|change| {
+                                same_path(change) && change.section == previous.section
                             })
-                            .or_else(|| status.entries.iter().position(same_path))
+                            .or_else(|| changes.iter().position(same_path))
                     })
                     .unwrap_or(if same_repository { git.selected } else { 0 });
-                git.selected = selected.min(status.entries.len().saturating_sub(1));
+                git.selected = selected.min(changes.len().saturating_sub(1));
                 if !same_repository {
                     git.diff = DiffPane::default();
                 }
+                git.changes = changes;
                 git.status = Some(status);
                 git.error = None;
                 // 閉じている間に選択が変わると差分を取得し直さないため、別のファイルの差分は
                 // ここで捨てる。
-                let selected_key = git.entries().get(git.selected).map(diff_key);
+                let selected_key = git.changes.get(git.selected).map(diff_key);
                 if git.diff.key != selected_key {
                     git.diff = DiffPane::default();
                 }
@@ -420,6 +457,7 @@ impl Workspace {
             }
             Err(message) => {
                 git.status = None;
+                git.changes.clear();
                 git.selected = 0;
                 git.diff = DiffPane::default();
                 git.error = Some(message.clone());
@@ -546,22 +584,14 @@ impl Workspace {
 
     /// 選択中のファイルの差分を要求する。同じファイルを取得し直す間は、直前の内容を表示する。
     fn request_git_diff(&mut self) {
-        let Some((root, entry)) = self.git.selection() else {
+        let Some((root, change)) = self.git.selection() else {
             self.git.diff = DiffPane::default();
             return;
         };
         let root = root.to_path_buf();
-        let path = entry.path.clone();
-        let key = diff_key(entry);
-        let kind = if entry.is_untracked() {
-            GitDiffKind::Untracked
-        } else {
-            // コピーの元は残るため、渡すと元のファイルの変更が差分に混ざる。
-            let renamed = entry.index == 'R' || entry.worktree == 'R';
-            GitDiffKind::Tracked {
-                orig_path: entry.orig_path.clone().filter(|_| renamed),
-            }
-        };
+        let path = change.entry.path.clone();
+        let key = diff_key(change);
+        let kind = change.diff_kind();
         let request = self.alloc_request_id();
         if self.git.diff.key.as_ref() != Some(&key) {
             self.git.diff = DiffPane {
@@ -618,6 +648,9 @@ impl Workspace {
         if key.modifiers.meta {
             return VimOutcome::Ignored;
         }
+        if self.answer_index_confirmation(key) {
+            return VimOutcome::Consumed;
+        }
         let prefix = self.git.pending.take();
         if key.code == KeyCode::Escape {
             // 入力途中のキー列がある場合は、それだけを取り消す。
@@ -662,6 +695,8 @@ impl Workspace {
                 self.refresh_git_view();
                 self.check_document(self.view().document_id());
             }
+            KeyCode::Char('s') if !diff_view => self.request_index_write(GitIndexAction::Stage),
+            KeyCode::Char('u') if !diff_view => self.request_index_write(GitIndexAction::Unstage),
             KeyCode::Char('j') | KeyCode::Down => self.move_git_cursor(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_git_cursor(-1),
             KeyCode::Char('G') => self.move_git_cursor_to(usize::MAX),
@@ -675,11 +710,12 @@ impl Workspace {
             KeyCode::Char('$') if diff_view => self.scroll_diff_columns(isize::MAX),
             KeyCode::Enter => {
                 // 差分ビューではカーソルの行へ、一覧では開いたときの位置を保つ。
-                let line = diff_view
+                let row = diff_view
                     .then(|| self.git.diff.rows().get(self.git.diff.cursor))
-                    .flatten()
-                    .map(|row| row.target_line);
-                self.open_git_entry(line);
+                    .flatten();
+                let line = row.and_then(|row| row.target_line);
+                let unmapped = row.is_some() && line.is_none();
+                self.open_git_entry(line, unmapped);
             }
             _ => {}
         }
@@ -739,7 +775,7 @@ impl Workspace {
             self.show_diff_cursor();
             return;
         }
-        let index = index.min(self.git.entries().len().saturating_sub(1));
+        let index = index.min(self.git.changes.len().saturating_sub(1));
         if index != self.git.selected {
             self.git.selected = index;
             self.request_git_diff();
@@ -800,7 +836,7 @@ impl Workspace {
             .as_ref()
             .map_or_else(
                 || config.default_indent(),
-                |(path, _)| config.indent_for_path(path),
+                |(path, ..)| config.indent_for_path(path),
             )
             .width()
     }
@@ -835,11 +871,13 @@ impl Workspace {
             .unwrap_or(0)
     }
 
-    /// 選択中のファイルを本文のタブで開く。`line` は1始まり。
-    fn open_git_entry(&mut self, line: Option<usize>) {
-        let Some((root, entry)) = self.git.selection() else {
+    /// 選択中のファイルを本文のタブで開く。`line` は1始まり。`unmapped` は、選んだ行の移動先が
+    /// 分からないことを表す。
+    fn open_git_entry(&mut self, line: Option<usize>, unmapped: bool) {
+        let Some((root, change)) = self.git.selection() else {
             return;
         };
+        let entry = &change.entry;
         let refusal = if entry.is_deleted() {
             Some("Deleted file cannot be opened")
         } else if entry.directory {
@@ -857,6 +895,9 @@ impl Workspace {
         self.open_existing(path, line.map(|line| TargetPosition::Line { line }));
         if canceled {
             self.report_canceled_quit();
+        } else if unmapped && !self.showing_save_error {
+            self.status_message =
+                Some("Unstaged diff is too large; did not jump to the line".to_string());
         }
     }
 }

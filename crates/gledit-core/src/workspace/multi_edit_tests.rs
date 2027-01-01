@@ -1585,14 +1585,23 @@ fn files_with_other_hard_links_cancel_the_whole_edit() {
     }
 }
 
-// firmlinkを通るパスは、解決しても元の表記にならないが、同じファイルを指す。
+// macOSのfirmlinkを通る別表記。Nixサンドボックスのビルドボリュームなど、
+// `/System/Volumes/Data` 経由で到達できない環境では `None` を返す。
+#[cfg(target_os = "macos")]
+fn macos_data_volume_alias(path: &Path) -> Option<PathBuf> {
+    let alias = Path::new("/System/Volumes/Data").join(path.strip_prefix("/").ok()?);
+    alias.exists().then_some(alias)
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn one_file_reached_through_two_resolved_paths_cancels_the_whole_edit() {
     for (opened, both) in [(false, true), (true, true), (true, false)] {
         let (dir, mut ws) = project(&[("a.txt", "x\n")], &[]);
         let a = canonical(&dir.0.join("a.txt"));
-        let alias = Path::new("/System/Volumes/Data").join(a.strip_prefix("/").unwrap());
+        let Some(alias) = macos_data_volume_alias(&a) else {
+            return;
+        };
         if opened {
             edit(&mut ws, &a);
         }
@@ -1614,7 +1623,6 @@ fn one_file_reached_through_two_resolved_paths_cancels_the_whole_edit() {
     }
 }
 
-// `/System/Volumes/Data` 以下の表記は、解決しても元の表記にならない。
 #[cfg(target_os = "macos")]
 #[test]
 fn a_target_opened_under_another_resolved_path_cancels_the_edit() {
@@ -1622,7 +1630,9 @@ fn a_target_opened_under_another_resolved_path_cancels_the_edit() {
         let (dir, mut ws) = project(&[("a.txt", "x\n"), ("b.txt", "y\n")], &["b.txt"]);
         let a = canonical(&dir.0.join("a.txt"));
         let b = canonical(&dir.0.join("b.txt"));
-        let alias = Path::new("/System/Volumes/Data").join(a.strip_prefix("/").unwrap());
+        let Some(alias) = macos_data_volume_alias(&a) else {
+            return;
+        };
 
         apply_interrupted(&mut ws, vec![mark(&b), mark(&a)], at, |ws| edit(ws, &alias));
 
@@ -1646,7 +1656,9 @@ fn a_target_opened_under_another_resolved_path_while_replacing_shows_the_new_con
     for loaded_first in [true, false] {
         let (dir, mut ws) = project(&[("a.txt", "x\n")], &[]);
         let a = canonical(&dir.0.join("a.txt"));
-        let alias = Path::new("/System/Volumes/Data").join(a.strip_prefix("/").unwrap());
+        let Some(alias) = macos_data_volume_alias(&a) else {
+            return;
+        };
         plan(&mut ws, vec![mark(&a)]);
         assert!(ws.apply_multi_file_edit());
         step(&mut ws);

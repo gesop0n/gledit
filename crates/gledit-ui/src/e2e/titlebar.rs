@@ -184,8 +184,14 @@ fn check_unified_titlebar(preset: &str, config: &str) {
     let image = harness.capture(&format!("83_unified_titlebar_git_view_{preset}"));
     assert_traffic_light_area_is_empty(&harness, &image, None);
     assert!(band_paints(&harness, &image, 220.0, text));
-    let first_row = TITLEBAR_HEIGHT_PX + harness.line_height() / 2.0;
-    assert!(harness.is_exactly(&image, 5.0, first_row, theme.color(ThemeColor::SelectedRow)));
+    // 一覧の1行目は区分の見出しで、選択行は2行目。
+    let selected_row = TITLEBAR_HEIGHT_PX + harness.line_height() * 1.5;
+    assert!(harness.is_exactly(
+        &image,
+        5.0,
+        selected_row,
+        theme.color(ThemeColor::SelectedRow)
+    ));
     harness.press_key("q", Some("q"), Modifiers::none());
 
     // 単一タブの見出しにも、未保存のドットを出す。

@@ -1667,6 +1667,7 @@ name = "gledit-core"
 version = "0.1.0"
 dependencies = [
  "crop",
+ "icu_normalizer",
  "ignore",
  "libc",
  "nucleo-matcher",

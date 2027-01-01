@@ -67,6 +67,8 @@ mod format_on_save_tests;
 #[cfg(test)]
 mod format_tests;
 #[cfg(test)]
+mod git_index_tests;
+#[cfg(test)]
 mod git_tests;
 #[cfg(test)]
 mod grep_tests;
@@ -174,7 +176,7 @@ pub use file_tree::{
     FILE_TREE_PADDING, FILE_TREE_WIDTH_STEP, FileTreeView,
 };
 pub use focus::{Focus, LocationPickerKind, Overlay, PaneFocus};
-pub use git::GitViewState;
+pub use git::{GitConfirmation, GitViewState};
 pub use picker::{FILE_LIMIT, PickerDiagnostic, PickerRow, PickerState};
 pub use popup::{PopupKind, ReadOnlyPopup};
 pub use substitute::SubstitutePrompt;
@@ -576,6 +578,8 @@ impl Workspace {
         self.discard_stale_substitution();
         // どの操作でカーソルが動いても、選んでいた検索の一致を忘れる。
         self.discard_left_search_match();
+        // 保存の開始や再読み込みで対象の文書が変わった確認は、取り消す。
+        self.discard_stale_index_confirmation();
         // キー以外の操作、読み込みの結果、サーバーの停止で条件が変わった場合も取り消す。
         self.cancel_stale_lsp_requests();
         // 取り消しの通知は、次の呼び出しまで持ち越さない。
@@ -633,8 +637,8 @@ impl Workspace {
         self.documents.contains_key(&document)
     }
 
-    /// ウィンドウがフォーカスを失ったときに呼ぶ。入力途中のキー列だけを破棄し、
-    /// オーバーレイ、Gitビュー、Insertモード、ファイルツリーの削除の確認は保つ。
+    /// ウィンドウがフォーカスを失ったときに呼ぶ。入力途中のキー列と、Gitの `s` / `u` の確認を
+    /// 破棄し、オーバーレイ、Gitビュー、Insertモード、ファイルツリーの削除の確認は保つ。
     pub fn on_focus_lost(&mut self) {
         self.vim.on_focus_lost();
         self.git.drop_pending();

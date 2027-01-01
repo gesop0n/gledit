@@ -12,6 +12,7 @@ pub(crate) fn runs_command(effect: &WorkspaceEffect) -> bool {
             | WorkspaceEffect::FormatDocument { .. }
             | WorkspaceEffect::LoadGitStatus { .. }
             | WorkspaceEffect::LoadGitDiff { .. }
+            | WorkspaceEffect::WriteGitIndex { .. }
             | WorkspaceEffect::LoadDocumentDiff { .. }
             | WorkspaceEffect::LoadHunkRevert { .. }
     )

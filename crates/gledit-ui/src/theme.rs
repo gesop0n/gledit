@@ -312,9 +312,9 @@ impl Theme {
             ThemeColor::GitUnmerged
         } else if entry.is_deleted() {
             ThemeColor::GitDeleted
-        } else if entry.is_untracked() || entry.index == 'A' {
+        } else if entry.is_added() {
             ThemeColor::GitAdded
-        } else if matches!(entry.index, 'R' | 'C') {
+        } else if entry.is_moved() {
             ThemeColor::GitRenamed
         } else {
             ThemeColor::GitModified

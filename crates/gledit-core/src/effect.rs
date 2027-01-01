@@ -23,7 +23,8 @@ use crate::file_walk::{DirectoryListing, FileListing, list_files, read_directory
 use crate::formatter::FormatterSpec;
 use crate::fuzzy::{Candidates, FuzzyMatcher};
 use crate::git::{
-    DocumentDiff, DocumentHunk, FileDiff, GitDiffKind, GitStatus, HunkRestoration, HunkRevertError,
+    DocumentDiff, DocumentHunk, FileDiff, GitDiffKind, GitIndexWrite, GitStatus, HunkRestoration,
+    HunkRevertError,
 };
 use crate::grep::{GrepOverlay, GrepResult, grep_project};
 use crate::history_io::{HistoryError, load_history, save_history};
@@ -204,6 +205,14 @@ pub enum WorkspaceEffect {
         root: PathBuf,
         path: PathBuf,
         kind: GitDiffKind,
+    },
+    /// 作業ツリーのルート `root` のインデックスを `write` のとおりに書き換え、
+    /// [`WorkspaceEvent::GitIndexWritten`] で返す（ADR-0048）。同じリポジトリには、結果を返すまで
+    /// 次の要求を出さない。呼び出し側は、最後まで実行する。
+    WriteGitIndex {
+        request: RequestId,
+        root: PathBuf,
+        write: GitIndexWrite,
     },
     /// ファイル `path` の、`HEAD` と保存済みの内容の行差分を取得し、
     /// [`WorkspaceEvent::DocumentDiffLoaded`] で返す。`root` は `path` の親ディレクトリ。
@@ -456,6 +465,11 @@ pub enum WorkspaceEvent {
         /// 失敗した場合は、表示する説明。
         result: Result<FileDiff, String>,
     },
+    GitIndexWritten {
+        request: RequestId,
+        /// 失敗した場合は、表示する説明。
+        result: Result<(), String>,
+    },
     DocumentDiffLoaded {
         request: RequestId,
         document: DocumentId,
@@ -548,6 +562,7 @@ impl WorkspaceEffect {
             | Self::ParseSyntax { request, .. }
             | Self::LoadGitStatus { request, .. }
             | Self::LoadGitDiff { request, .. }
+            | Self::WriteGitIndex { request, .. }
             | Self::LoadDocumentDiff { request, .. }
             | Self::LoadHunkRevert { request, .. }
             | Self::ResolveLspRoot { request, .. }
@@ -568,8 +583,8 @@ impl WorkspaceEffect {
         }
     }
 
-    /// 置き換えの単位。保存（保存前の整形を含む）、ファイル操作、履歴の読み書き、複数ファイルの編集は
-    /// 最後まで実行する必要があるため `None` を返す。
+    /// 置き換えの単位。保存（保存前の整形を含む）、ファイル操作、インデックスの書き込み、履歴の読み書き、
+    /// 複数ファイルの編集は最後まで実行する必要があるため `None` を返す。
     pub fn slot(&self) -> Option<TaskSlot> {
         match self {
             Self::ListFiles { .. } => Some(TaskSlot::FileIndex),
@@ -599,6 +614,7 @@ impl WorkspaceEffect {
             Self::ScheduleWorkspaceSymbolSearch { .. } => Some(TaskSlot::WorkspaceSymbolSearch),
             Self::ReadDirectory { directory, .. } => Some(TaskSlot::ReadDirectory(*directory)),
             Self::SaveFile { .. }
+            | Self::WriteGitIndex { .. }
             | Self::FormatDocument { for_save: true, .. }
             | Self::FileOperation { .. }
             | Self::LoadHistory { .. }
@@ -629,6 +645,7 @@ impl WorkspaceEffect {
             | Self::FormatDocument { .. }
             | Self::LoadGitStatus { .. }
             | Self::LoadGitDiff { .. }
+            | Self::WriteGitIndex { .. }
             | Self::LoadDocumentDiff { .. }
             | Self::LoadHunkRevert { .. } => return None,
             Self::LoadHistory {

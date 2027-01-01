@@ -586,7 +586,8 @@ fn assert_git_view_chrome(
             ThemeColor::PanelBorder,
         );
     }
-    let selected_row = top + TITLEBAR_HEIGHT_PX + line_height / 2.0;
+    // 先頭のファイルを選択した状態で確かめる。一覧の1行目は、区分の見出し。
+    let selected_row = top + TITLEBAR_HEIGHT_PX + line_height * 1.5;
     let bar = accent(list_focused && window_active);
     is(left + 0.5, selected_row, bar);
     is(left + 1.5, selected_row, bar);
@@ -785,9 +786,9 @@ fn e2e_sidebar_icons_guides_and_git_view() {
     let (entries, bounds, line_height) = harness.cx.read_entity(&harness.view, |view, _| {
         let state = view.workspace.git_view().expect("git view");
         let entries: Vec<String> = state
-            .entries
+            .changes
             .iter()
-            .map(|entry| entry.path.display().to_string())
+            .map(|change| change.entry.path.display().to_string())
             .collect();
         let bounds = view.layout.last_viewport_bounds.expect("painted git view");
         (entries, bounds, view.layout.line_height_px)
@@ -803,9 +804,10 @@ fn e2e_sidebar_icons_guides_and_git_view() {
     .into_iter()
     .enumerate()
     {
+        // 一覧の1行目は、区分の見出し。
         let y = f32::from(bounds.top())
             + TITLEBAR_HEIGHT_PX
-            + line_height * row as f32
+            + line_height * (row + 1) as f32
             + (line_height - FILE_TREE_ICON_SIZE) / 2.0;
         let area = (x, y, x + FILE_TREE_ICON_SIZE, y + FILE_TREE_ICON_SIZE);
         assert!(

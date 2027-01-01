@@ -1,4 +1,4 @@
-//! `git` CLI の実行（ADR-0016）。出力の解釈は `gledit-core` が行う。
+//! `git` CLI の実行（ADR-0016、ADR-0048）。出力の解釈は `gledit-core` が行う。
 //!
 //! どの関数も子プロセスの終了まで呼び出し元のスレッドを止めるため、UIスレッドの外で呼ぶ。
 //! 失敗した場合は、画面に表示する1行の説明を返す。
@@ -11,8 +11,9 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gledit_core::{
-    DIFF_LINE_LIMIT, DocumentDiff, DocumentHunk, FileDiff, GitDiffKind, GitStatus, HunkRestoration,
-    HunkRevertError, new_file_diff, new_file_document_diff, parse_document_diff, parse_git_status,
+    DIFF_LINE_LIMIT, DocumentDiff, DocumentHunk, FileDiff, GitDiffKind, GitIndexAction,
+    GitIndexWrite, GitStatus, HunkRestoration, HunkRevertError, filter_diff_sections,
+    new_file_diff, new_file_document_diff, parse_document_diff, parse_git_status,
     parse_unified_diff,
 };
 
@@ -21,6 +22,9 @@ use crate::command_env::CommandEnv;
 /// 1回の実行を打ち切るまでの時間。ロックの待ちや遅いファイルシステムで、終わらないプロセスが
 /// 残ることを防ぐ。
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// インデックスを書き換える実行を打ち切るまでの時間。打ち切ると `.git/index.lock` が残り、以後の
+/// 操作がすべて失敗するため、大きなファイルやフィルタの処理を待てる長さにする。
+const WRITE_TIMEOUT: Duration = Duration::from_secs(300);
 /// 読み込む出力と未追跡ファイルの大きさの上限。超える差分は、本文のハンクと印も含めて省略する。
 const OUTPUT_LIMIT: u64 = 32 * 1024 * 1024;
 const ERROR_LIMIT: u64 = 64 * 1024;
@@ -46,6 +50,15 @@ pub(crate) fn load_diff(
     kind: &GitDiffKind,
 ) -> Result<FileDiff, String> {
     Git::new(env, "git").diff(root, path, kind)
+}
+
+/// `write` のとおりに、作業ツリーのルート `root` のインデックスを書き換える（ADR-0048）。
+pub(crate) fn write_index(
+    env: &CommandEnv,
+    root: &Path,
+    write: &GitIndexWrite,
+) -> Result<(), String> {
+    Git::new(env, "git").write_index(root, write)
 }
 
 /// 保存済みのファイル `path` と `HEAD` の差分を取得する。`directory` は `path` の親で、
@@ -137,10 +150,23 @@ impl<'a> Git<'a> {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
+        self.output_within(directory, args, TIMEOUT)
+    }
+
+    fn output_within<I, S>(
+        &self,
+        directory: &Path,
+        args: I,
+        timeout: Duration,
+    ) -> Result<Captured, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
         let program = self.program;
         let mut command = self.command(directory);
         command.args(args);
-        capture(&mut command, TIMEOUT, self.limit).map_err(|err| match err.kind() {
+        capture(&mut command, timeout, self.limit).map_err(|err| match err.kind() {
             ErrorKind::NotFound => format!("{program} not found in PATH"),
             ErrorKind::TimedOut => format!("{program} did not finish in time"),
             _ => format!("Failed to run {program}: {err}"),
@@ -213,38 +239,56 @@ impl<'a> Git<'a> {
         let Some(Location { root, .. }) = location else {
             return Err(format!("Not a git repository: {}", root.display()));
         };
+        Ok(GitStatus {
+            contains_workspace_root,
+            ..self.list_changes(&root)?
+        })
+    }
+
+    /// 作業ツリーのルート `root` のブランチと変更の一覧。出力が上限を超えた場合は失敗する。
+    fn list_changes(&self, root: &Path) -> Result<GitStatus, String> {
         let status = self.run(
-            &root,
+            root,
             ["status", "--porcelain=v2", "--branch", "-z", "-uall"],
         )?;
         if status.truncated {
             return Err("Too many changes to list".to_string());
         }
-        Ok(GitStatus {
-            contains_workspace_root,
-            ..parse_git_status(root, &status.stdout)
-        })
+        Ok(parse_git_status(root.to_path_buf(), &status.stdout))
     }
 
-    /// `base` と作業ツリーを比べる差分。`paths` はルートからの相対パス。
+    /// `paths` の差分。`cached` はインデックス、そうでなければ作業ツリーを、`base` と比べる。
+    /// `base` がなければインデックスと作業ツリーを比べる。`paths` はルートからの相対パス。
     fn tracked_diff(
         &self,
         root: &Path,
         context: &str,
         cached: bool,
-        base: &OsStr,
+        base: Option<&OsStr>,
         paths: &[&Path],
     ) -> Result<Captured, String> {
+        // 移動元を指定していない差分で名前の変更を検出すると、同名のディレクトリの配下と組になり、
+        // 一覧では削除と追加に分かれる差分が1つにまとまる。
+        let renames = if paths.len() > 1 {
+            "-M"
+        } else {
+            "--no-renames"
+        };
         let mut args: Vec<&OsStr> = [
+            "-c",
+            "core.quotePath=false",
             "--literal-pathspecs",
             "diff",
+            // 差分をファイル見出しで選べるように、接頭辞の設定を上書きする。
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
             "--submodule=short",
             // ハンクの範囲に、設定による変更のない行が含まれないようにする。
             "--inter-hunk-context=0",
-            "-M",
+            renames,
             context,
         ]
         .into_iter()
@@ -253,33 +297,79 @@ impl<'a> Git<'a> {
         if cached {
             args.push(OsStr::new("--cached"));
         }
-        args.push(base);
+        args.extend(base);
         args.push(OsStr::new("--"));
         args.extend(paths.iter().map(|path| path.as_os_str()));
-        self.run(root, args)
+        let mut captured = self.run(root, args)?;
+        captured.stdout = filter_diff_sections(&captured.stdout, paths);
+        Ok(captured)
     }
 
     fn diff(&self, root: &Path, path: &Path, kind: &GitDiffKind) -> Result<FileDiff, String> {
-        let orig_path = match kind {
+        let (cached, base, orig_path) = match kind {
             GitDiffKind::Untracked => {
                 let content = self.read_new_file(&root.join(path))?;
                 return Ok(content.map_or(FileDiff::TooLarge, |content| {
                     new_file_diff(&content, DIFF_LINE_LIMIT)
                 }));
             }
-            GitDiffKind::Tracked { orig_path } => orig_path,
+            GitDiffKind::Staged { orig_path } => {
+                (true, Some(self.base(root)?), orig_path.as_deref())
+            }
+            GitDiffKind::Unstaged { orig_path } => (false, None, orig_path.as_deref()),
+            GitDiffKind::Unmerged => (false, Some(self.base(root)?), None),
         };
-        let base = self.base(root)?;
-        let paths: Vec<&Path> = orig_path.as_deref().into_iter().chain([path]).collect();
-        let mut diff = self.tracked_diff(root, "-U3", false, &base, &paths)?;
-        // インデックスに追加した後で作業ツリーから削除したファイルは、`HEAD` にも作業ツリーにもない。
-        if diff.stdout.is_empty() && root.join(path).symlink_metadata().is_err() {
-            diff = self.tracked_diff(root, "-U3", true, &base, &paths)?;
-        }
+        let paths: Vec<&Path> = orig_path.into_iter().chain([path]).collect();
+        let diff = self.tracked_diff(root, "-U3", cached, base.as_deref(), &paths)?;
         if diff.truncated {
             return Ok(FileDiff::TooLarge);
         }
-        Ok(parse_unified_diff(&diff.stdout, DIFF_LINE_LIMIT))
+        let mut parsed = parse_unified_diff(&diff.stdout, DIFF_LINE_LIMIT);
+        if matches!(kind, GitDiffKind::Staged { .. }) {
+            // 本文を開くと作業ツリーの内容を表示するため、移動先を作業ツリーの行にする。
+            let unstaged = self.tracked_diff(root, "-U0", false, None, &[path])?;
+            parsed.follow_worktree((!unstaged.truncated).then_some(&unstaged.stdout[..]));
+        }
+        Ok(parsed)
+    }
+
+    fn write_index(&self, root: &Path, write: &GitIndexWrite) -> Result<(), String> {
+        let paths = || write.paths.iter().map(|path| path.as_os_str());
+        // 一覧を取得した後に、外部で状態が変わっていないか確かめる。名前の変更を同じ条件で
+        // 判定するため、一覧の取得と同じく、パスを指定せずに取得する。
+        let current = self.list_changes(root)?;
+        write.verify(&current.entries)?;
+        let command: &[&str] = match write.action {
+            GitIndexAction::Stage => &["add"],
+            GitIndexAction::Unstage if self.is_unborn(root)? => {
+                // コミットがなければ戻し先がないため、インデックスから取り除く。部分ステージは、
+                // `--force` を指定しないと取り除けない。
+                if write.discards_partial {
+                    &["rm", "--cached", "--quiet", "--force"]
+                } else {
+                    &["rm", "--cached", "--quiet"]
+                }
+            }
+            GitIndexAction::Unstage => &["restore", "--staged"],
+        };
+        let args = std::iter::once("--literal-pathspecs")
+            .chain(command.iter().copied())
+            .chain(["--"])
+            .map(OsStr::new)
+            .chain(paths());
+        let written = self.output_within(root, args, WRITE_TIMEOUT)?;
+        if written.status.success() {
+            Ok(())
+        } else {
+            Err(self.failure(&written))
+        }
+    }
+
+    /// `HEAD` が指すコミットがまだないか。
+    fn is_unborn(&self, root: &Path) -> Result<bool, String> {
+        // 壊れた `HEAD` はコミットがない状態とみなさないように、オブジェクトの型は調べない。
+        let head = self.output(root, ["rev-parse", "--verify", "--quiet", "HEAD"])?;
+        Ok(head.status.code() == Some(1))
     }
 
     /// 未追跡のファイルの内容。大きさが上限を超える場合は `None`。
@@ -351,7 +441,8 @@ impl<'a> Git<'a> {
         )?;
         // 変更がないファイルと無視しているファイルは、一覧に出ない。
         let entries = parse_git_status(root.clone(), &status.stdout).entries;
-        let Some(entry) = entries.first() else {
+        let listed = entries.iter().map(|entry| (entry.path.as_path(), entry));
+        let Some((relative, entry)) = listed_file(&relative, listed) else {
             return Ok(DocumentDiff::default());
         };
         if entry.is_untracked() {
@@ -361,18 +452,15 @@ impl<'a> Git<'a> {
             }));
         }
         let base = self.base(&root)?;
-        // パスを絞った `status` は名前の変更を検出しないため、追加の場合は変更前を探す。
-        let orig_path = if entry.index == 'A' {
-            self.renamed_from(&root, &base, &relative)?
-        } else {
-            None
+        // パスを絞った `status` が名前の変更を検出するのは、変更前のパスもパスの指定に一致する
+        // 場合（`config/local.txt` から `config` への移動など）に限る。それ以外は追加と出る。
+        let orig_path = match entry.index {
+            'R' => entry.orig_path.clone(),
+            'A' => self.renamed_from(&root, &base, relative)?,
+            _ => None,
         };
-        let paths: Vec<&Path> = orig_path
-            .as_deref()
-            .into_iter()
-            .chain([relative.as_path()])
-            .collect();
-        let diff = self.tracked_diff(&root, "-U0", false, &base, &paths)?;
+        let paths: Vec<&Path> = orig_path.as_deref().into_iter().chain([relative]).collect();
+        let diff = self.tracked_diff(&root, "-U0", false, Some(&base), &paths)?;
         // 途中で切れた出力からは、一部のハンクしか求められない。
         if diff.truncated {
             return Ok(DocumentDiff::Omitted);
@@ -389,11 +477,11 @@ impl<'a> Git<'a> {
         Some(String::from_utf8_lossy(&head.stdout).trim().to_string())
     }
 
-    /// `object` がリポジトリにあるか。
-    fn exists(&self, root: &Path, object: &OsStr) -> Result<bool, String> {
-        let args = ["rev-parse", "--verify", "--quiet"].map(OsStr::new);
+    /// `object` がファイルの内容を指すか。ディレクトリを指すパスは `false`。
+    fn is_blob(&self, root: &Path, object: &OsStr) -> Result<bool, String> {
+        let args = ["cat-file", "-t"].map(OsStr::new);
         let found = self.output(root, args.into_iter().chain([object]))?;
-        Ok(found.status.success())
+        Ok(found.status.success() && found.stdout.trim_ascii() == b"blob")
     }
 
     /// 設定されたフィルタのコマンドを実行しない `git`。属性を確認した後に属性が変わっても、
@@ -484,9 +572,15 @@ impl<'a> Git<'a> {
                 relative.as_os_str(),
             ],
         )?;
-        if indexed.stdout.is_empty() {
+        let listed = indexed
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter(|name| !name.is_empty())
+            .map(path_from_bytes)
+            .map(|name| (name.clone(), name));
+        let Some((_, relative)) = listed_file(&relative, listed) else {
             return Err("untracked file".to_string());
-        }
+        };
         // フィルタは外部のコマンドやネットワーク通信を実行するため、差し戻しの対象にしない。
         let filtered = || "the file uses a git filter".to_string();
         if self.has_filter(&root, &relative)? {
@@ -497,7 +591,7 @@ impl<'a> Git<'a> {
         let mut blob = OsString::from(format!("{head}:"));
         blob.push(&relative);
         let mut renamed = None;
-        if !git.exists(&root, &blob)? {
+        if !git.is_blob(&root, &blob)? {
             // インデックスで名前を変更したファイルは、`HEAD` に変更前のパスがある。
             let orig_path = git
                 .renamed_from(&root, OsStr::new(&head), &relative)?
@@ -522,7 +616,7 @@ impl<'a> Git<'a> {
             .into_iter()
             .chain([relative.as_path()])
             .collect();
-        let diff = git.tracked_diff(&root, "-U0", false, OsStr::new(&head), &paths)?;
+        let diff = git.tracked_diff(&root, "-U0", false, Some(OsStr::new(&head)), &paths)?;
         if original.truncated || diff.truncated {
             return Err(too_large());
         }
@@ -539,6 +633,19 @@ impl<'a> Git<'a> {
             hunks,
         })
     }
+}
+
+/// `relative` を指定して `git` が出力したパスから、そのファイル自身を選ぶ。指定は配下にも一致する
+/// ため、階層の深さで判定する。macOSの `git` は分解されたファイル名を合成して出力するため、文字列は
+/// 比較しない。以降の出力と照合できるように、`git` の表記を使うこと。
+fn listed_file<P: AsRef<Path>, T>(
+    relative: &Path,
+    listed: impl IntoIterator<Item = (P, T)>,
+) -> Option<(P, T)> {
+    let depth = relative.components().count();
+    listed
+        .into_iter()
+        .find(|(path, _)| path.as_ref().components().count() == depth)
 }
 
 /// 差し戻しの比較に使う、`git` から取得した内容。

@@ -266,13 +266,15 @@ impl GleditAppView {
             self.apply_background(window, cx, |this| this.workspace.handle_event(event));
             return;
         }
-        // サイドバーの一覧、履歴の読み書き、Gitビューを閉じている間のステータスバーは、本文を
-        // 変えない。本文でのIMEの変換を妨げないように、テキスト入力の通知はしない。
+        // サイドバーの一覧、履歴の読み書き、Gitビューを閉じている間のステータスバーとインデックス
+        // の書き込みは、本文を変えない。本文でのIMEの変換を妨げないように、テキスト入力の通知はしない。
         let background_only = match event {
             WorkspaceEvent::DirectoryLoaded { .. }
             | WorkspaceEvent::HistoryLoaded { .. }
             | WorkspaceEvent::HistorySaved { .. } => true,
-            WorkspaceEvent::GitStatusLoaded { .. } => self.workspace.git_view().is_none(),
+            WorkspaceEvent::GitStatusLoaded { .. } | WorkspaceEvent::GitIndexWritten { .. } => {
+                self.workspace.git_view().is_none()
+            }
             _ => false,
         };
         if background_only {
@@ -485,6 +487,14 @@ fn run_cancellable_effect(
         } => Some(WorkspaceEvent::GitDiffLoaded {
             request,
             result: git::load_diff(env, &root, &path, &kind),
+        }),
+        WorkspaceEffect::WriteGitIndex {
+            request,
+            root,
+            write,
+        } => Some(WorkspaceEvent::GitIndexWritten {
+            request,
+            result: git::write_index(env, &root, &write),
         }),
         WorkspaceEffect::LoadDocumentDiff {
             request,

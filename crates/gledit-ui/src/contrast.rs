@@ -136,6 +136,7 @@ mod tests {
                 (ThemeColor::DiffAdded, HEADER_SURFACES),
                 (ThemeColor::DiffDeleted, HEADER_SURFACES),
                 (ThemeColor::DiagnosticError, STATUS_SURFACES),
+                (ThemeColor::StatusConflict, HEADER_SURFACES),
             ] {
                 let shown = status_text(&theme, &config, key, theme.color(key), surfaces);
 

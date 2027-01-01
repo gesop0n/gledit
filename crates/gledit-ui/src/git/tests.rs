@@ -47,8 +47,8 @@ fn repository() -> Option<TempDir> {
     Some(dir)
 }
 
-fn git(dir: &TempDir, args: &[&str]) {
-    let output = Git::new(&CommandEnv::inherit(), "git")
+fn git_output(dir: &TempDir, args: &[&str]) -> std::process::Output {
+    Git::new(&CommandEnv::inherit(), "git")
         .command(&dir.0)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -56,12 +56,29 @@ fn git(dir: &TempDir, args: &[&str]) {
         .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+/// 成功した `git` の標準出力を返す。
+fn git(dir: &TempDir, args: &[&str]) -> String {
+    let output = git_output(dir, args);
     assert!(
         output.status.success(),
         "git {args:?}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn porcelain(dir: &TempDir) -> String {
+    git(dir, &["status", "--porcelain", "-uall"])
+}
+
+/// `dir` のGitビューを開いた `Workspace`。
+fn git_view_of(dir: &TempDir) -> Workspace {
+    let mut ws = Workspace::new_in_directory(&dir.0);
+    press(&mut ws, " g");
+    ws
 }
 
 fn commit(dir: &TempDir) {
@@ -101,14 +118,18 @@ fn settle_with(ws: &mut Workspace, revert_env: &CommandEnv) {
     }
 }
 
-fn tracked() -> GitDiffKind {
-    GitDiffKind::Tracked { orig_path: None }
+fn staged_kind() -> GitDiffKind {
+    GitDiffKind::Staged { orig_path: None }
+}
+
+fn unstaged_kind() -> GitDiffKind {
+    GitDiffKind::Unstaged { orig_path: None }
 }
 
 const TEN_LINES: &str = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n";
 
 #[test]
-fn the_changes_of_a_repository_are_listed_and_compared_with_head() {
+fn the_changes_of_a_repository_are_listed_and_compared_by_section() {
     let Some(dir) = repository() else {
         return;
     };
@@ -143,11 +164,11 @@ fn the_changes_of_a_repository_are_listed_and_compared_with_head() {
     let diff = |path: &str, kind: GitDiffKind| {
         load_diff(&CommandEnv::inherit(), &dir.0, Path::new(path), &kind).unwrap()
     };
-    let modified = diff("sub/a b.txt", tracked());
+    let modified = diff("sub/a b.txt", unstaged_kind());
     assert_eq!(lines(&modified, DiffRowKind::Removed), ["5"]);
     assert_eq!(lines(&modified, DiffRowKind::Added), ["five"]);
     assert_eq!(
-        lines(&diff("削除.txt", tracked()), DiffRowKind::Removed),
+        lines(&diff("削除.txt", unstaged_kind()), DiffRowKind::Removed),
         ["bye"]
     );
     assert_eq!(
@@ -157,7 +178,7 @@ fn the_changes_of_a_repository_are_listed_and_compared_with_head() {
         ),
         ["x", "y"]
     );
-    let renamed = GitDiffKind::Tracked {
+    let renamed = GitDiffKind::Staged {
         orig_path: Some(PathBuf::from("old.txt")),
     };
     assert_eq!(diff("new.txt", renamed), FileDiff::Empty);
@@ -263,13 +284,23 @@ fn a_repository_without_commits_is_compared_with_an_empty_tree() {
     git(&dir, &["add", "-A"]);
     fs::remove_file(dir.0.join("gone.txt")).unwrap();
 
-    let diff = |path: &str| {
-        load_diff(&CommandEnv::inherit(), &dir.0, Path::new(path), &tracked()).unwrap()
+    let diff = |path: &str, kind: GitDiffKind| {
+        load_diff(&CommandEnv::inherit(), &dir.0, Path::new(path), &kind).unwrap()
     };
 
-    assert_eq!(lines(&diff("staged.txt"), DiffRowKind::Added), ["a"]);
-    // 作業ツリーにないファイルは、インデックスの内容を表示する。
-    assert_eq!(lines(&diff("gone.txt"), DiffRowKind::Added), ["g"]);
+    assert_eq!(
+        lines(&diff("staged.txt", staged_kind()), DiffRowKind::Added),
+        ["a"]
+    );
+    // 追加した後に削除したファイルは、ステージ済みが追加、未ステージが削除になる。
+    assert_eq!(
+        lines(&diff("gone.txt", staged_kind()), DiffRowKind::Added),
+        ["g"]
+    );
+    assert_eq!(
+        lines(&diff("gone.txt", unstaged_kind()), DiffRowKind::Removed),
+        ["g"]
+    );
     assert_eq!(
         load_document_diff(&CommandEnv::inherit(), &dir.0, &staged)
             .unwrap()
@@ -340,7 +371,7 @@ fn a_copy_is_compared_without_the_changes_of_its_source() {
     }
 
     let view = ws.git_view().unwrap();
-    let selected = &view.entries[view.selected.unwrap()];
+    let selected = &view.changes[view.selected.unwrap()].entry;
     assert_eq!(
         (selected.index, selected.path.as_path()),
         ('C', Path::new("copy.txt"))
@@ -502,6 +533,123 @@ fn a_hunk_of_a_renamed_file_is_restored_from_the_old_path() {
     press(&mut ws, "3G hr:w\n");
 
     assert_eq!(fs::read_to_string(&path).unwrap(), TEN_LINES);
+}
+
+/// `config/local.txt` を `config` へ移動して `git add -A` したリポジトリと、移動先のパス。
+/// `status.renames` が `false` の一覧は、削除と追加に分かれる。
+fn repository_with_a_file_moved_up(renames: &str) -> Option<(TempDir, PathBuf)> {
+    let dir = repository_with_autocrlf("false")?;
+    git(&dir, &["config", "status.renames", renames]);
+    let old = dir.write("config/local.txt", TEN_LINES);
+    commit(&dir);
+    fs::remove_file(&old).unwrap();
+    fs::remove_dir(dir.0.join("config")).unwrap();
+    let path = dir.write("config", TEN_LINES);
+    git(&dir, &["add", "-A"]);
+    Some((dir, path))
+}
+
+#[test]
+fn a_file_moved_out_of_a_directory_of_its_name_is_compared_with_the_old_path() {
+    for renames in ["true", "false"] {
+        let Some((_dir, path)) = repository_with_a_file_moved_up(renames) else {
+            return;
+        };
+        let mut ws = open(&path);
+
+        press(&mut ws, "3Gcwtwo\x1b:w\n");
+
+        assert_eq!(
+            *ws.document().line_diffs(),
+            BTreeMap::from([(2, DiffLineKind::Modified)]),
+            "{renames}"
+        );
+
+        press(&mut ws, "3G hr:w\n");
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), TEN_LINES, "{renames}");
+    }
+}
+
+#[test]
+fn a_change_to_a_file_moved_out_of_a_directory_of_its_name_is_staged() {
+    for renames in ["true", "false"] {
+        let Some((dir, path)) = repository_with_a_file_moved_up(renames) else {
+            return;
+        };
+        let changed = TEN_LINES.replace("2\n", "two\n");
+        fs::write(&path, &changed).unwrap();
+        let mut ws = git_view_of(&dir);
+
+        press(&mut ws, "sy");
+
+        assert_eq!(ws.status_message(), Some("Staged config"), "{renames}");
+        assert_eq!(staged_content(&dir, "config"), changed, "{renames}");
+        assert_eq!(git(&dir, &["ls-files"]), "config\n", "{renames}");
+    }
+}
+
+#[test]
+fn a_file_moved_out_of_a_directory_of_its_name_is_unstaged_with_the_old_path() {
+    let Some((dir, _path)) = repository_with_a_file_moved_up("true") else {
+        return;
+    };
+    let mut ws = git_view_of(&dir);
+
+    press(&mut ws, "u");
+
+    assert_eq!(ws.status_message(), Some("Unstaged config"));
+    assert_eq!(git(&dir, &["ls-files"]), "config/local.txt\n");
+}
+
+/// macOSの `git` は、分解された濁点を持つファイル名を合成して出力する。
+#[test]
+fn a_file_with_a_decomposed_name_is_compared_and_reverted() {
+    let Some(dir) = repository_with_autocrlf("false") else {
+        return;
+    };
+    let path = dir.write("\u{304b}\u{3099}.txt", TEN_LINES);
+    commit(&dir);
+    let mut ws = open(&path);
+
+    press(&mut ws, "3Gcwtwo\x1b:w\n");
+
+    assert_eq!(
+        *ws.document().line_diffs(),
+        BTreeMap::from([(2, DiffLineKind::Modified)])
+    );
+
+    press(&mut ws, "3G hr:w\n");
+
+    assert_eq!(fs::read_to_string(&path).unwrap(), TEN_LINES);
+}
+
+#[test]
+fn unsaved_changes_to_a_file_with_a_decomposed_name_are_confirmed_before_staging() {
+    for deleted in [false, true] {
+        let Some(dir) = repository_with_autocrlf("false") else {
+            return;
+        };
+        let path = dir.write("\u{304b}\u{3099}.txt", TEN_LINES);
+        commit(&dir);
+        fs::write(&path, TEN_LINES.replace("2\n", "two\n")).unwrap();
+        let mut ws = Workspace::new_in_directory(&dir.0);
+        ws.open_path(&path, None, None);
+        settle(&mut ws);
+        press(&mut ws, "ccunsaved\x1b");
+        if deleted {
+            fs::remove_file(&path).unwrap();
+        }
+
+        press(&mut ws, " gs");
+
+        let confirmation = ws.git_view().unwrap().confirmation;
+        assert!(
+            confirmation.is_some_and(|shown| shown.unsaved),
+            "deleted: {deleted}, {:?}",
+            ws.status_message()
+        );
+    }
 }
 
 #[test]
@@ -732,4 +880,495 @@ fn a_final_newline_added_by_saving_is_reverted() {
     press(&mut ws, "gg hr:w\n");
 
     assert_eq!(fs::read_to_string(&path).unwrap(), "a");
+}
+
+#[test]
+fn a_file_is_staged_and_unstaged_from_the_change_list() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    dir.write("kept.txt", "a\n");
+    commit(&dir);
+    dir.write("kept.txt", "b\n");
+    // パス指定として解釈すると、`a[1].txt` は `a1.txt` にも一致する。
+    dir.write("a1.txt", "1\n");
+    dir.write("a[1].txt", "2\n");
+    let mut ws = git_view_of(&dir);
+
+    press(&mut ws, "jjs");
+
+    assert_eq!(porcelain(&dir), "A  a[1].txt\n M kept.txt\n?? a1.txt\n");
+    assert_eq!(ws.status_message(), Some("Staged a[1].txt"));
+
+    press(&mut ws, "u");
+
+    assert_eq!(porcelain(&dir), " M kept.txt\n?? a1.txt\n?? a[1].txt\n");
+    assert_eq!(ws.status_message(), Some("Unstaged a[1].txt"));
+}
+
+#[test]
+fn a_deleted_file_is_staged_and_unstaged() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    let path = dir.write("gone.txt", "a\n");
+    commit(&dir);
+    fs::remove_file(&path).unwrap();
+    let mut ws = git_view_of(&dir);
+
+    press(&mut ws, "s");
+
+    assert_eq!(porcelain(&dir), "D  gone.txt\n");
+    let view = ws.git_view().unwrap();
+    assert_eq!(
+        lines(view.diff.unwrap().unwrap(), DiffRowKind::Removed),
+        ["a"]
+    );
+
+    press(&mut ws, "u");
+
+    assert_eq!(porcelain(&dir), " D gone.txt\n");
+    assert!(!path.exists());
+}
+
+#[test]
+fn unstaging_a_rename_restores_both_paths_in_the_index() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    dir.write("old.txt", TEN_LINES);
+    commit(&dir);
+    git(&dir, &["mv", "old.txt", "new.txt"]);
+    let mut ws = git_view_of(&dir);
+
+    press(&mut ws, "u");
+
+    assert_eq!(porcelain(&dir), " D old.txt\n?? new.txt\n");
+}
+
+#[test]
+fn a_partially_staged_file_is_written_only_after_confirmation() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    let path = dir.write("a.txt", "one\n");
+    commit(&dir);
+    dir.write("a.txt", "two\n");
+    git(&dir, &["add", "a.txt"]);
+    dir.write("a.txt", "three\n");
+    let mut ws = git_view_of(&dir);
+
+    press(&mut ws, "sn");
+
+    assert_eq!(git(&dir, &["show", ":a.txt"]), "two\n");
+
+    press(&mut ws, "sy");
+
+    assert_eq!(git(&dir, &["show", ":a.txt"]), "three\n");
+    assert_eq!(porcelain(&dir), "M  a.txt\n");
+
+    dir.write("a.txt", "four\n");
+    press(&mut ws, "q guy");
+
+    assert_eq!(porcelain(&dir), " M a.txt\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "four\n");
+}
+
+#[test]
+fn files_are_staged_and_unstaged_before_the_first_commit() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    let path = dir.write("sub/a.txt", "a\n");
+    let mut ws = git_view_of(&dir);
+
+    press(&mut ws, "s");
+
+    assert_eq!(porcelain(&dir), "A  sub/a.txt\n");
+    let view = ws.git_view().unwrap();
+    assert_eq!(
+        lines(view.diff.unwrap().unwrap(), DiffRowKind::Added),
+        ["a"]
+    );
+
+    press(&mut ws, "u");
+
+    assert_eq!(porcelain(&dir), "?? sub/a.txt\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "a\n");
+}
+
+#[test]
+fn a_partially_staged_file_is_unstaged_before_the_first_commit() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    let path = dir.write("a.txt", "one\n");
+    git(&dir, &["add", "a.txt"]);
+    dir.write("a.txt", "two\n");
+    let mut ws = git_view_of(&dir);
+
+    press(&mut ws, "uy");
+
+    assert_eq!(porcelain(&dir), "?? a.txt\n");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "two\n");
+}
+
+/// インデックスに記録している `path` の内容。
+fn staged_content(dir: &TempDir, path: &str) -> String {
+    git(dir, &["show", &format!(":{path}")])
+}
+
+#[test]
+fn an_index_changed_after_the_confirmation_is_not_overwritten() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    dir.write("a.txt", "base\n");
+    commit(&dir);
+    dir.write("a.txt", "listed\n");
+    git(&dir, &["add", "a.txt"]);
+    dir.write("a.txt", "worktree\n");
+    let mut ws = git_view_of(&dir);
+    press(&mut ws, "s");
+
+    dir.write("a.txt", "external\n");
+    git(&dir, &["add", "a.txt"]);
+    dir.write("a.txt", "worktree\n");
+    press(&mut ws, "y");
+
+    assert_eq!(staged_content(&dir, "a.txt"), "external\n");
+    assert_eq!(
+        ws.status_message(),
+        Some("Failed to stage a.txt: the file changed since it was listed; press s again")
+    );
+    // 取得し直した一覧で確認し直すと、書き込める。
+    press(&mut ws, "sy");
+    assert_eq!(staged_content(&dir, "a.txt"), "worktree\n");
+}
+
+#[test]
+fn a_write_is_refused_when_the_repository_changed_after_it_was_listed() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    dir.write("a.txt", "base\n");
+    commit(&dir);
+
+    dir.write("a.txt", "listed\n");
+    git(&dir, &["add", "a.txt"]);
+    let mut ws = git_view_of(&dir);
+    dir.write("a.txt", "external\n");
+    git(&dir, &["add", "a.txt"]);
+    press(&mut ws, "u");
+    assert_eq!(staged_content(&dir, "a.txt"), "external\n");
+
+    // 作業ツリーだけが変わると、確認していない部分ステージになる。
+    let mut ws = git_view_of(&dir);
+    dir.write("a.txt", "worktree\n");
+    press(&mut ws, "u");
+    assert_eq!(staged_content(&dir, "a.txt"), "external\n");
+    assert_eq!(
+        ws.status_message(),
+        Some("Failed to unstage a.txt: the file changed since it was listed; press u again")
+    );
+
+    // 競合中のファイルを `git add` すると、解決済みになる。
+    commit(&dir);
+    git(&dir, &["checkout", "-q", "-b", "other", "HEAD~1"]);
+    dir.write("a.txt", "theirs\n");
+    commit(&dir);
+    git(&dir, &["checkout", "-q", "-b", "ours", "HEAD~1"]);
+    dir.write("a.txt", "ours\n");
+    commit(&dir);
+    dir.write("a.txt", "listed\n");
+    let mut ws = git_view_of(&dir);
+    git(&dir, &["checkout", "-q", "a.txt"]);
+    assert!(!git_output(&dir, &["merge", "other"]).status.success());
+    press(&mut ws, "s");
+    assert_eq!(porcelain(&dir), "UU a.txt\n");
+    assert_eq!(
+        ws.status_message(),
+        Some("Failed to stage a.txt: unresolved merge conflict")
+    );
+}
+
+#[test]
+fn staging_a_file_that_turned_into_a_directory_leaves_the_files_inside_untracked() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    let config = dir.write("config", "a\n");
+    commit(&dir);
+    fs::remove_file(&config).unwrap();
+    // 一覧を取得した後にディレクトリになった場合も、書き込まない。
+    let mut listed_as_deleted = git_view_of(&dir);
+    dir.write("config/local.txt", "secret\n");
+    let mut listed_as_directory = git_view_of(&dir);
+
+    press(&mut listed_as_deleted, "s");
+    press(&mut listed_as_directory, "s");
+
+    assert_eq!(git(&dir, &["ls-files"]), "config\n");
+    assert_eq!(
+        listed_as_deleted.status_message(),
+        Some("Failed to stage config: other paths under it would also be written")
+    );
+    assert_eq!(
+        listed_as_directory.status_message(),
+        Some("Cannot stage config: other paths under it would also be written")
+    );
+}
+
+#[test]
+fn a_file_deleted_after_it_was_listed_is_not_staged_as_deleted() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    let path = dir.write("a.txt", "base\n");
+    commit(&dir);
+    for (staged, confirmation) in [(None, ""), (Some("staged\n"), "y")] {
+        if let Some(content) = staged {
+            dir.write("a.txt", content);
+            git(&dir, &["add", "a.txt"]);
+        }
+        dir.write("a.txt", "worktree\n");
+        let listed = git(&dir, &["ls-files", "--stage"]);
+        let mut ws = git_view_of(&dir);
+        fs::remove_file(&path).unwrap();
+
+        press(&mut ws, "s");
+        press(&mut ws, confirmation);
+
+        assert_eq!(git(&dir, &["ls-files", "--stage"]), listed, "{staged:?}");
+        assert_eq!(
+            ws.status_message(),
+            Some("Failed to stage a.txt: the file changed since it was listed; press s again"),
+            "{staged:?}"
+        );
+    }
+}
+
+#[test]
+fn staging_inside_a_directory_keeps_the_file_of_the_same_name_in_the_index() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    let config = dir.write("config", "a\n");
+    commit(&dir);
+    dir.write("config", "staged\n");
+    git(&dir, &["add", "config"]);
+    fs::remove_file(&config).unwrap();
+    dir.write("config/local.txt", "local\n");
+    let mut ws = git_view_of(&dir);
+
+    press(&mut ws, "js");
+
+    assert_eq!(staged_content(&dir, "config"), "staged\n");
+    assert_eq!(
+        ws.status_message(),
+        Some("Cannot stage config/local.txt: its parent path is a file in the index")
+    );
+
+    // 削除をステージした後は書き込める。一覧を取得した後にインデックスへ戻った場合は書き込まない。
+    git(&dir, &["rm", "-q", "--cached", "config"]);
+    press(&mut ws, "r");
+    git(&dir, &["reset", "-q", "--", "config"]);
+    press(&mut ws, "s");
+    assert_eq!(git(&dir, &["ls-files"]), "config\n");
+    assert_eq!(
+        ws.status_message(),
+        Some("Failed to stage config/local.txt: its parent path is a file in the index")
+    );
+
+    git(&dir, &["rm", "-q", "--cached", "config"]);
+    press(&mut ws, "rs");
+    assert_eq!(git(&dir, &["ls-files"]), "config/local.txt\n");
+}
+
+#[test]
+fn a_diff_does_not_include_the_files_of_a_directory_with_the_same_name() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    // 接頭辞の設定があっても、ファイル見出しで選べる。
+    git(&dir, &["config", "diff.noprefix", "true"]);
+    let config = dir.write("設定", "old\n");
+    commit(&dir);
+    fs::remove_file(&config).unwrap();
+    dir.write("設定/local.txt", "new\n");
+    git(&dir, &["add", "-A"]);
+
+    let diff = load_diff(
+        &CommandEnv::inherit(),
+        &dir.0,
+        Path::new("設定"),
+        &staged_kind(),
+    )
+    .unwrap();
+
+    assert_eq!(lines(&diff, DiffRowKind::Removed), ["old"]);
+    assert_eq!(lines(&diff, DiffRowKind::Added), Vec::<&str>::new());
+}
+
+#[test]
+fn a_file_moved_into_a_directory_of_its_name_is_compared_as_listed_without_renames() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    // 一覧は、削除と追加に分ける。
+    git(&dir, &["config", "status.renames", "false"]);
+    let config = dir.write("config", "a\n");
+    commit(&dir);
+    fs::remove_file(&config).unwrap();
+    dir.write("config/local.txt", "a\n");
+    git(&dir, &["add", "-A"]);
+    let mut ws = git_view_of(&dir);
+    let shown = |ws: &Workspace| {
+        let view = ws.git_view().unwrap();
+        let path = view.changes[view.selected.unwrap()].entry.path.clone();
+        let diff = view.diff.unwrap().unwrap();
+        let removed = lines(diff, DiffRowKind::Removed).join("\n");
+        let added = lines(diff, DiffRowKind::Added).join("\n");
+        (path, removed, added)
+    };
+
+    assert_eq!(
+        shown(&ws),
+        (PathBuf::from("config"), "a".to_string(), String::new())
+    );
+
+    press(&mut ws, "j");
+
+    assert_eq!(
+        shown(&ws),
+        (
+            PathBuf::from("config/local.txt"),
+            String::new(),
+            "a".to_string()
+        )
+    );
+}
+
+#[test]
+fn a_staged_diff_has_no_targets_when_the_unstaged_diff_is_cut_off() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    dir.write("a.txt", "a\n");
+    commit(&dir);
+    dir.write("a.txt", "b\n");
+    git(&dir, &["add", "a.txt"]);
+    dir.write("a.txt", &"c\n".repeat(1_000));
+    let env = CommandEnv::inherit();
+    // ステージ済みの差分は収まり、未ステージの差分だけが打ち切られる上限。
+    let limited = Git {
+        limit: 1024,
+        ..Git::new(&env, "git")
+    };
+
+    let diff = limited
+        .diff(&dir.0, Path::new("a.txt"), &staged_kind())
+        .unwrap();
+
+    assert_eq!(lines(&diff, DiffRowKind::Added), ["b"]);
+    assert!(diff.rows().iter().all(|row| row.target_line.is_none()));
+}
+
+#[test]
+fn nothing_is_written_when_the_changes_are_too_many_to_check() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    dir.write("a.txt", "a\n");
+    let env = CommandEnv::inherit();
+    let listed = load_status(&env, &dir.0, None).unwrap().entries;
+    let limited = Git {
+        limit: 32,
+        ..Git::new(&env, "git")
+    };
+
+    let written = limited.write_index(
+        &dir.0,
+        &GitIndexWrite {
+            action: GitIndexAction::Stage,
+            paths: vec![PathBuf::from("a.txt")],
+            listed,
+            discards_partial: false,
+        },
+    );
+
+    assert_eq!(written, Err("Too many changes to list".to_string()));
+    assert_eq!(porcelain(&dir), "?? a.txt\n");
+}
+
+#[test]
+fn a_new_file_at_the_source_of_a_rename_is_staged_alone() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    dir.write("old.txt", TEN_LINES);
+    commit(&dir);
+    git(&dir, &["mv", "old.txt", "new.txt"]);
+    dir.write("old.txt", "another\n");
+    let mut ws = git_view_of(&dir);
+
+    press(&mut ws, "sy");
+
+    assert_eq!(ws.status_message(), Some("Staged old.txt"));
+    assert_eq!(staged_content(&dir, "old.txt"), "another\n");
+    assert_eq!(staged_content(&dir, "new.txt"), TEN_LINES);
+    assert_eq!(porcelain(&dir), "A  new.txt\nM  old.txt\n");
+}
+
+#[test]
+fn a_submodule_is_staged_only_after_its_changes_are_committed() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    let file = dir.write("sub/f.txt", "a\n");
+    git(&dir, &["-C", "sub", "init", "-q"]);
+    git(&dir, &["-C", "sub", "add", "f.txt"]);
+    git(&dir, &["-C", "sub", "commit", "-q", "-m", "first"]);
+    git(&dir, &["add", "sub"]);
+    git(&dir, &["commit", "-q", "-m", "add sub"]);
+    fs::write(&file, "b\n").unwrap();
+    let mut ws = git_view_of(&dir);
+
+    press(&mut ws, "s");
+
+    assert_eq!(
+        ws.status_message(),
+        Some("Cannot stage sub: only uncommitted changes inside the submodule")
+    );
+
+    git(&dir, &["-C", "sub", "commit", "-q", "-am", "second"]);
+    press(&mut ws, "rs");
+
+    assert_eq!(ws.status_message(), Some("Staged sub"));
+    assert_eq!(porcelain(&dir), "M  sub\n");
+}
+
+#[test]
+fn enter_in_a_staged_diff_moves_to_the_same_line_of_the_worktree() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    dir.write("a.txt", TEN_LINES);
+    commit(&dir);
+    let staged = TEN_LINES.replace("5\n", "five\n");
+    dir.write("a.txt", &staged);
+    git(&dir, &["add", "a.txt"]);
+    let cursor_line_after_enter = |worktree: &str| {
+        dir.write("a.txt", worktree);
+        let mut ws = git_view_of(&dir);
+        // ステージ済みの行を選び、差分の `+five` の行から本文を開く。
+        press(&mut ws, "jljjjjj\n");
+        let head = ws.view().selection().head;
+        ws.document().buffer().byte_to_point(head).line
+    };
+
+    assert_eq!(cursor_line_after_enter(&format!("x\ny\nz\n{staged}")), 8);
+    // 対応する行を削除した場合は、その位置にある行へ移る。
+    let removed = format!("x\n{}", staged.replace("five\n", ""));
+    assert_eq!(cursor_line_after_enter(&removed), 6);
 }

@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::time::Duration;
 
 use gledit_core::{
@@ -7,8 +8,9 @@ use gpui::{AppContext as _, Bounds, Modifiers, Pixels};
 
 use super::harness::{E2eHarness, git_command, run_git, temp_dir};
 use crate::config_file;
+use crate::contrast::{ROW_SURFACES, status_text};
 use crate::popup::row_text_color;
-use crate::theme::tokens::TITLEBAR_HEIGHT_PX;
+use crate::theme::tokens::{self, TITLEBAR_HEIGHT_PX};
 
 pub(super) const SCENARIOS: &[(&str, fn())] = &[
     (
@@ -19,6 +21,7 @@ pub(super) const SCENARIOS: &[(&str, fn())] = &[
         "e2e_git_branch_in_the_status_bar",
         e2e_git_branch_in_the_status_bar,
     ),
+    ("e2e_git_staging", e2e_git_staging),
 ];
 
 pub(super) const HUNK_SCENARIOS: &[(&str, fn())] = &[
@@ -81,9 +84,12 @@ fn e2e_git_changes_diff_view_and_gutter() {
         harness.cx.read_entity(&harness.view, |view, _| {
             let state = view.workspace.git_view().expect("git view");
             let entries: Vec<String> = state
-                .entries
+                .changes
                 .iter()
-                .map(|entry| format!("{}{} {}", entry.index, entry.worktree, entry.path.display()))
+                .map(|change| {
+                    let entry = &change.entry;
+                    format!("{}{} {}", entry.index, entry.worktree, entry.path.display())
+                })
                 .collect();
             let headers: Vec<usize> = state
                 .diff
@@ -243,6 +249,237 @@ fn e2e_git_branch_in_the_status_bar() {
     assert_eq!(harness.status(), "");
     assert_eq!(harness.status_branch(), None);
     let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// キーを送り、遅らせて取得する差分の結果まで反映する。
+fn press_in_git_view(harness: &mut E2eHarness, key: &str) {
+    let (key, ch) = if key == " " {
+        ("space", " ")
+    } else {
+        (key, key)
+    };
+    harness.press_key(key, Some(ch), Modifiers::none());
+    harness.cx.advance_clock(Duration::from_millis(50));
+    harness.settle();
+}
+
+fn open_git_view(harness: &mut E2eHarness) {
+    press_in_git_view(harness, " ");
+    press_in_git_view(harness, "g");
+}
+
+fn git_stdout(repository: &Path, args: &[&str]) -> String {
+    let output = git_command(repository)
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(output.status.success(), "git {args:?}");
+    String::from_utf8(output.stdout).expect("utf-8 output")
+}
+
+/// 変更一覧の「区分 パス」と、選択している行。
+fn listed_changes(harness: &E2eHarness) -> (Vec<String>, String) {
+    harness.cx.read_entity(&harness.view, |view, _| {
+        let state = view.workspace.git_view().expect("git view");
+        let rows: Vec<String> = state
+            .changes
+            .iter()
+            .map(|change| format!("{:?} {}", change.section, change.entry.path.display()))
+            .collect();
+        let selected = state.selected.map(|index| rows[index].clone());
+        (rows, selected.unwrap_or_default())
+    })
+}
+
+/// 表示している差分の、追加した行と削除した行。
+fn changed_lines(harness: &E2eHarness) -> (Vec<String>, Vec<String>) {
+    harness.cx.read_entity(&harness.view, |view, _| {
+        let state = view.workspace.git_view().expect("git view");
+        let diff = state.diff.expect("loaded diff").expect("diff");
+        let lines = |kind| {
+            diff.rows()
+                .iter()
+                .filter(|row| row.kind == kind)
+                .map(|row| row.text.clone())
+                .collect()
+        };
+        (lines(DiffRowKind::Added), lines(DiffRowKind::Removed))
+    })
+}
+
+/// 確認の理由（部分ステージ、未保存）。確認していなければ `None`。
+fn confirmation(harness: &E2eHarness) -> Option<(bool, bool)> {
+    harness.cx.read_entity(&harness.view, |view, _| {
+        let state = view.workspace.git_view().expect("git view");
+        state
+            .confirmation
+            .map(|confirmation| (confirmation.partial, confirmation.unsaved))
+    })
+}
+
+/// 確認の帯の上端に、警告の色の線があるか。`lines` は帯の文字の行数。
+fn has_confirmation_band(harness: &E2eHarness, image: &(u32, u32, Vec<u8>), lines: usize) -> bool {
+    let bounds = harness.cx.read_entity(&harness.view, |view, _| {
+        view.layout.last_viewport_bounds.expect("painted git view")
+    });
+    let height = harness.line_height() * lines as f32 + tokens::SPACE_SM_PX * 2.0;
+    harness.is_painted(
+        image,
+        f32::from(bounds.left() + bounds.size.width / 2.0),
+        f32::from(bounds.bottom()) - height + 1.0,
+        harness.theme().color(ThemeColor::StatusConflict),
+    )
+}
+
+fn e2e_git_staging() {
+    let temp = temp_dir("git_staging");
+    let write = |name: &str, contents: &str| {
+        std::fs::write(temp.join(name), contents).expect("write file");
+    };
+    let app = |value: u32| format!("fn main() {{\n    let value = {value};\n}}\n");
+    write("app.rs", &app(1));
+    write("gone.txt", "bye\n");
+    assert!(run_git(&temp, &["init", "-q"]));
+    assert!(run_git(&temp, &["add", "-A"]));
+    assert!(run_git(&temp, &["commit", "-q", "-m", "initial"]));
+    // `app.rs` は部分ステージにする。
+    write("app.rs", &app(2));
+    assert!(run_git(&temp, &["add", "app.rs"]));
+    write("app.rs", &app(3));
+    write("added.rs", "// added\n");
+    assert!(run_git(&temp, &["add", "added.rs"]));
+    std::fs::remove_file(temp.join("gone.txt")).expect("remove gone.txt");
+    write("notes.txt", "untracked\n");
+    let staged_app = || git_stdout(&temp, &["show", ":app.rs"]);
+
+    let mut workspace = Workspace::new();
+    workspace.open_launch_file(&temp.join("app.rs"), None, None);
+    let mut harness = E2eHarness::open(workspace, 900.0, 420.0);
+    open_git_view(&mut harness);
+
+    let (rows, selected) = listed_changes(&harness);
+    assert_eq!(
+        rows,
+        [
+            "Unstaged app.rs",
+            "Unstaged gone.txt",
+            "Unstaged notes.txt",
+            "Staged added.rs",
+            "Staged app.rs",
+        ]
+    );
+    assert_eq!(selected, "Unstaged app.rs");
+    // 未ステージの差分は、インデックスと作業ツリーを比べる。
+    assert_eq!(
+        changed_lines(&harness),
+        (
+            vec!["    let value = 3;".to_string()],
+            vec!["    let value = 2;".to_string()]
+        )
+    );
+    let image = harness.capture("85_git_staging_sections");
+    let heading = harness.cx.read_entity(&harness.view, |view, _| {
+        let bounds = view.layout.last_viewport_bounds.expect("painted git view");
+        let theme = &view.theme;
+        let color = status_text(
+            theme,
+            &view.workspace.config().theme,
+            ThemeColor::GutterForeground,
+            theme.color(ThemeColor::GutterForeground),
+            ROW_SURFACES,
+        );
+        (f32::from(bounds.left()), f32::from(bounds.top()), color)
+    });
+    let (left, top, color) = heading;
+    let line_height = harness.line_height();
+    // 一覧の1行目と5行目が、区分の見出しになる。
+    for row in [0.0, 4.0] {
+        let y = top + TITLEBAR_HEIGHT_PX + line_height * row;
+        let area = (left + 8.0, y, left + 100.0, y + line_height);
+        assert!(harness.region_paints(&image, area, color), "row {row}");
+    }
+
+    press_in_git_view(&mut harness, "s");
+    assert_eq!(confirmation(&harness), Some((true, false)));
+    let image = harness.capture("85_git_staging_confirmation");
+    assert!(has_confirmation_band(&harness, &image, 2));
+    press_in_git_view(&mut harness, "n");
+    assert_eq!(confirmation(&harness), None);
+    assert_eq!(staged_app(), app(2));
+
+    press_in_git_view(&mut harness, "s");
+    press_in_git_view(&mut harness, "y");
+    assert_eq!(staged_app(), app(3));
+    assert_eq!(harness.status(), "Staged app.rs");
+    assert_eq!(listed_changes(&harness).1, "Staged app.rs");
+    // ステージ済みの差分は、`HEAD` とインデックスを比べる。
+    assert_eq!(
+        changed_lines(&harness),
+        (
+            vec!["    let value = 3;".to_string()],
+            vec!["    let value = 1;".to_string()]
+        )
+    );
+    let image = harness.capture("85_git_staging_staged");
+    assert!(!has_confirmation_band(&harness, &image, 2));
+
+    press_in_git_view(&mut harness, "u");
+    assert_eq!(staged_app(), app(1));
+    assert_eq!(harness.status(), "Unstaged app.rs");
+    assert_eq!(listed_changes(&harness).1, "Unstaged app.rs");
+
+    press_in_git_view(&mut harness, "j");
+    press_in_git_view(&mut harness, "s");
+    let status = || git_stdout(&temp, &["status", "--porcelain", "--", "gone.txt"]);
+    assert_eq!(status(), "D  gone.txt\n");
+    assert_eq!(listed_changes(&harness).1, "Staged gone.txt");
+    press_in_git_view(&mut harness, "u");
+    assert_eq!(status(), " D gone.txt\n");
+
+    // Latteの幅が狭いウィンドウで、部分ステージと未保存の両方の理由を示す。
+    assert!(run_git(&temp, &["add", "app.rs"]));
+    write("app.rs", &app(4));
+    let config = temp.join(".git").join("gle-config.toml");
+    std::fs::write(&config, "[theme]\npreset = \"catppuccin-latte\"\n")
+        .expect("write the config file");
+    let mut workspace = Workspace::new();
+    config_file::load_at_startup(&mut workspace, Some(config));
+    workspace.open_launch_file(&temp.join("app.rs"), None, None);
+    let mut harness = E2eHarness::open(workspace, 420.0, 300.0);
+    harness.press_key("x", Some("x"), Modifiers::none());
+    open_git_view(&mut harness);
+    press_in_git_view(&mut harness, "s");
+    assert_eq!(confirmation(&harness), Some((true, true)));
+    let image = harness.capture("85_git_staging_narrow_latte");
+    assert!(has_confirmation_band(&harness, &image, 3));
+    press_in_git_view(&mut harness, "y");
+    // ステージするのは、保存してある内容。
+    assert_eq!(staged_app(), app(4));
+
+    let unborn = temp_dir("git_staging_unborn");
+    std::fs::write(unborn.join("first.txt"), "first\n").expect("write first.txt");
+    assert!(run_git(&unborn, &["init", "-q"]));
+    let mut workspace = Workspace::new();
+    workspace.open_launch_file(&unborn.join("first.txt"), None, None);
+    let mut harness = E2eHarness::open(workspace, 900.0, 420.0);
+    open_git_view(&mut harness);
+    let status = || git_stdout(&unborn, &["status", "--porcelain"]);
+
+    press_in_git_view(&mut harness, "s");
+    assert_eq!(status(), "A  first.txt\n");
+    assert_eq!(listed_changes(&harness).0, ["Staged first.txt"]);
+    assert_eq!(
+        changed_lines(&harness),
+        (vec!["first".to_string()], Vec::new())
+    );
+    harness.capture("85_git_staging_unborn");
+
+    press_in_git_view(&mut harness, "u");
+    assert_eq!(status(), "?? first.txt\n");
+    assert!(unborn.join("first.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&temp);
+    let _ = std::fs::remove_dir_all(&unborn);
 }
 
 /// ポップアップの枠と余白の分だけ、内側から内容が始まる。

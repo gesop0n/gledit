@@ -7,9 +7,9 @@ use gledit_core::{
 };
 use gpui::{AppContext as _, EntityInputHandler, Modifiers, point, px};
 
-use super::harness::{E2eHarness, committed_repository, file_tree_project, temp_dir};
+use super::harness::{E2eHarness, committed_repository, file_tree_project, run_git, temp_dir};
 use crate::layout::gutter_width;
-use crate::theme::tokens::TITLEBAR_HEIGHT_PX;
+use crate::theme::tokens::{SPACE_SM_PX, TITLEBAR_HEIGHT_PX};
 
 pub(super) const SCENARIOS: &[(&str, fn())] = &[
     (
@@ -719,6 +719,31 @@ fn scroll_thumbs_in_the_git_view(themed: &impl Fn(Workspace) -> Workspace, name:
     harness.scroll_at(point(px(50.0), px(200.0)), 0.0, -220.0);
     let (_, area) = vanishing_area(&mut harness, WIDTH, &format!("82_scroll_changes_{name}"));
     assert_thumb(area, divider.into(), top, bottom);
+
+    // 確認の帯を表示している間のサムは、末尾まで送っても帯の上端で止まる。
+    assert!(run_git(&temp, &["add", "file_00.txt"]));
+    let text: String = (1..=120).map(|n| format!("again line {n}\n")).collect();
+    std::fs::write(temp.join("file_00.txt"), text).expect("change a file");
+    for key in ["r", "s"] {
+        harness.press_key(key, Some(key), Modifiers::none());
+        advance(&mut harness, 50);
+    }
+    rest(&mut harness);
+    // 帯は、質問と理由の2行と、上下の余白。
+    let band_top = bottom - (harness.line_height() * 2.0 + SPACE_SM_PX * 2.0);
+    for (x, right, pane) in [
+        (divider + px(200.0), f32::from(bounds.right()), "diff"),
+        (px(50.0), divider.into(), "changes"),
+    ] {
+        harness.scroll_at(point(x, px(200.0)), 0.0, -10_000.0);
+        let name = format!("85_git_staging_thumb_{pane}_{name}");
+        let (_, area) = vanishing_area(&mut harness, WIDTH, &name);
+        let (_, thumb_bottom) = assert_thumb(area, right, top, band_top);
+        assert!(
+            (thumb_bottom - band_top).abs() <= 0.5,
+            "{pane}: {thumb_bottom}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&temp);
 }
