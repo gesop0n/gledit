@@ -39,8 +39,8 @@ description: >-
    - `docs/adr/` 配下の「採用」済みADR、`AGENTS.md`、関連ファイルを確認し、スコープと完了条件を整理する。
    - 初回の `delegate_task` の前に `orchestrator_capabilities` を呼び、対象プロバイダとモデルが利用可能か確認する。
 2. **実装委譲**:
-   - `delegate_task`（`role: "implementation"`, `isolation: "shared"`, `mode: "async"`）で Claude Sonnet 5.6 へ実装を依頼する。
-   - 依頼プロンプトには、関連ADRのパス、`AGENTS.md` と `write-tests` スキルの遵守、検証コマンド（`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets`、`cargo test`）の通過、未コミットのまま完了することを明記する。
+   - 単一タスクは `delegate_task`（`role: "implementation"`, `isolation: "shared"`, `mode: "async"`）、複数タスクを並走させるときは `isolation: "worktree"`（後述「並列 worktree 運用」）で Claude Sonnet 5.6 へ実装を依頼する。
+   - 依頼プロンプトには、関連ADRのパス、`AGENTS.md` と `write-tests` スキルの遵守、検証コマンド（`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo clippy -p gledit-ui --all-targets --features e2e -- -D warnings`、`cargo test --workspace`、`cargo test -p gledit-ui --features e2e --test e2e`）の通過、未コミットのまま完了することを明記する。
 3. **レビュー委譲**:
    - 実装または修正の完了通知を受け取ったら、`code-review` スキルの依頼条件を含めて新しい `delegate_task`（`role: "review"`, `isolation: "shared"`, `mode: "async"`）で GPT-6.3 Astra へレビューを依頼する。
    - 2回目以降の再レビューでは、初回ブリーフ、前回の指摘、`dismiss` にした項目と見送り理由をプロンプトに明記し、同じ見送り項目が再指摘されないようにする。
@@ -50,10 +50,35 @@ description: >-
    - `fix` があるときは、同じ Claude Sonnet 5.6 スレッドへ `t3_thread_send` で `fix` 項目だけをまとめて依頼する（再発防止テストの追加と検証コマンド通過を含める）。
    - 修正完了後、手順3へ戻って新しい GPT-6.3 Astra スレッドで再レビューする。
 6. **終了判定と最終確認**:
-   - 回数で一律に打ち切らず、**`fix` が0件になり、レビュー役が「マージ可能」と判定した時点**でループを終える。
+   - 回数で一律に打ち切らず、**`fix` が0件になり、レビュー役が「マージ可能」と判定した時点**（または残存指摘がすべて `dismiss` になった時点）でループを終える。
    - ただし、同じ指摘が再発して収束しないとき、または修正のたびに新たな `High` 以上の指摘が増え続けるときは、オーケストレーターがループを止めてユーザーへ方針を確認する。
    - `ask` 項目があるときはユーザーへ判断を求め、`dismiss` にした項目は件数と理由を1行ずつユーザーへ報告する。
    - 最終検証として `AGENTS.md` の検証コマンドを通過させたうえでユーザーへ完了を報告する。コミットが必要なときは `git-commit` スキルを使う。
+
+## 並列 worktree 運用（最大 6 並列）
+
+依存関係のない複数タスク（ADR や Issue 単位）を同時に進める場合は、`isolation: "worktree"` を使って最大 **6 worktree** まで並列稼働させる。
+
+### スケジューリング（DAG ベース）
+
+- 固定のバッチ単位で全員の完了を待たず、依存関係（DAG）上で着手可能なタスクを最大 6 本まで同時に起動する。
+- レビューが収束した worktree から順に `main` へ統合し、その統合で依存が解消した後続タスクを最新の `main` から新しい worktree として即座に起動する。
+- 依存元の ADR は必ず先に `main` へコミット・プッシュしたうえで worktree を分岐させる。
+
+### 起動時の競合防止
+
+各 worktree の依頼プロンプトには、通常の依頼事項に加えて次を明記する。
+
+- **ブランチ名とパス報告**: 担当ブランチ名（例: `feat/<topic>`）を指定し、完了時に worktree の絶対パス（`pwd`）とブランチ名を報告させる。
+- **ファイル境界の分離**: 新規機能やテストはなるべく新規ファイルへ切り出させ、並走中の他 worktree が編集するファイルは**変更禁止リスト**として明示する。
+- **E2E スクリーンショット番号帯**: E2E シナリオを追加する worktree には、衝突しないスクリーンショット番号帯（例: `60_`〜`61_`、`62_`〜`66_`）を事前に割り当てる。
+
+### レビューと統合
+
+1. **完了順レビュー**: いずれかの worktree が完了したら他を待たずに GPT-6.3 Astra を新スレッドで起動し、対象 worktree の絶対パスと未追跡の新規ファイル一覧をプロンプトへ明記する。
+2. **worktree 単位のコミット**: レビューが収束した worktree で、オーケストレーターが変更ファイルと新規ファイルを明示指定してステージング・コミットする（`git-commit` スキル準拠）。
+3. **`main` への統合**: 最初のブランチは `git merge --ff-only`、後続のブランチは `git cherry-pick` で `main` へ取り込む。`e2e.rs` のシナリオ件数など共有ファイルの競合を解消した後は、環境変数の影響を避けるため `GIT_EDITOR=true git cherry-pick --continue` を実行する。`main` 上にユーザー自身の未コミット変更がある場合は絶対にステージ・破棄しない。
+4. **統合後の全検証**: 統合後の `main` で全検証コマンド（`cargo fmt`、通常/e2e の `clippy -- -D warnings`、`cargo test --workspace`、`cargo test -p gledit-ui --features e2e --test e2e`、および Nix・依存変更時は `nix build`）を通過させ、新しく生成された E2E スクリーンショットを目視確認してからユーザーへプッシュ可否を確認する。
 
 ## 設計・ロードマップレビュー
 
