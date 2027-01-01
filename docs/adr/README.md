@@ -51,3 +51,4 @@ Gleditの設計判断を記録するディレクトリである。
 | [0036](./0036-literal-substitute-parser-and-matcher.md) | 固定文字列置換（:s / :%s）の構文解析と非同期全件照合エンジンを採用する | 採用 | 2027-01-01 |
 | [0037](./0037-editor-hunk-navigation-and-preview.md) | 本文でのGitハンク移動（]c / [c）とハンクプレビュー（<Space>hp）を採用する | 採用 | 2027-01-01 |
 | [0038](./0038-substitute-confirm-apply-and-undo.md) | 固定文字列置換（:s / :%s）の確認操作・一括適用・1回Undo統合を採用する | 採用 | 2027-01-01 |
+| [0039](./0039-adr-doc-lint-tool.md) | 独立Rustクレート（tools/doc-lint）によるADR構造・文章検証を採用する | 採用 | 2027-01-01 |
