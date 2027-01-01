@@ -78,7 +78,7 @@ impl GleditAppView {
                     .repository
                     .map_or_else(String::new, |root| root.display().to_string())
             },
-            |(_, entry)| entry.path.display().to_string(),
+            |(_, entry)| entry.display_path(),
         );
         let right = if state.focus == PaneFocus::DiffView {
             let rows = diff_rows(&state).len();
@@ -354,7 +354,7 @@ impl Painter<'_> {
         let color = Hsla::from(self.theme.git_status_color(entry));
         self.text(&badge, origin, right, color);
         let x = origin.x + self.layout.column_x(BADGE_COLUMNS);
-        let path = fit_path(&entry.path.to_string_lossy(), self.columns_in(right - x));
+        let path = fit_path(&entry.display_path(), self.columns_in(right - x));
         let color = Hsla::from(self.theme.color(ThemeColor::Text));
         self.text(&path, point(x, origin.y), right, color);
     }
@@ -380,10 +380,10 @@ impl Painter<'_> {
         };
         let title = |columns: usize| {
             entry.map_or_else(String::new, |entry| {
-                let path = entry.path.to_string_lossy();
+                let path = entry.display_path();
                 let title = match &entry.orig_path {
                     Some(orig) => format!("{} → {path}", orig.to_string_lossy()),
-                    None => path.into_owned(),
+                    None => path,
                 };
                 fit_path(&title, columns)
             })

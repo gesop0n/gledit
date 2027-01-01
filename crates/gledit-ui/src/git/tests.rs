@@ -1,7 +1,7 @@
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gledit_core::{DiffRow, DiffRowKind, KeyEvent, Workspace};
+use gledit_core::{DiffRow, DiffRowKind, GitBranch, KeyEvent, Workspace};
 
 use super::*;
 
@@ -149,6 +149,53 @@ fn the_changes_of_a_repository_are_listed_and_compared_with_head() {
         orig_path: Some(PathBuf::from("old.txt")),
     };
     assert_eq!(diff("new.txt", renamed), FileDiff::Empty);
+}
+
+#[test]
+fn the_branch_is_reported_before_the_first_commit_after_switching_and_when_detached() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    git(&dir, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let branch = || {
+        load_status(&CommandEnv::inherit(), &dir.0, None)
+            .unwrap()
+            .branch
+    };
+    let named = |name: &str| Some(GitBranch::Named(name.to_string()));
+    assert_eq!(branch(), named("main"));
+
+    dir.write("a.txt", "a\n");
+    commit(&dir);
+    git(&dir, &["checkout", "-q", "-b", "feature/日本語"]);
+    assert_eq!(branch(), named("feature/日本語"));
+
+    git(&dir, &["checkout", "-q", "--detach"]);
+    let head = fs::read_to_string(dir.0.join(".git/HEAD")).unwrap();
+    let short = head[..7].to_string();
+    assert_eq!(branch(), Some(GitBranch::Detached(Some(short))));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repository_reports_whether_it_contains_the_searched_root() {
+    let Some(dir) = repository() else {
+        return;
+    };
+    dir.write("sub/a.txt", "a\n");
+    let outside = TempDir::new();
+    let link = outside.0.join("link");
+    std::os::unix::fs::symlink(dir.0.join("sub"), &link).unwrap();
+    let contains = |root: &Path, fallback: Option<&Path>| {
+        load_status(&CommandEnv::inherit(), root, fallback)
+            .unwrap()
+            .contains_workspace_root
+    };
+
+    assert!(contains(&dir.0, None));
+    // 作業ツリーのルートと表記が異なっても、含むと判定する。
+    assert!(contains(&link, None));
+    assert!(!contains(&outside.0, Some(&dir.0)));
 }
 
 #[test]

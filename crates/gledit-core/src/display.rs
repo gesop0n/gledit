@@ -112,11 +112,35 @@ pub(crate) fn display_width(source: &str, tab_width: usize) -> usize {
         .map_or(0, |(_, column, width)| column + width)
 }
 
+/// タブ以外の制御文字は整形できないため置き換え、タブは空白1つにした、1行の表示用の形。
+fn single_line(text: &str) -> DisplayLine {
+    let text = text.replace(|ch: char| ch.is_control() && ch != '\t', "\u{fffd}");
+    DisplayLine::expand(&text, 1)
+}
+
+/// `text` を `columns` 表示列に収める。収まらない場合は、後ろを `…` で省略する。改行などの
+/// 制御文字は置き換える。
+pub fn fit_end(text: &str, columns: usize) -> String {
+    let display = single_line(text);
+    if display.width() <= columns {
+        return display.text().to_string();
+    }
+    let Some(kept) = columns.checked_sub(1) else {
+        return String::new();
+    };
+    let end = display
+        .cells()
+        .iter()
+        .take_while(|cell| cell.column + cell.width <= kept)
+        .last()
+        .map_or(0, |cell| cell.range.end);
+    format!("{}…", &display.text()[..end])
+}
+
 /// `path` を `columns` 表示列に収める。収まらない場合は、ファイル名が残るように前を `…` で
-/// 省略する。改行などの制御文字は、整形できないため置き換える。
+/// 省略する。改行などの制御文字は置き換える。
 pub fn fit_path(path: &str, columns: usize) -> String {
-    let path = path.replace(|ch: char| ch.is_control() && ch != '\t', "\u{fffd}");
-    let display = DisplayLine::expand(&path, 1);
+    let display = single_line(path);
     if display.width() <= columns {
         return display.text().to_string();
     }
@@ -160,6 +184,29 @@ mod tests {
         // 全角の文字は、途中で分けずに省略する。
         assert_eq!(fit_path("日本語/ファイル.txt", 10), "…イル.txt");
         assert_eq!(fit_path("a\nb", 5), "a\u{fffd}b");
+    }
+
+    #[test]
+    fn a_long_name_keeps_its_start_within_the_columns() {
+        let exact = "feature/abcdefghijklmnop";
+        assert_eq!(fit_end(exact, 24), exact);
+        assert_eq!(
+            fit_end("feature/abcdefghijklmnopq", 24),
+            "feature/abcdefghijklmno…"
+        );
+        // 全角の文字と絵文字は、途中で分けずに省略する。
+        assert_eq!(
+            fit_end("日本語のブランチ名です", 24),
+            "日本語のブランチ名です"
+        );
+        assert_eq!(
+            fit_end("日本語のとても長いブランチ名です", 24),
+            "日本語のとても長いブラ…"
+        );
+        assert_eq!(fit_end("ab🚀🚀", 5), "ab🚀…");
+        assert_eq!(fit_end("ab🚀🚀", 4), "ab…");
+        assert_eq!(fit_end("a\nb", 5), "a\u{fffd}b");
+        assert_eq!(fit_end("abc", 0), "");
     }
 
     #[test]

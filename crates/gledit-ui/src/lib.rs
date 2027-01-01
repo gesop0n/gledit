@@ -28,7 +28,8 @@ use gledit_core::{
     CommandLineKind, CursorStyle, DEFAULT_FONT_FAMILY, DiagnosticCounts, KeyCode, KeyEvent,
     KeyModifiers, LaunchTarget, LspCommand, LspEvent, Overlay, PaneId, ProjectScope, RequestId,
     SearchDirection, TabSummary, TaskSlot, TextStyleKind, ThemeColor, ThemeConfig, VimMode,
-    VimOutcome, Workspace, WorkspaceEffect, WorkspaceEvent, formatter_input, parse_launch_args,
+    VimOutcome, Workspace, WorkspaceEffect, WorkspaceEvent, fit_end, formatter_input,
+    parse_launch_args,
 };
 use gpui::{
     AnyElement, App, AsyncApp, Bounds, Canvas, ClipboardItem, ContentMask, Context, Div, Entity,
@@ -68,6 +69,15 @@ actions!(
 
 const COMMAND_FONT_SIZE_PX: f32 = 12.0;
 const COMMAND_LINE_HEIGHT_PX: f32 = 18.0;
+/// ステータスバーに表示するブランチ名の、表示列数の上限（ADR-0031）。
+const BRANCH_COLUMNS: usize = 24;
+/// ステータスバーで、ブランチ名のほかに確保する幅。左右の余白、モードと右端の表示、中央の表示に
+/// 使う。
+const STATUS_RESERVED_WIDTH_PX: f32 = 400.0;
+/// ブランチ名の1表示列に見込む幅。
+const BRANCH_COLUMN_PX: f32 = 8.0;
+/// この表示列数も確保できない幅では、ブランチ名を表示しない。
+const MIN_BRANCH_COLUMNS: usize = 8;
 /// 検索欄への入力が続く間は、絞り込みや文書内検索を始めないための待ち時間（ADR-0009）。
 /// 言語サーバーから届き、まだ反映していないイベントの上限。超える間は読み取りのスレッドが
 /// 待つため、サーバーの出力もパイプで止まる。
@@ -170,6 +180,7 @@ impl GleditAppView {
         view.apply_appearance(window);
         // 起動前の内容を、起動後の削除より後のコピーとして扱わないように、ここで一度読む。
         view.sync_clipboard(cx);
+        view.workspace.load_startup_git_status();
         // 起動引数で指定したファイルを読み込む。
         view.dispatch_effects(window, cx);
         view.sync_scroll();
@@ -460,9 +471,14 @@ impl GleditAppView {
             self.apply_background(window, cx, |this| this.workspace.handle_event(event));
             return;
         }
-        // サイドバーの一覧だけが変わる。本文でのIMEの変換を妨げないように、テキスト入力の
-        // 通知はしない。
-        if matches!(event, WorkspaceEvent::DirectoryLoaded { .. }) {
+        // サイドバーの一覧か、Gitビューを閉じている間のステータスバーだけが変わる。本文でのIMEの
+        // 変換を妨げないように、テキスト入力の通知はしない。
+        let background_only = match event {
+            WorkspaceEvent::DirectoryLoaded { .. } => true,
+            WorkspaceEvent::GitStatusLoaded { .. } => self.workspace.git_view().is_none(),
+            _ => false,
+        };
+        if background_only {
             self.workspace.handle_event(event);
             self.dispatch_effects(window, cx);
             cx.notify();
@@ -956,6 +972,23 @@ impl Render for GleditAppView {
                 .into_any_element()
         };
         self.layout.status_path = None;
+        // 入力欄、削除確認、保存の失敗などのメッセージは、ブランチ名より優先して中央の幅を
+        // すべて使う（ADR-0031）。
+        let center_first = mode == VimMode::Command
+            || confirm_delete.is_some()
+            || self.workspace.status_message().is_some();
+        self.layout.status_branch = self
+            .workspace
+            .git_branch_label()
+            .filter(|_| !center_first)
+            .zip(branch_columns(window.viewport_size().width.into()))
+            .map(|(branch, columns)| fit_end(&branch, columns));
+        let branch = self.layout.status_branch.clone().map(|branch| {
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .child(SharedString::from(branch))
+        });
         let center = if mode == VimMode::Command {
             input_line_element(cx.entity(), InputField::CommandLine)
                 .flex_1()
@@ -1068,6 +1101,7 @@ impl Render for GleditAppView {
                                     .text_color(self.theme.color(ThemeColor::ModeForeground))
                                     .child(mode_label),
                             )
+                            .children(branch)
                             .child(center),
                     )
                     .child(status_end),
@@ -1210,6 +1244,13 @@ fn input_line_element(
     .h(px(COMMAND_LINE_HEIGHT_PX))
 }
 
+/// 幅 `window_width` のウィンドウで、ブランチ名に使える表示列数。狭いウィンドウでファイルパスや
+/// 診断が読めなくならないように、幅に応じて減らす。表示しない場合は `None`。
+fn branch_columns(window_width: f32) -> Option<usize> {
+    let columns = ((window_width - STATUS_RESERVED_WIDTH_PX) / BRANCH_COLUMN_PX) as usize;
+    (columns >= MIN_BRANCH_COLUMNS).then(|| columns.min(BRANCH_COLUMNS))
+}
+
 /// 残りの幅に収まるようにパスの左側を省略して、ステータスバーに1行で描画する。
 fn fitted_path_element(
     view: Entity<GleditAppView>,
@@ -1321,7 +1362,7 @@ fn slot_is_wanted(workspace: &Workspace, slot: &TaskSlot) -> bool {
         TaskSlot::DocumentSearch => true,
         TaskSlot::FileFilter => workspace.overlay().is_some(),
         TaskSlot::ProjectGrep => workspace.overlay() == Some(Overlay::GrepPicker),
-        // Gitビューを閉じた後の結果は、次に開いたときの表示に使う。
+        // Gitビューを閉じている間の結果も、ステータスバーと次に開いたときの表示に使う。
         TaskSlot::GitStatus | TaskSlot::GitDiff => true,
         TaskSlot::LoadConfig => true,
         // 古い結果は、Workspaceが無視する。

@@ -25,8 +25,8 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const OUTPUT_LIMIT: u64 = 32 * 1024 * 1024;
 const ERROR_LIMIT: u64 = 64 * 1024;
 
-/// `root` を含むリポジトリの変更一覧を取得する。`root` がリポジトリになければ `fallback` から
-/// 探す。
+/// `root` を含むリポジトリのブランチと変更一覧を取得する。`root` がリポジトリになければ
+/// `fallback` から探す。
 pub(crate) fn load_status(
     env: &CommandEnv,
     root: &Path,
@@ -179,21 +179,24 @@ impl<'a> Git<'a> {
     }
 
     fn status(&self, root: &Path, fallback: Option<&Path>) -> Result<GitStatus, String> {
-        let location = match (self.locate(root)?, fallback) {
-            (Some(location), _) => Some(location),
-            (None, Some(fallback)) => self.locate(fallback)?,
-            (None, None) => None,
+        let (location, contains_workspace_root) = match (self.locate(root)?, fallback) {
+            (Some(location), _) => (Some(location), true),
+            (None, Some(fallback)) => (self.locate(fallback)?, false),
+            (None, None) => (None, false),
         };
         let Some(Location { root, .. }) = location else {
             return Err(format!("Not a git repository: {}", root.display()));
         };
-        let status = self.run(&root, ["status", "--porcelain=v1", "-z", "-uall"])?;
+        let status = self.run(
+            &root,
+            ["status", "--porcelain=v2", "--branch", "-z", "-uall"],
+        )?;
         if status.truncated {
             return Err("Too many changes to list".to_string());
         }
         Ok(GitStatus {
-            entries: parse_git_status(&status.stdout),
-            root,
+            contains_workspace_root,
+            ..parse_git_status(root, &status.stdout)
         })
     }
 
@@ -317,7 +320,7 @@ impl<'a> Git<'a> {
             [
                 OsStr::new("--literal-pathspecs"),
                 OsStr::new("status"),
-                OsStr::new("--porcelain=v1"),
+                OsStr::new("--porcelain=v2"),
                 OsStr::new("-z"),
                 OsStr::new("-uall"),
                 OsStr::new("--"),
@@ -325,7 +328,7 @@ impl<'a> Git<'a> {
             ],
         )?;
         // 変更がないファイルと無視しているファイルは、一覧に出ない。
-        let entries = parse_git_status(&status.stdout);
+        let entries = parse_git_status(root.clone(), &status.stdout).entries;
         let Some(entry) = entries.first() else {
             return Ok(BTreeMap::new());
         };

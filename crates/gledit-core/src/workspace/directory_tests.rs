@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::json;
 
 use super::editing_tests::{TempDir, open, press, run_effects, type_keys};
+use super::git_tests::porcelain;
 use super::lifecycle_tests::{active_title, deliver, edit, perform, read, status, text, titles};
 use super::lsp_tests::{only_started, request_id, response};
 use super::picker_tests::{labels, project, write};
@@ -263,8 +264,8 @@ fn modified(request: RequestId, dir: &TempDir, name: &str) -> WorkspaceEvent {
     WorkspaceEvent::GitStatusLoaded {
         request,
         result: Ok(GitStatus {
-            root: dir.0.clone(),
-            entries: parse_git_status(format!(" M {name}\0").as_bytes()),
+            contains_workspace_root: true,
+            ..parse_git_status(dir.0.clone(), &porcelain("main", &format!(" M {name}\0")))
         }),
     }
 }
@@ -320,7 +321,7 @@ fn an_open_git_view_reloads_from_the_new_root_and_ignores_late_results() {
 }
 
 #[test]
-fn a_closed_git_view_forgets_the_previous_repository() {
+fn a_closed_git_view_replaces_the_previous_repository_with_the_new_one() {
     let old = TempDir::new();
     let new = TempDir::new();
     let mut ws = Workspace::new_in_directory(&old.0);
@@ -329,18 +330,24 @@ fn a_closed_git_view_forgets_the_previous_repository() {
     ws.handle_event(modified(request, &old, "old.txt"));
     type_keys(&mut ws, "q");
     ws.take_effects();
+    assert_eq!(ws.git_branch_label().as_deref(), Some("main"));
+    ws.check_external_changes();
+    let (late, _) = status_request(&ws.take_effects());
 
     let effects = ws.switch_working_directory(new.0.clone());
-    assert!(
-        !effects
-            .iter()
-            .any(|effect| matches!(effect, WorkspaceEffect::LoadGitStatus { .. }))
-    );
+    // 前のリポジトリのブランチと変更は、新しい結果を待たずに消える。
+    assert_eq!(ws.git_branch_label(), None);
     assert_eq!(ws.project_scope().git_root, None);
+    let (request, root) = status_request(&effects);
+    assert_eq!(root, new.0);
+    ws.handle_event(modified(late, &old, "old.txt"));
+    assert_eq!(ws.git_branch_label(), None);
+    ws.handle_event(modified(request, &new, "new.txt"));
+    assert_eq!(ws.git_status().map(|status| &status.root), Some(&new.0));
 
     type_keys(&mut ws, " g");
     assert_eq!(status_request(&ws.take_effects()).1, new.0);
-    assert!(changed_files(&ws).is_empty());
+    assert_eq!(changed_files(&ws), [PathBuf::from("new.txt")]);
 }
 
 #[test]

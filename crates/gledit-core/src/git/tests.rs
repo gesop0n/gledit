@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::{
-    DIFF_LINE_LIMIT, DiffRow, DiffRowKind, FileDiff, GitStatusEntry, hunk_marks, new_file_diff,
-    new_file_marks, parse_git_status, parse_unified_diff,
+    DIFF_LINE_LIMIT, DiffRow, DiffRowKind, FileDiff, GitBranch, GitStatus, GitStatusEntry,
+    hunk_marks, new_file_diff, new_file_marks, parse_git_status, parse_unified_diff,
 };
 use crate::render::DiffLineKind::{self, Added, DeletedBelow, Modified};
 
@@ -16,7 +16,7 @@ fn entry(code: &str, path: &str, orig_path: Option<&str>) -> GitStatusEntry {
         orig_path: orig_path.map(PathBuf::from),
         index: code.next().unwrap(),
         worktree: code.next().unwrap(),
-        directory: path.ends_with('/'),
+        directory: false,
     }
 }
 
@@ -55,37 +55,107 @@ fn marks(diff: &str) -> BTreeMap<usize, DiffLineKind> {
     hunk_marks(diff.as_bytes(), DIFF_LINE_LIMIT)
 }
 
+/// `records` をNULで区切った、`git status --porcelain=v2 --branch -z` の出力を解釈する。
+fn status(records: &[&str]) -> GitStatus {
+    let output: String = records.iter().map(|record| format!("{record}\0")).collect();
+    parse_git_status(PathBuf::from("/repo"), output.as_bytes())
+}
+
 #[test]
 fn porcelain_status_keeps_spaces_utf8_and_the_source_of_renames_and_copies() {
-    let output = concat!(
-        " M src/my file.rs\0",
-        "R  docs/新しい.md\0docs/古い.md\0",
-        "C  copy.txt\0source.txt\0",
-        " D gone.txt\0",
-        "D  staged-gone.txt\0",
-        "MM both.txt\0",
-        "UU conflict.txt\0",
-        "?? 未追跡 メモ.txt\0",
-        "?? nested/\0",
-        "!! ignored.log\0",
-    );
+    let status = status(&[
+        "# branch.oid 0123456789abcdef0123456789abcdef01234567",
+        "# branch.head main",
+        "# branch.upstream origin/main",
+        "# branch.ab +1 -0",
+        "1 .M N... 100644 100644 100644 1111111 1111111 src/my file.rs",
+        "2 R. N... 100644 100644 100644 1111111 1111111 R100 docs/新しい 版.md",
+        "docs/古い 版.md",
+        "2 C. N... 100644 100644 100644 1111111 2222222 C75 copy.txt",
+        "source.txt",
+        "1 .D N... 100644 100644 000000 1111111 1111111 gone.txt",
+        "1 D. N... 100644 000000 000000 1111111 0000000 staged-gone.txt",
+        "1 MM N... 100644 100644 100644 1111111 2222222 both.txt",
+        "u UU N... 100644 100644 100644 100644 1111111 2222222 3333333 conflict file.txt",
+        "? 未追跡 メモ.txt",
+        "? nested/",
+        "! ignored.log",
+    ]);
 
-    let entries = parse_git_status(output.as_bytes());
-
+    assert_eq!(status.root, PathBuf::from("/repo"));
+    assert_eq!(status.branch, Some(GitBranch::Named("main".to_string())));
+    let nested = GitStatusEntry {
+        directory: true,
+        ..entry("??", "nested", None)
+    };
     assert_eq!(
-        entries,
+        status.entries,
         [
             entry(" M", "src/my file.rs", None),
-            entry("R ", "docs/新しい.md", Some("docs/古い.md")),
+            entry("R ", "docs/新しい 版.md", Some("docs/古い 版.md")),
             entry("C ", "copy.txt", Some("source.txt")),
             entry(" D", "gone.txt", None),
             entry("D ", "staged-gone.txt", None),
             entry("MM", "both.txt", None),
-            entry("UU", "conflict.txt", None),
+            entry("UU", "conflict file.txt", None),
             entry("??", "未追跡 メモ.txt", None),
-            entry("??", "nested/", None),
+            nested,
         ]
     );
+    assert_eq!(status.entries.last().unwrap().display_path(), "nested/");
+}
+
+#[test]
+fn a_submodule_is_listed_as_a_directory() {
+    let status = status(&[
+        "1 .M SC.. 160000 160000 160000 1111111 1111111 vendor/lib",
+        "u UU S... 160000 160000 160000 160000 1111111 2222222 3333333 vendor/other",
+    ]);
+
+    let listed: Vec<String> = status
+        .entries
+        .iter()
+        .map(GitStatusEntry::display_path)
+        .collect();
+    assert_eq!(listed, ["vendor/lib/", "vendor/other/"]);
+    assert!(status.entries.iter().all(|entry| entry.directory));
+}
+
+#[test]
+fn the_branch_is_named_before_the_first_commit_and_abbreviated_when_detached() {
+    let oid = "# branch.oid 0123456789abcdef0123456789abcdef01234567";
+    for (records, branch, label) in [
+        (
+            [oid, "# branch.head feature/日本語"],
+            GitBranch::Named("feature/日本語".to_string()),
+            "feature/日本語",
+        ),
+        (
+            ["# branch.oid (initial)", "# branch.head main"],
+            GitBranch::Named("main".to_string()),
+            "main",
+        ),
+        (
+            [oid, "# branch.head (detached)"],
+            GitBranch::Detached(Some("0123456".to_string())),
+            "HEAD@0123456",
+        ),
+        (
+            ["# branch.oid (initial)", "# branch.head (detached)"],
+            GitBranch::Detached(None),
+            "HEAD",
+        ),
+        (
+            ["# branch.oid ", "# branch.head (detached)"],
+            GitBranch::Detached(None),
+            "HEAD",
+        ),
+    ] {
+        let parsed = status(&records).branch;
+        assert_eq!(parsed.as_ref(), Some(&branch), "{records:?}");
+        assert_eq!(branch.label(), label, "{records:?}");
+    }
+    assert_eq!(status(&["? a.txt"]).branch, None);
 }
 
 #[test]

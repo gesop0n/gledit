@@ -57,6 +57,8 @@ pub struct EditorLayout {
     pub file_tree_bounds: Option<Bounds<Pixels>>,
     /// 直近にステータスバーへ描画した、幅に合わせて省略したパス。
     pub status_path: Option<String>,
+    /// ステータスバーに描画したブランチ。
+    pub status_branch: Option<String>,
     /// 直近に描画したペイン。Gitビューの表示中は空。
     pub panes: Vec<PaneArea>,
     /// Painted command line, present while in Command mode.
@@ -105,6 +107,7 @@ impl Default for EditorLayout {
             editor_area: None,
             file_tree_bounds: None,
             status_path: None,
+            status_branch: None,
             panes: Vec::new(),
             command_line: None,
             picker_query: None,

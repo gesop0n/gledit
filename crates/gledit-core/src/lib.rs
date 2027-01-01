@@ -43,7 +43,7 @@ pub use config::{
     IndentOverride, LanguageConfig, LspSpec, ThemeColor, ThemeConfig, ThemePreset, config_path,
     parse_config,
 };
-pub use display::{DisplayCell, DisplayLine, fit_path};
+pub use display::{DisplayCell, DisplayLine, fit_end, fit_path};
 pub use effect::{
     ConfigFileResult, DirectoryId, LoadResult, RequestId, TaskSlot, WorkspaceEffect, WorkspaceEvent,
 };
@@ -57,8 +57,9 @@ pub use file_walk::{DirectoryEntry, DirectoryEntryKind, DirectoryListing, FileLi
 pub use formatter::{FormatterSpec, formatter_input};
 pub use fuzzy::Candidates;
 pub use git::{
-    DIFF_LINE_LIMIT, DiffRow, DiffRowKind, FileDiff, GitDiffKind, GitStatus, GitStatusEntry,
-    hunk_marks, new_file_diff, new_file_marks, parse_git_status, parse_unified_diff,
+    DIFF_LINE_LIMIT, DiffRow, DiffRowKind, FileDiff, GitBranch, GitDiffKind, GitStatus,
+    GitStatusEntry, hunk_marks, new_file_diff, new_file_marks, parse_git_status,
+    parse_unified_diff,
 };
 pub use grep::{GREP_HIT_LIMIT, GrepHit, GrepOverlay, GrepResult};
 pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};

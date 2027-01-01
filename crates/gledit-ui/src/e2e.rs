@@ -15,10 +15,11 @@ use gledit_core::{
     Workspace, file_uri,
 };
 use gpui::{
-    Action, App, AppContext as _, Bounds, ClipboardItem, Entity, EntityInputHandler,
-    HeadlessAppContext, KeyDownEvent, Keystroke, Modifiers, OwnedMenuItem, PathPromptOptions,
-    Pixels, PlatformInput, Point, Rgba, ScrollDelta, ScrollEvent, ScrollSource, TestAppContext,
-    TestDispatcher, TouchPhase, WindowHandle, point, px, rgba, size,
+    Action, App, AppContext as _, Bounds, ClipboardItem, Context, Entity, EntityInputHandler,
+    HeadlessAppContext, IntoElement, KeyDownEvent, Keystroke, Modifiers, OwnedMenuItem,
+    PathPromptOptions, Pixels, PlatformInput, Point, Render, Rgba, ScrollDelta, ScrollEvent,
+    ScrollSource, TestAppContext, TestDispatcher, TouchPhase, Window, WindowHandle, div, point, px,
+    rgba, size,
 };
 
 use crate::command_env::{CommandEnv, CommandEnvSource, ShellGuard, resolve_in_background};
@@ -182,6 +183,26 @@ impl E2eHarness {
                 .unwrap_or_default()
                 .to_string()
         })
+    }
+
+    /// ステータスバーに描画したブランチ。
+    fn status_branch(&self) -> Option<String> {
+        self.cx
+            .read_entity(&self.view, |view, _| view.layout.status_branch.clone())
+    }
+
+    /// ほかのウィンドウへ移ってから、このウィンドウへ戻る。
+    fn refocus(&mut self) {
+        let other = self
+            .cx
+            .open_window(size(px(120.0), px(80.0)), |_, app| app.new(|_| BlankWindow))
+            .expect("open another window");
+        for window in [other.into(), self.window.into()] {
+            self.cx
+                .update_window(window, |_, window, _| window.activate_window())
+                .expect("activate a window");
+            self.settle();
+        }
     }
 
     /// 描画する行にある、`kind` の背景の行と範囲。
@@ -675,6 +696,15 @@ impl E2eHarness {
     }
 }
 
+/// フォーカスを移す先にする、何も表示しないウィンドウ。
+struct BlankWindow;
+
+impl Render for BlankWindow {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
 /// アクティブペインで描画した `line` 行目。
 fn rendered(view: &GleditAppView, line: usize) -> &RenderedLine {
     view.layout
@@ -688,7 +718,7 @@ fn rendered(view: &GleditAppView, line: usize) -> &RenderedLine {
 
 /// ヘッドレス Metal E2E シナリオを macOS メインスレッド上で順に実行する。
 pub fn run_all() {
-    let cases: [(&str, fn()); 35] = [
+    let cases: [(&str, fn()); 36] = [
         (
             "e2e_horizontal_scroll_and_gutter_clipping",
             e2e_horizontal_scroll_and_gutter_clipping,
@@ -723,6 +753,10 @@ pub fn run_all() {
         (
             "e2e_git_changes_diff_view_and_gutter",
             e2e_git_changes_diff_view_and_gutter,
+        ),
+        (
+            "e2e_git_branch_in_the_status_bar",
+            e2e_git_branch_in_the_status_bar,
         ),
         ("e2e_user_config_and_reload", e2e_user_config_and_reload),
         (
@@ -2635,6 +2669,127 @@ fn e2e_git_changes_diff_view_and_gutter() {
         );
     }
 
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+fn e2e_git_branch_in_the_status_bar() {
+    let temp = std::env::temp_dir().join(format!("gledit_e2e_git_branch_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    let (repository, plain) = (temp.join("repository"), temp.join("plain"));
+    for directory in [&repository, &plain] {
+        std::fs::create_dir_all(directory).expect("create temp directory");
+    }
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repository)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=gle", "-c", "user.email=gle@example.com"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(output.status.success(), "git {args:?}");
+        String::from_utf8(output.stdout).expect("UTF-8 output")
+    };
+    git(&["init", "-q"]);
+    git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+    std::fs::write(repository.join("a.txt"), "a\n").expect("write a.txt");
+
+    // コミットがなくても、最初のコミットを作るブランチの名前を表示する。起動直後のメッセージを
+    // 表示している間は隠す。
+    let workspace = Workspace::new_in_directory(&repository);
+    let mut harness = E2eHarness::open(workspace, 720.0, 240.0);
+    assert_eq!(harness.status_branch(), None);
+    harness.press_key("j", Some("j"), Modifiers::none());
+    assert_eq!(harness.status_branch().as_deref(), Some("main"));
+
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "initial"]);
+    git(&[
+        "checkout",
+        "-q",
+        "-b",
+        "feature/ステータスバーの長いブランチ名",
+    ]);
+    assert_eq!(harness.status_branch().as_deref(), Some("main"));
+    harness.refocus();
+    assert_eq!(
+        harness.status_branch().as_deref(),
+        Some("feature/ステータスバー…")
+    );
+    harness.capture("60_status_bar_branch");
+
+    // 640px以上では24表示列まで表示し、狭いと短くする。
+    harness.resize(640.0, 240.0);
+    assert_eq!(
+        harness.status_branch().as_deref(),
+        Some("feature/ステータスバー…")
+    );
+    harness.resize(520.0, 240.0);
+    assert_eq!(harness.status_branch().as_deref(), Some("feature/ステー…"));
+
+    // 保存の失敗、入力欄、削除確認を表示する間は、ブランチ名の幅も使う。
+    harness.press_key("s", None, Modifiers::command());
+    assert_eq!(harness.status(), "No file name");
+    assert_eq!(harness.status_branch(), None);
+    harness.press_key(":", Some(":"), Modifiers::shift());
+    assert_eq!(harness.status_branch(), None);
+    harness.press_key("escape", None, Modifiers::none());
+    assert!(harness.status_branch().is_some());
+    harness.toggle_tree();
+    harness.select_in_tree("a.txt");
+    harness.press_key("d", Some("d"), Modifiers::none());
+    assert_eq!(harness.status_branch(), None);
+    harness.press_key("n", Some("n"), Modifiers::none());
+    assert!(harness.status_branch().is_some());
+    harness.toggle_tree();
+
+    // 360pxでは通常もブランチ名を隠し、保存の失敗、入力欄、削除確認が欠けない。
+    harness.resize(360.0, 240.0);
+    assert_eq!(harness.status_branch(), None);
+    harness.press_key("s", None, Modifiers::command());
+    assert_eq!(harness.status(), "No file name");
+    harness.capture("60_status_bar_narrow_save_error");
+    harness.press_key(":", Some(":"), Modifiers::shift());
+    harness.type_text("e a.txt");
+    harness.capture("60_status_bar_narrow_command_line");
+    let (typed, field) = harness.cx.read_entity(&harness.view, |view, _| {
+        let line = view.layout.command_line.as_ref().expect("command line");
+        (line.shaped.width(), line.bounds.size.width)
+    });
+    assert!(typed <= field, "{typed:?} is cut off in {field:?}");
+    harness.press_key("escape", None, Modifiers::none());
+    harness.toggle_tree();
+    harness.select_in_tree("a.txt");
+    harness.press_key("d", Some("d"), Modifiers::none());
+    harness.capture("60_status_bar_narrow_delete_confirmation");
+    assert_eq!(
+        harness.status_path().as_deref(),
+        Some("Delete a.txt? (y/N)")
+    );
+    harness.press_key("n", Some("n"), Modifiers::none());
+    harness.toggle_tree();
+    harness.resize(720.0, 240.0);
+
+    git(&["checkout", "-q", "--detach"]);
+    harness.refocus();
+    let head = git(&["rev-parse", "HEAD"]);
+    assert_eq!(
+        harness.status_branch(),
+        Some(format!("HEAD@{}", &head[..7]))
+    );
+    harness.capture("61_status_bar_detached_head");
+    drop(harness);
+
+    // Gitの管理外では表示せず、取得の失敗も知らせない。
+    let workspace = Workspace::new_in_directory(&plain);
+    let mut harness = E2eHarness::open(workspace, 720.0, 240.0);
+    assert_eq!(harness.status(), format!("[Directory] {}", plain.display()));
+    harness.press_key("j", Some("j"), Modifiers::none());
+    assert_eq!(harness.status(), "");
+    assert_eq!(harness.status_branch(), None);
     let _ = std::fs::remove_dir_all(&temp);
 }
 

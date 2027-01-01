@@ -1,4 +1,4 @@
-//! `git` の出力を解釈する純粋な関数とデータモデル（ADR-0016）。
+//! `git` の出力を解釈する純粋な関数とデータモデル（ADR-0016、ADR-0031）。
 //!
 //! このモジュールは子プロセスを起動しない。`git` は呼び出し側が実行し、標準出力のバイト列を
 //! 渡す（ADR-0009）。
@@ -21,15 +21,25 @@ pub struct GitStatusEntry {
     pub path: PathBuf,
     /// 名前の変更やコピーの元。
     pub orig_path: Option<PathBuf>,
-    /// porcelain形式の1文字目（インデックス側の状態）。
+    /// porcelain形式の1文字目（インデックス側の状態）。変更がなければ空白。
     pub index: char,
-    /// porcelain形式の2文字目（作業ツリー側の状態）。
+    /// porcelain形式の2文字目（作業ツリー側の状態）。変更がなければ空白。
     pub worktree: char,
-    /// 未追跡の入れ子のリポジトリのように、ファイルではなくディレクトリを指す。
+    /// 未追跡の入れ子のリポジトリやサブモジュールのように、ファイルではなくディレクトリを指す。
     pub directory: bool,
 }
 
 impl GitStatusEntry {
+    /// 画面に表示するパス。ディレクトリには末尾に `/` を付ける。
+    pub fn display_path(&self) -> String {
+        let path = self.path.to_string_lossy();
+        if self.directory {
+            format!("{path}/")
+        } else {
+            path.into_owned()
+        }
+    }
+
     pub fn is_untracked(&self) -> bool {
         self.index == '?'
     }
@@ -52,44 +62,122 @@ impl GitStatusEntry {
     }
 }
 
-/// リポジトリの変更の一覧。
+/// 作業ツリーが指すブランチ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitBranch {
+    /// ブランチ名。コミットがないリポジトリでは、最初のコミットを作るブランチの名前。
+    Named(String),
+    /// detached HEAD。コミットのハッシュの先頭7文字を持ち、分からなければ `None`。
+    Detached(Option<String>),
+}
+
+impl GitBranch {
+    /// 画面に表示する名前。
+    pub fn label(&self) -> String {
+        match self {
+            Self::Named(name) => name.clone(),
+            Self::Detached(Some(commit)) => format!("HEAD@{commit}"),
+            Self::Detached(None) => "HEAD".to_string(),
+        }
+    }
+}
+
+/// リポジトリのブランチと変更の一覧。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitStatus {
     /// 作業ツリーのルート。
     pub root: PathBuf,
+    /// 出力にブランチの見出しがなければ `None`。
+    pub branch: Option<GitBranch>,
     pub entries: Vec<GitStatusEntry>,
+    /// 要求の `root` を含むリポジトリか。`fallback` から見つけた場合は `false`。シンボリック
+    /// リンクを解決して判定できるように、[`parse_git_status`] の呼び出し側が `git` の結果から
+    /// 設定する。
+    pub contains_workspace_root: bool,
 }
 
-/// `git status --porcelain=v1 -z` の出力を解釈する。
-pub fn parse_git_status(output: &[u8]) -> Vec<GitStatusEntry> {
+/// `git status --porcelain=v2 -z` の出力を解釈する。ブランチは `--branch` を指定した出力だけが
+/// 持つ。`root` は作業ツリーのルート。
+pub fn parse_git_status(root: PathBuf, output: &[u8]) -> GitStatus {
     let mut fields = output.split(|&byte| byte == 0);
+    let mut commit = None;
+    let mut head = None;
     let mut entries = Vec::new();
     while let Some(field) = fields.next() {
-        let [index, worktree, b' ', path @ ..] = field else {
-            continue;
-        };
-        let renamed = [index, worktree]
-            .iter()
-            .any(|&&code| matches!(code, b'R' | b'C'));
-        // `-z` では、移動先の次の要素が移動元になる。
-        let orig_path = if renamed {
-            fields.next().map(path_from_bytes)
-        } else {
-            None
-        };
-        // 無視しているファイル。
-        if *index == b'!' || path.is_empty() {
-            continue;
+        if let Some(value) = field.strip_prefix(b"# branch.oid ") {
+            commit = Some(value);
+        } else if let Some(value) = field.strip_prefix(b"# branch.head ") {
+            head = Some(value);
+        } else if let Some(entry) = status_entry(field, &mut fields) {
+            entries.push(entry);
         }
-        entries.push(GitStatusEntry {
-            path: path_from_bytes(path),
-            orig_path,
-            index: char::from(*index),
-            worktree: char::from(*worktree),
-            directory: path.ends_with(b"/"),
-        });
     }
-    entries
+    GitStatus {
+        root,
+        branch: head.map(|head| branch(head, commit)),
+        entries,
+        contains_workspace_root: false,
+    }
+}
+
+/// `# branch.head` の値 `head` と、`# branch.oid` の値 `commit` からブランチを求める。
+fn branch(head: &[u8], commit: Option<&[u8]>) -> GitBranch {
+    if head != b"(detached)" {
+        return GitBranch::Named(String::from_utf8_lossy(head).into_owned());
+    }
+    // コミットがない場合の値は `(initial)` になる。
+    let short = commit
+        .and_then(|commit| commit.get(..7))
+        .filter(|short| short.iter().all(u8::is_ascii_hexdigit));
+    GitBranch::Detached(short.map(|short| String::from_utf8_lossy(short).into_owned()))
+}
+
+/// 変更一覧の1件を表すレコードを解釈する。名前の変更とコピーでは、元のパスを `fields` から取る。
+/// それ以外のレコードと、無視しているファイルは `None`。
+fn status_entry<'a>(
+    record: &[u8],
+    fields: &mut impl Iterator<Item = &'a [u8]>,
+) -> Option<GitStatusEntry> {
+    let (kind, rest) = record.split_at_checked(2)?;
+    // パスより前にある、空白区切りの項目の数。
+    let metadata = match kind {
+        b"? " => {
+            let directory = rest.strip_suffix(b"/");
+            return Some(GitStatusEntry {
+                path: path_from_bytes(directory.unwrap_or(rest)),
+                orig_path: None,
+                index: '?',
+                worktree: '?',
+                directory: directory.is_some(),
+            });
+        }
+        b"1 " => 7,
+        b"2 " => 8,
+        b"u " => 9,
+        _ => return None,
+    };
+    // `-z` では、移動先の次の要素が移動元になる。
+    let orig_path = (kind == b"2 ")
+        .then(|| fields.next().map(path_from_bytes))
+        .flatten();
+    let mut parts = rest.splitn(metadata + 1, |&byte| byte == b' ');
+    let &[index, worktree] = parts.next()? else {
+        return None;
+    };
+    let submodule = parts.next()?.starts_with(b"S");
+    let path = parts.nth(metadata - 2)?;
+    // 変更がない側は `.` で表す。
+    let code = |code| match code {
+        b'.' => ' ',
+        code => char::from(code),
+    };
+    Some(GitStatusEntry {
+        path: path_from_bytes(path),
+        orig_path,
+        index: code(index),
+        worktree: code(worktree),
+        directory: submodule,
+    })
 }
 
 #[cfg(unix)]

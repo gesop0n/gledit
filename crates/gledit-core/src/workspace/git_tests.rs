@@ -1,11 +1,12 @@
-//! Gitの変更一覧、差分ビュー、本文の行差分（ADR-0016）の振る舞い。
+//! Gitの変更一覧、差分ビュー、本文の行差分（ADR-0016）と、共有するリポジトリの状態
+//! （ADR-0031）の振る舞い。
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 
 use super::editing_tests::{TempDir, press, run_effects, type_keys};
-use super::lifecycle_tests::{active_title, open_all, point, status, titles};
+use super::lifecycle_tests::{active_title, edit, open_all, point, status, titles};
 use super::{Focus, GitViewState, Overlay, PaneFocus, Workspace};
 use crate::{
     DIFF_LINE_LIMIT, DiffLineKind, FileDiff, GitDiffKind, GitStatus, KeyCode, KeyEvent,
@@ -32,9 +33,31 @@ const A_DIFF: &str = "@@ -1,4 +1,4 @@
 +eleven
 ";
 
+/// `XY パス` をNULで区切った省略表記（名前の変更とコピーは元のパスが続く）から、`branch` に
+/// いるリポジトリの `git status --porcelain=v2 --branch -z` の出力を作る。
+pub(super) fn porcelain(branch: &str, short: &str) -> Vec<u8> {
+    let mut output = format!("# branch.oid {}\0# branch.head {branch}\0", "0".repeat(40));
+    let mut fields = short.split_terminator('\0');
+    while let Some(field) = fields.next() {
+        let (code, path) = (&field[..2], &field[3..]);
+        let xy = code.replace(' ', ".");
+        let record = if code == "??" {
+            format!("? {path}\0")
+        } else if code.contains(['R', 'C']) {
+            let from = fields.next().expect("the source of a rename");
+            format!("2 {xy} N... 100644 100644 100644 1111111 1111111 R100 {path}\0{from}\0")
+        } else {
+            format!("1 {xy} N... 100644 100644 100644 1111111 1111111 {path}\0")
+        };
+        output.push_str(&record);
+    }
+    output.into_bytes()
+}
+
 /// `git` の代わりに、要求へ決まった内容を返すリポジトリ。
 struct Repo {
     dir: TempDir,
+    branch: &'static str,
     status: String,
     diffs: HashMap<PathBuf, String>,
     marks: BTreeMap<usize, DiffLineKind>,
@@ -48,6 +71,7 @@ impl Repo {
         let marks = BTreeMap::from([(1, DiffLineKind::Modified), (10, DiffLineKind::Added)]);
         Self {
             dir,
+            branch: "main",
             status: status.to_string(),
             diffs: HashMap::from([(PathBuf::from("a.txt"), A_DIFF.to_string())]),
             marks,
@@ -64,13 +88,16 @@ impl Repo {
 
     fn answer(&self, effect: &WorkspaceEffect) -> WorkspaceEvent {
         match effect {
-            WorkspaceEffect::LoadGitStatus { request, .. } => WorkspaceEvent::GitStatusLoaded {
-                request: *request,
-                result: Ok(GitStatus {
-                    root: self.root(),
-                    entries: parse_git_status(self.status.as_bytes()),
-                }),
-            },
+            WorkspaceEffect::LoadGitStatus { request, root, .. } => {
+                WorkspaceEvent::GitStatusLoaded {
+                    request: *request,
+                    result: Ok(GitStatus {
+                        contains_workspace_root: fs::canonicalize(root)
+                            .is_ok_and(|root| root.starts_with(self.root())),
+                        ..parse_git_status(self.root(), &porcelain(self.branch, &self.status))
+                    }),
+                }
+            }
             WorkspaceEffect::LoadGitDiff { request, path, .. } => {
                 let diff = self.diffs.get(path).map_or("", String::as_str);
                 WorkspaceEvent::GitDiffLoaded {
@@ -461,7 +488,7 @@ fn refreshing_keeps_the_selected_path_and_only_the_latest_status_is_applied() {
 }
 
 #[test]
-fn saving_and_focusing_the_window_refresh_an_open_git_view() {
+fn saving_and_focusing_the_window_refresh_the_status_with_the_view_open_or_closed() {
     let repo = Repo::new(" M a.txt\0");
     let a = repo.dir.0.join("a.txt");
     let mut ws = open_all(&[&a]);
@@ -485,10 +512,11 @@ fn saving_and_focusing_the_window_refresh_an_open_git_view() {
             .any(|request| matches!(request, WorkspaceEffect::LoadDocumentDiff { .. }))
     );
 
-    // 閉じている間は、変更一覧を取得しない。
     repo.keys(&mut ws, "q");
     ws.check_external_changes();
-    assert_eq!(status_requests(&git_requests(&mut ws)), 0);
+    assert_eq!(status_requests(&git_requests(&mut ws)), 1);
+    ws.save(false);
+    assert_eq!(status_requests(&git_requests(&mut ws)), 1);
 }
 
 #[test]
@@ -533,11 +561,12 @@ fn loading_switching_tabs_and_saving_request_the_line_diff_of_the_document() {
     let requested = |ws: &mut Workspace| {
         git_requests(ws)
             .into_iter()
-            .map(|request| match request {
+            .filter_map(|request| match request {
                 WorkspaceEffect::LoadDocumentDiff { root, path, .. } => {
                     assert_eq!(Some(root.as_path()), path.parent());
-                    path.file_name().unwrap().to_string_lossy().into_owned()
+                    Some(path.file_name().unwrap().to_string_lossy().into_owned())
                 }
+                WorkspaceEffect::LoadGitStatus { .. } => None,
                 request => panic!("unexpected request: {request:?}"),
             })
             .collect::<Vec<_>>()
@@ -577,12 +606,15 @@ fn only_the_latest_line_diff_of_the_current_file_is_applied() {
 
     ws.check_external_changes();
     let requests = git_requests(&mut ws);
-    let WorkspaceEffect::LoadDocumentDiff {
-        request, document, ..
-    } = requests[0]
-    else {
-        panic!("expected a line diff request: {requests:?}");
-    };
+    let (request, document) = requests
+        .iter()
+        .find_map(|request| match request {
+            WorkspaceEffect::LoadDocumentDiff {
+                request, document, ..
+            } => Some((*request, *document)),
+            _ => None,
+        })
+        .expect("the line diff was requested");
     ws.handle_event(WorkspaceEvent::DocumentDiffLoaded {
         request,
         document,
@@ -1005,5 +1037,302 @@ fn the_git_view_covers_all_panes_and_opens_files_in_the_active_one() {
     assert_eq!(
         ws.pane_tab_summaries(panes[1]).unwrap()[0].title,
         "[No Name]"
+    );
+}
+
+/// 変更一覧の要求の、探し始めるディレクトリ。
+fn status_roots(requests: &[WorkspaceEffect]) -> Vec<PathBuf> {
+    requests
+        .iter()
+        .filter_map(|request| match request {
+            WorkspaceEffect::LoadGitStatus { root, .. } => Some(root.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 変更一覧の要求にだけ失敗を返して、ほかの要求を反映する。
+fn fail_status(repo: &Repo, ws: &mut Workspace, requests: &[WorkspaceEffect]) {
+    for request in requests {
+        ws.handle_event(match request {
+            WorkspaceEffect::LoadGitStatus { request, .. } => WorkspaceEvent::GitStatusLoaded {
+                request: *request,
+                result: Err("Not a git repository".to_string()),
+            },
+            request => repo.answer(request),
+        });
+    }
+}
+
+#[test]
+fn startup_requests_the_status_of_the_directory_the_editor_was_launched_for() {
+    let repo = Repo::new("");
+    let a = repo.dir.0.join("a.txt");
+    let roots = |mut ws: Workspace| {
+        ws.load_startup_git_status();
+        status_roots(&git_requests(&mut ws))
+    };
+
+    assert_eq!(roots(repo.workspace()), std::slice::from_ref(&repo.dir.0));
+
+    let mut with_file = Workspace::new();
+    with_file.open_launch_file(&a, None, None);
+    assert_eq!(roots(with_file), std::slice::from_ref(&repo.dir.0));
+
+    let mut without_arguments = Workspace::new();
+    without_arguments.set_initial_directory(repo.dir.0.clone());
+    assert_eq!(roots(without_arguments), std::slice::from_ref(&repo.dir.0));
+
+    assert!(roots(Workspace::new()).is_empty());
+}
+
+#[test]
+fn the_branch_and_changes_are_kept_while_the_git_view_is_closed() {
+    let mut repo = Repo::new(" M a.txt\0");
+    repo.branch = "feature/日本語";
+    let mut ws = repo.workspace();
+    assert_eq!(ws.git_branch_label(), None);
+
+    ws.load_startup_git_status();
+    let requests = git_requests(&mut ws);
+    ws.handle_event(repo.answer(&requests[0]));
+
+    assert!(git_requests(&mut ws).is_empty(), "no diff while closed");
+    assert!(ws.git_view().is_none());
+    assert_eq!(ws.git_branch_label().as_deref(), Some("feature/日本語"));
+    let shared = ws.git_status().expect("the repository state is shared");
+    assert_eq!(shared.root, repo.root());
+    assert_eq!(shared.entries.len(), 1);
+
+    repo.keys(&mut ws, " gq");
+    assert_eq!(ws.git_branch_label().as_deref(), Some("feature/日本語"));
+}
+
+#[test]
+fn saving_focusing_and_opening_or_refreshing_the_view_each_update_the_branch() {
+    let mut repo = Repo::new("");
+    let a = repo.dir.0.join("a.txt");
+    let mut ws = open_all(&[&a]);
+    repo.settle(&mut ws);
+
+    type Trigger = fn(&mut Workspace);
+    let triggers: [(&str, Trigger); 4] = [
+        ("saved", |ws| ws.save(false)),
+        ("focused", Workspace::check_external_changes),
+        ("opened", |ws| type_keys(ws, " g")),
+        ("refreshed", |ws| type_keys(ws, "r")),
+    ];
+    for (branch, trigger) in triggers {
+        repo.branch = branch;
+        trigger(&mut ws);
+
+        let mut status_requests = 0;
+        loop {
+            let requests = git_requests(&mut ws);
+            if requests.is_empty() {
+                break;
+            }
+            status_requests += status_roots(&requests).len();
+            for request in &requests {
+                ws.handle_event(repo.answer(request));
+            }
+        }
+        assert_eq!(status_requests, 1, "{branch}");
+        assert_eq!(ws.git_branch_label().as_deref(), Some(branch));
+    }
+}
+
+/// リポジトリの外にある作業ディレクトリと、その配下のリポジトリ `a` と `b`。ブランチ名は
+/// ディレクトリ名と同じで、`<名前>.txt` が変更されている。
+struct Nested {
+    parent: TempDir,
+    files: [PathBuf; 2],
+}
+
+impl Nested {
+    fn new() -> Self {
+        let parent = TempDir::new();
+        let files = ["a", "b"].map(|name| {
+            fs::create_dir(parent.0.join(name)).unwrap();
+            parent.file(&format!("{name}/{name}.txt"), "text\n")
+        });
+        Self { parent, files }
+    }
+
+    /// 変更一覧の要求に、`git` と同じく `root`、`fallback` の順に探して答える。
+    fn answer(&self, ws: &mut Workspace) {
+        for effect in git_requests(ws) {
+            let WorkspaceEffect::LoadGitStatus {
+                request,
+                root,
+                fallback,
+            } = effect
+            else {
+                continue;
+            };
+            let found = [Some(root), fallback]
+                .into_iter()
+                .flatten()
+                .find_map(|directory| {
+                    let directory = fs::canonicalize(directory).unwrap();
+                    ["a", "b"].into_iter().zip(&self.files).find(|(_, file)| {
+                        fs::canonicalize(file.parent().unwrap()).unwrap() == directory
+                    })
+                });
+            let result = found
+                .map(|(name, file)| {
+                    let root = fs::canonicalize(file.parent().unwrap()).unwrap();
+                    let output = porcelain(name, &format!(" M {name}.txt\0"));
+                    parse_git_status(root, &output)
+                })
+                .ok_or_else(|| "Not a git repository".to_string());
+            ws.handle_event(WorkspaceEvent::GitStatusLoaded { request, result });
+        }
+    }
+}
+
+#[test]
+fn saving_or_focusing_follows_the_repository_of_the_active_document() {
+    let nested = Nested::new();
+    let [a, b] = &nested.files;
+    let shown = |ws: &Workspace| {
+        let status = ws.git_status().expect("a repository");
+        (ws.git_branch_label(), status.entries[0].path.clone())
+    };
+    let expected = |name: &str| (Some(name.to_string()), PathBuf::from(format!("{name}.txt")));
+
+    let mut ws = Workspace::new_in_directory(&nested.parent.0);
+    edit(&mut ws, b);
+    edit(&mut ws, a);
+    ws.check_external_changes();
+    nested.answer(&mut ws);
+    assert_eq!(shown(&ws), expected("a"));
+
+    edit(&mut ws, b);
+    ws.save(false);
+    nested.answer(&mut ws);
+    assert_eq!(shown(&ws), expected("b"));
+
+    edit(&mut ws, a);
+    ws.check_external_changes();
+    nested.answer(&mut ws);
+    assert_eq!(shown(&ws), expected("a"));
+}
+
+#[test]
+fn the_branch_of_another_repository_is_not_shown_before_the_next_status() {
+    let nested = Nested::new();
+    let [a, b] = &nested.files;
+    let mut ws = Workspace::new_in_directory(&nested.parent.0);
+    edit(&mut ws, a);
+    ws.check_external_changes();
+    nested.answer(&mut ws);
+    assert_eq!(ws.git_branch_label().as_deref(), Some("a"));
+
+    edit(&mut ws, b);
+    assert_eq!(ws.git_branch_label(), None);
+    edit(&mut ws, a);
+    assert_eq!(ws.git_branch_label().as_deref(), Some("a"));
+
+    // すべてのタブを閉じると、無名バッファになる。
+    press(&mut ws, ":bd\n:bd\n");
+    assert_eq!(titles(&ws), ["[No Name]"]);
+    assert_eq!(ws.git_branch_label(), None);
+    edit(&mut ws, a);
+    assert_eq!(ws.git_branch_label().as_deref(), Some("a"));
+}
+
+#[test]
+fn the_branch_of_the_working_directory_is_shown_for_any_document() {
+    let repo = Repo::new("");
+    let outside = TempDir::new();
+    let mut ws = repo.workspace();
+    ws.load_startup_git_status();
+    repo.settle(&mut ws);
+    assert_eq!(active_title(&ws), "[No Name]");
+    assert_eq!(ws.git_branch_label().as_deref(), Some("main"));
+
+    edit(&mut ws, &outside.file("c.txt", "c\n"));
+    assert_eq!(ws.git_branch_label().as_deref(), Some("main"));
+}
+
+#[test]
+fn an_older_status_does_not_replace_a_newer_one() {
+    let mut repo = Repo::new("");
+    let mut ws = repo.workspace();
+    ws.check_external_changes();
+    let older = git_requests(&mut ws);
+    ws.check_external_changes();
+    let newer = git_requests(&mut ws);
+
+    repo.branch = "newer";
+    ws.handle_event(repo.answer(&newer[0]));
+    repo.branch = "older";
+    ws.handle_event(repo.answer(&older[0]));
+
+    assert_eq!(ws.git_branch_label().as_deref(), Some("newer"));
+}
+
+#[test]
+fn a_status_that_fails_while_the_view_is_closed_only_hides_the_branch() {
+    let repo = Repo::new(" M a.txt\0");
+    let a = repo.dir.0.join("a.txt");
+    let mut ws = open_all(&[&a]);
+    repo.settle(&mut ws);
+    ws.check_external_changes();
+    repo.settle(&mut ws);
+    assert_eq!(ws.git_branch_label().as_deref(), Some("main"));
+
+    ws.save(false);
+    let requests = git_requests(&mut ws);
+    let written = status(&ws).to_string();
+    fail_status(&repo, &mut ws, &requests);
+
+    assert_eq!(status(&ws), written);
+    assert_eq!(ws.git_branch_label(), None);
+    assert_eq!(ws.git_status(), None);
+
+    // 保存に失敗した表示も上書きしない。失敗した保存では、変更一覧を取得し直さない。
+    fs::remove_file(&a).unwrap();
+    fs::create_dir(&a).unwrap();
+    ws.save(true);
+    assert!(status_roots(&git_requests(&mut ws)).is_empty());
+    let error = status(&ws).to_string();
+    assert!(error.starts_with("Save failed: "), "{error}");
+    ws.check_external_changes();
+    let requests = git_requests(&mut ws);
+    fail_status(&repo, &mut ws, &requests);
+    assert_eq!(status(&ws), error);
+
+    // 閉じている間の失敗は、開いたGitビューの結果を待つ間にも表示しない。
+    press_without_running(&mut ws, " g");
+    assert!(view(&ws).loading);
+    assert_eq!(view(&ws).error, None);
+}
+
+#[test]
+fn a_directory_or_a_first_file_from_the_os_fetches_the_status_of_the_new_root() {
+    let repo = Repo::new("");
+    let a = repo.dir.0.join("a.txt");
+
+    // Finderから起動すると、カレントディレクトリは `/` になる。
+    let mut ws = Workspace::new();
+    ws.set_initial_directory(PathBuf::from("/"));
+    ws.load_startup_git_status();
+    let startup = git_requests(&mut ws);
+    ws.open_from_os(None, vec![a]);
+    let requests = git_requests(&mut ws);
+    assert_eq!(status_roots(&requests), std::slice::from_ref(&repo.dir.0));
+    for request in &requests {
+        ws.handle_event(repo.answer(request));
+    }
+    fail_status(&repo, &mut ws, &startup);
+    assert_eq!(ws.git_branch_label().as_deref(), Some("main"));
+
+    let mut ws = Workspace::new();
+    ws.open_from_os(Some(&repo.dir.0), Vec::new());
+    assert_eq!(
+        status_roots(&git_requests(&mut ws)),
+        std::slice::from_ref(&repo.dir.0)
     );
 }

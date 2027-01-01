@@ -6,11 +6,10 @@ use std::path::PathBuf;
 
 use super::Workspace;
 use super::editing_tests::{TempDir, open, press, run_effects, type_keys};
+use super::git_tests::porcelain;
 use super::lifecycle_tests::{edit, status, text};
 use crate::effect::RequestId;
-use crate::{
-    GitStatus, TaskSlot, WorkspaceEffect, WorkspaceEvent, parse_git_status, parse_unified_diff,
-};
+use crate::{TaskSlot, WorkspaceEffect, WorkspaceEvent, parse_git_status, parse_unified_diff};
 
 const CONFIG_PATH: &str = "/config/gledit/config.toml";
 
@@ -323,10 +322,10 @@ fn the_diff_view_uses_the_configured_tab_width() {
         };
         ws.handle_event(WorkspaceEvent::GitStatusLoaded {
             request,
-            result: Ok(GitStatus {
-                root: dir.0.clone(),
-                entries: parse_git_status(b" M main.go\0"),
-            }),
+            result: Ok(parse_git_status(
+                dir.0.clone(),
+                &porcelain("main", " M main.go\0"),
+            )),
         });
     }
     for effect in ws.take_effects() {

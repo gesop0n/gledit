@@ -168,6 +168,7 @@ impl Workspace {
         if let Some(directory) = directory {
             if self.is_untouched() {
                 self.working_directory = Some(directory.to_path_buf());
+                self.reset_git_state();
                 if files.is_empty() {
                     self.report_after_config_notice(format!("[Directory] {}", directory.display()));
                 }
@@ -189,6 +190,7 @@ impl Workspace {
             .is_none_or(|directory| directory.parent().is_none());
         if rootless && self.is_untouched() {
             self.launch_file_directory = first.parent().map(Path::to_path_buf);
+            self.reset_git_state();
         }
         self.cancel_waiting_quit();
         self.cancel_lsp_request();

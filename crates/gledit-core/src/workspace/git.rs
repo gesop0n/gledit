@@ -1,4 +1,5 @@
-//! Gitの変更一覧と差分ビューの操作、`git` を使う要求と結果の反映（ADR-0016）。
+//! リポジトリの状態の保持、Gitの変更一覧と差分ビューの操作、`git` を使う要求と結果の反映
+//! （ADR-0016、ADR-0031）。
 //!
 //! `git` の実行は、[`WorkspaceEffect`] で呼び出し側に任せる（ADR-0009）。
 
@@ -32,12 +33,12 @@ enum Prefix {
     Z,
 }
 
-/// Gitビューの状態。閉じた後も、次に開いたときに選択位置を保つために残す。
+/// リポジトリの状態と、Gitビューの状態。Gitビューを閉じた後も、ステータスバーの表示と、次に
+/// 開いたときに選択位置を保つために残す。
 #[derive(Debug, Default)]
 pub(super) struct GitState {
-    /// 最後に変更一覧を取得できたリポジトリ。再取得に使う。
-    root: Option<PathBuf>,
-    entries: Vec<GitStatusEntry>,
+    /// 最後に取得できたリポジトリの状態。取得に失敗すると `None` に戻す。
+    status: Option<GitStatus>,
     selected: usize,
     /// 最新の変更一覧の要求。これより古い結果は破棄する。
     status_request: Option<RequestId>,
@@ -49,7 +50,17 @@ pub(super) struct GitState {
 
 impl GitState {
     pub(super) fn repository(&self) -> Option<&Path> {
-        self.root.as_deref()
+        self.status.as_ref().map(|status| status.root.as_path())
+    }
+
+    fn entries(&self) -> &[GitStatusEntry] {
+        self.status.as_ref().map_or(&[], |status| &status.entries)
+    }
+
+    /// リポジトリのルートと、選択中のファイル。
+    fn selection(&self) -> Option<(&Path, &GitStatusEntry)> {
+        let status = self.status.as_ref()?;
+        Some((&status.root, status.entries.get(self.selected)?))
     }
 
     pub(super) fn drop_pending(&mut self) {
@@ -109,6 +120,38 @@ pub struct GitViewState<'a> {
 }
 
 impl Workspace {
+    /// 最後に取得できたリポジトリのブランチと変更の一覧。Gitビューの開閉に関係なく保持する
+    /// （ADR-0031）。リポジトリの外、取得前、取得に失敗した後は `None`。
+    pub fn git_status(&self) -> Option<&GitStatus> {
+        self.git.status.as_ref()
+    }
+
+    /// 現在のブランチの表示名。detached HEADは `HEAD@<7桁>`。分からなければ `None`。
+    ///
+    /// アクティブな文書の親ディレクトリから見つけたリポジトリは、その配下の文書かGitビューを
+    /// 表示している間だけ返す。別のリポジトリや無名バッファへ移った後、次に取得するまで前の
+    /// ブランチを表示しないため。
+    pub fn git_branch_label(&self) -> Option<String> {
+        let status = self.git_status()?;
+        let on_screen = status.contains_workspace_root
+            || self.is_git_view_open()
+            || self
+                .file()
+                .is_some_and(|file| file.canonical_path.starts_with(&status.root));
+        Some(status.branch.as_ref().filter(|_| on_screen)?.label())
+    }
+
+    /// 起動時に呼ぶ。作業ディレクトリ、起動引数のファイル、起動時のカレントディレクトリの
+    /// いずれかが決まっていれば、リポジトリの状態を取得する。
+    pub fn load_startup_git_status(&mut self) {
+        let rooted = self.working_directory.is_some()
+            || self.launch_file_directory.is_some()
+            || self.initial_directory.is_some();
+        if rooted {
+            self.refresh_git_status();
+        }
+    }
+
     /// Gitビューを表示している間の状態。
     pub fn git_view(&self) -> Option<GitViewState<'_>> {
         if !self.is_git_view_open() {
@@ -117,9 +160,9 @@ impl Workspace {
         let git = &self.git;
         Some(GitViewState {
             focus: self.pane_focus,
-            repository: git.root.as_deref(),
-            entries: &git.entries,
-            selected: (!git.entries.is_empty()).then_some(git.selected),
+            repository: git.repository(),
+            entries: git.entries(),
+            selected: (!git.entries().is_empty()).then_some(git.selected),
             loading: git.status_request.is_some(),
             error: git.error.as_deref(),
             diff: git.diff.content.as_ref().map(|content| match content {
@@ -164,9 +207,9 @@ impl Workspace {
         self.git.drop_pending();
         self.file_tree.drop_pending();
         self.pane_focus = PaneFocus::GitChanges;
-        // 開き直す操作では、別のプロジェクトを開いた場合に備えてリポジトリを探し直す。
-        let (root, fallback) = self.git_start_directories();
-        self.request_git_status(root, fallback);
+        // 前の取得の失敗は、結果が届くまで表示しない。
+        self.git.error = None;
+        self.refresh_git_status();
         self.check_document(self.view().document_id());
     }
 
@@ -197,8 +240,8 @@ impl Workspace {
         });
     }
 
-    /// 作業ディレクトリを切り替えた後に呼ぶ。前のディレクトリで取得した変更一覧と差分を捨て、
-    /// 実行中の要求の結果も反映しない。Gitビューを表示していれば、変更一覧を取得し直す。
+    /// 作業ディレクトリや検索のルートが変わった後に呼ぶ。前のディレクトリで取得した状態を捨て、
+    /// 実行中の要求の結果も反映せず、新しいルートから取得し直す。
     pub(super) fn reset_git_state(&mut self) {
         self.git = GitState {
             viewport: self.git.viewport,
@@ -206,21 +249,22 @@ impl Workspace {
         };
         if self.is_git_view_open() {
             self.pane_focus = PaneFocus::GitChanges;
-            let (root, fallback) = self.git_start_directories();
-            self.request_git_status(root, fallback);
         }
+        self.refresh_git_status();
+    }
+
+    /// Gitビューの開閉に関係なく、ブランチと変更一覧を取得し直す。アクティブな文書が別の
+    /// リポジトリへ移った場合に追従するため、探すディレクトリは毎回決め直す。
+    pub(super) fn refresh_git_status(&mut self) {
+        let (root, fallback) = self.git_start_directories();
+        self.request_git_status(root, fallback);
     }
 
     /// Gitビューを表示していれば、変更一覧を取得し直す。結果が届くと差分も取得し直す。
     pub(super) fn refresh_git_view(&mut self) {
-        if !self.is_git_view_open() {
-            return;
+        if self.is_git_view_open() {
+            self.refresh_git_status();
         }
-        let (root, fallback) = match &self.git.root {
-            Some(root) => (root.clone(), None),
-            None => self.git_start_directories(),
-        };
-        self.request_git_status(root, fallback);
     }
 
     /// 本文の行差分を取得し直す。ディスクにないファイルでは取得しない。ディスクと食い違う
@@ -301,31 +345,31 @@ impl Workspace {
         }
         let git = &mut self.git;
         match result {
-            Ok(GitStatus { root, entries }) => {
-                let same_repository = git.root.as_ref() == Some(&root);
+            Ok(status) => {
+                let same_repository = git.repository() == Some(status.root.as_path());
                 // 同じファイルが残っていれば選び直し、なければ同じ位置の行を選ぶ。
-                let previous = git.entries.get(git.selected).filter(|_| same_repository);
+                let previous = git.entries().get(git.selected).filter(|_| same_repository);
                 let selected = previous
                     .and_then(|previous| {
                         let same_path = |entry: &GitStatusEntry| entry.path == previous.path;
-                        entries
+                        status
+                            .entries
                             .iter()
                             .position(|entry| {
                                 same_path(entry) && entry.is_untracked() == previous.is_untracked()
                             })
-                            .or_else(|| entries.iter().position(same_path))
+                            .or_else(|| status.entries.iter().position(same_path))
                     })
                     .unwrap_or(if same_repository { git.selected } else { 0 });
-                git.selected = selected.min(entries.len().saturating_sub(1));
+                git.selected = selected.min(status.entries.len().saturating_sub(1));
                 if !same_repository {
                     git.diff = DiffPane::default();
                 }
-                git.root = Some(root);
-                git.entries = entries;
+                git.status = Some(status);
                 git.error = None;
                 // 閉じている間に選択が変わると差分を取得し直さないため、別のファイルの差分は
                 // ここで捨てる。
-                let selected_key = git.entries.get(git.selected).map(diff_key);
+                let selected_key = git.entries().get(git.selected).map(diff_key);
                 if git.diff.key != selected_key {
                     git.diff = DiffPane::default();
                 }
@@ -334,11 +378,11 @@ impl Workspace {
                 }
             }
             Err(message) => {
-                git.root = None;
-                git.entries.clear();
+                git.status = None;
                 git.selected = 0;
                 git.diff = DiffPane::default();
                 git.error = Some(message.clone());
+                // Gitビューを閉じている間の失敗は、編集中の表示を妨げないように知らせない。
                 if self.is_git_view_open() && !self.showing_save_error {
                     self.status_message = Some(message);
                 }
@@ -348,12 +392,11 @@ impl Workspace {
 
     /// 選択中のファイルの差分を要求する。同じファイルを取得し直す間は、直前の内容を表示する。
     fn request_git_diff(&mut self) {
-        let (Some(root), Some(entry)) = (&self.git.root, self.git.entries.get(self.git.selected))
-        else {
+        let Some((root, entry)) = self.git.selection() else {
             self.git.diff = DiffPane::default();
             return;
         };
-        let root = root.clone();
+        let root = root.to_path_buf();
         let path = entry.path.clone();
         let key = diff_key(entry);
         let kind = if entry.is_untracked() {
@@ -537,7 +580,7 @@ impl Workspace {
             self.show_diff_cursor();
             return;
         }
-        let index = index.min(self.git.entries.len().saturating_sub(1));
+        let index = index.min(self.git.entries().len().saturating_sub(1));
         if index != self.git.selected {
             self.git.selected = index;
             self.request_git_diff();
@@ -635,8 +678,7 @@ impl Workspace {
 
     /// 選択中のファイルを本文のタブで開く。`line` は1始まり。
     fn open_git_entry(&mut self, line: Option<usize>) {
-        let (Some(root), Some(entry)) = (&self.git.root, self.git.entries.get(self.git.selected))
-        else {
+        let Some((root, entry)) = self.git.selection() else {
             return;
         };
         let refusal = if entry.is_deleted() {
@@ -647,7 +689,7 @@ impl Workspace {
             None
         };
         if let Some(refusal) = refusal {
-            self.status_message = Some(format!("{refusal}: {}", entry.path.display()));
+            self.status_message = Some(format!("{refusal}: {}", entry.display_path()));
             return;
         }
         let path = root.join(&entry.path);

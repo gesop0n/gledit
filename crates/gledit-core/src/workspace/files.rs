@@ -370,12 +370,12 @@ impl Workspace {
     }
 
     /// Checks for external disk changes (called on window focus gain, ADR-0007).
-    /// 別のアプリでの変更を反映するため、Gitの状態も取得し直す（ADR-0016）。
+    /// 別のアプリでの変更やブランチの切り替えを反映するため、Gitの状態も取得し直す（ADR-0031）。
     pub fn check_external_changes(&mut self) {
         for document in self.document_ids() {
             self.check_document(document);
         }
-        self.refresh_git_view();
+        self.refresh_git_status();
         // 開いていないファイルも変更されている可能性があるため、本文の変化を待たずに検索し直す。
         self.rerun_grep();
     }
@@ -542,7 +542,8 @@ impl Workspace {
                 target_exists,
             } => {
                 self.saves_in_flight.remove(&request);
-                if result.is_ok() {
+                let saved = result.is_ok();
+                if saved {
                     self.refresh_tree_for_saved_file(&path);
                 }
                 let save = self
@@ -565,7 +566,12 @@ impl Workspace {
                 self.start_waiting_saves();
                 self.retry_pending_open(written_by_open_document);
                 self.quit_if_all_saved();
-                self.refresh_git_view();
+                // 失敗した保存では変更一覧が変わらないため、Gitビューの表示中だけ取得する。
+                if saved {
+                    self.refresh_git_status();
+                } else {
+                    self.refresh_git_view();
+                }
             }
         }
         // 読み込みや保存で、タブの追加・削除や名前の変更が起こる。
