@@ -18,6 +18,9 @@ impl VimState {
             KeyCode::Backspace => VimOutcome::Command(EditorCommand::InsertBackspace),
             KeyCode::Enter => VimOutcome::Command(EditorCommand::InsertNewline),
             KeyCode::Tab => VimOutcome::Command(EditorCommand::InsertTab),
+            KeyCode::Char(' ' | 'n') if key.modifiers.ctrl && !key.modifiers.meta => {
+                VimOutcome::Command(EditorCommand::TriggerCompletion)
+            }
             KeyCode::Char(_) if !key.modifiers.ctrl && !key.modifiers.meta => {
                 VimOutcome::ExpectTextInput
             }

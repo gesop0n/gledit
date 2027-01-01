@@ -332,6 +332,8 @@ pub enum EditorCommand {
     GoToImplementation,
     /// `K`。カーソル位置のシンボルの型と説明をポップアップに表示する（ADR-0032）。
     Hover,
+    /// Insertモードの `Ctrl+Space` と `Ctrl+n`。補完の候補を要求する（ADR-0057）。
+    TriggerCompletion,
     /// `]d`（`forward`）と `[d`。次か前の診断へ移る（ADR-0025）。
     GoToDiagnostic {
         forward: bool,

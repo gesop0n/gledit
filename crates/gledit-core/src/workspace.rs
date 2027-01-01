@@ -3,6 +3,7 @@
 //! ファイルI/Oは実行せず、[`WorkspaceEffect`] として呼び出し側へ渡し、結果を
 //! [`Workspace::handle_event`] で受け取る（ADR-0009）。
 
+mod completion;
 mod config;
 mod diagnostics;
 mod diagnostics_picker;
@@ -38,6 +39,8 @@ mod tabs;
 mod bracket_tests;
 #[cfg(test)]
 mod clipboard_tests;
+#[cfg(test)]
+mod completion_tests;
 #[cfg(test)]
 mod config_tests;
 #[cfg(test)]
@@ -152,6 +155,7 @@ use crate::vim::{
 };
 use crate::{DisplayColumn, Document, DocumentId, EditorView, ViewId};
 
+use completion::{CompletionInput, CompletionState};
 use config::Settings;
 use file_tree::FileTreeState;
 use files::{ActiveSave, DiskStatus, PendingReload, SaveKind, SaveRequest, SaveTarget};
@@ -170,6 +174,7 @@ use search::SearchState;
 use substitute::SubstituteState;
 use syntax::ParseRequest;
 
+pub use completion::{CompletionMenu, CompletionRow};
 pub use diagnostics::DiagnosticCounts;
 pub use file_tree::{
     FILE_TREE_DEFAULT_WIDTH, FILE_TREE_INDENT, FILE_TREE_MARKER_COLUMNS, FILE_TREE_MIN_WIDTH,
@@ -355,6 +360,10 @@ pub struct Workspace {
     picker_generation: u64,
     /// 表示中の読み取り専用ポップアップ（ADR-0032）。
     popup: Option<PopupState>,
+    /// Insertモードの補完（ADR-0057）。
+    completion: Option<CompletionState>,
+    /// 応答で補完の候補を置き換えるたびに増える番号。
+    completion_revision: u64,
     /// 実行中の保存。タブを閉じた文書の保存も、終わるまで残る。
     saves_in_flight: HashMap<RequestId, SaveTarget>,
     /// 実行中のファイル操作。
@@ -424,6 +433,8 @@ impl Workspace {
             lsp_requests: BTreeMap::new(),
             picker_generation: 0,
             popup: None,
+            completion: None,
+            completion_revision: 0,
             saves_in_flight: HashMap::new(),
             file_operations: HashSet::new(),
             multi_edit: MultiFileEditState::default(),
@@ -580,6 +591,8 @@ impl Workspace {
         self.discard_left_search_match();
         // 保存の開始や再読み込みで対象の文書が変わった確認は、取り消す。
         self.discard_stale_index_confirmation();
+        // クリックや再読み込みで本文かカーソルが変わった場合は、補完の候補を閉じる。
+        self.dismiss_stale_completion();
         // キー以外の操作、読み込みの結果、サーバーの停止で条件が変わった場合も取り消す。
         self.cancel_stale_lsp_requests();
         // 取り消しの通知は、次の呼び出しまで持ち越さない。
@@ -833,6 +846,7 @@ impl Workspace {
     pub fn handle_key(&mut self, key: KeyEvent) -> VimOutcome {
         // 表示できなくなったポップアップが残っていても、`Esc` を消費させない。
         self.dismiss_stale_popup();
+        self.dismiss_stale_completion();
         if self.popup.take().is_some() && key.code == KeyCode::Escape {
             return VimOutcome::Consumed;
         }
@@ -856,6 +870,9 @@ impl Workspace {
         }
         // 利用者が本文を操作した後は、再読み込みで行を指定し直さない。
         self.pending_goto = None;
+        if let Some(outcome) = self.handle_completion_key(key) {
+            return outcome;
+        }
         let has_comp = self.composition().is_some();
         let in_command_line = self.vim.mode() == VimMode::Command;
         let in_visual = matches!(self.vim.mode(), VimMode::Visual { .. });
@@ -873,8 +890,16 @@ impl Workspace {
             _ => false,
         };
         let canceled = interrupts_quit && self.cancel_waiting_quit();
+        let had_selection = !self.view().selection().is_empty();
         if let VimOutcome::Command(cmd) = &outcome {
             self.execute_command(cmd.clone());
+        }
+        if matches!(outcome, VimOutcome::Command(EditorCommand::InsertBackspace)) {
+            self.update_completion_after_input(if had_selection {
+                CompletionInput::Replace
+            } else {
+                CompletionInput::Backspace
+            });
         }
         // VisualからCommandモードへ移るキーは `:` だけ。
         if in_visual && self.vim.mode() == VimMode::Command {
@@ -888,6 +913,7 @@ impl Workspace {
             self.report_canceled_quit();
         }
         // 移動して戻る操作でも取り消せるように、キーごとに確かめる。
+        self.dismiss_stale_completion();
         self.cancel_stale_lsp_requests();
         outcome
     }
@@ -1026,6 +1052,7 @@ impl Workspace {
                 self.send_lsp_request(LspRequestKind::Implementation);
             }
             EditorCommand::Hover => self.send_lsp_request(LspRequestKind::Hover),
+            EditorCommand::TriggerCompletion => self.trigger_completion_manually(),
             EditorCommand::GoToDiagnostic { forward } => self.jump_to_diagnostic(forward),
             EditorCommand::GoToHunk { forward } => self.jump_to_hunk(forward),
             EditorCommand::PreviewHunk => self.preview_hunk(),

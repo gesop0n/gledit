@@ -5,6 +5,7 @@
 //! 環境変数 `GLEDIT_E2E_SCREENSHOT_DIR` を指定すると描画結果の PNG を保存する。
 
 mod command_env;
+mod completion;
 mod config;
 mod editor;
 mod git;
@@ -28,6 +29,7 @@ pub fn run_all() {
         editor::JUMP_SCENARIOS,
         panes::SCENARIOS,
         lsp::SCENARIOS,
+        completion::SCENARIOS,
         command_env::SCENARIOS,
         picker::GREP_SCENARIOS,
         open::URL_SCENARIOS,

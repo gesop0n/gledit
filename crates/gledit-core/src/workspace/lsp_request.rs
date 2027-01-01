@@ -40,6 +40,13 @@ impl Workspace {
         }
     }
 
+    /// `kind` の応答を待っているか。
+    pub(super) fn is_awaiting_lsp(&self, kind: LspRequestKind) -> bool {
+        self.lsp_requests
+            .values()
+            .any(|pending| pending.kind == kind)
+    }
+
     /// 要求の結果か、要求できない理由を表示する。表示中の保存の失敗は上書きしない。
     pub(super) fn report_lsp_request(&mut self, message: String) {
         if !self.showing_save_error {

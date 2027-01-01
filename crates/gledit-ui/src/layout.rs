@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use gledit_core::{DisplayLine, EditorConfig, Focus, PaneId, ViewId, Workspace};
@@ -71,6 +71,11 @@ pub struct EditorLayout {
     /// 閉じたポップアップのフェードアウト。描画内容を作る間はビューを借りるだけのため、`RefCell`
     /// に持つ。
     pub(crate) popup_motion: RefCell<PopupMotion>,
+    /// 直近に描画した補完の候補一覧の範囲。表示していない場合は `None`。
+    pub completion_bounds: Option<Bounds<Pixels>>,
+    /// 補完の候補一覧で表示している先頭の候補。描画内容を作る間はビューを借りるだけのため、
+    /// `Cell` に持つ。
+    pub(crate) completion_top: Cell<usize>,
     /// 直近に描画したペイン。Gitビューの表示中は空。
     pub panes: Vec<PaneArea>,
     /// Painted command line, present while in Command mode.
@@ -126,6 +131,8 @@ impl Default for EditorLayout {
             status_position: None,
             popup_bounds: None,
             popup_motion: RefCell::default(),
+            completion_bounds: None,
+            completion_top: Cell::default(),
             panes: Vec::new(),
             command_line: None,
             picker_query: None,

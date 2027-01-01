@@ -20,7 +20,7 @@ pub(super) enum RequestScope {
     /// ワークスペースシンボルのピッカーの検索語。同じピッカーを同じ検索語で開いている間だけ
     /// 応答を使う。
     WorkspaceSearch { picker_generation: u64 },
-    /// Insertモードの補完。IMEの未確定文字がない間だけ応答を使う。
+    /// Insertモードの補完と、候補の解決。IMEの未確定文字がない間だけ応答を使う。
     Completion(Origin),
     /// 文書を書き換える操作（リネーム、コードアクション）。位置を送るが、カーソルが動いても
     /// 書き換える対象は変わらないため、応答を使う。
@@ -104,7 +104,9 @@ impl Workspace {
             LspRequestKind::WorkspaceSymbol => RequestScope::WorkspaceSearch {
                 picker_generation: self.picker_generation,
             },
-            LspRequestKind::Completion => RequestScope::Completion(self.origin()),
+            LspRequestKind::Completion | LspRequestKind::CompletionResolve => {
+                RequestScope::Completion(self.origin())
+            }
             LspRequestKind::PrepareRename | LspRequestKind::Rename | LspRequestKind::CodeAction => {
                 RequestScope::Edit(self.origin())
             }

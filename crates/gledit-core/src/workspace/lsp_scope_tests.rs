@@ -178,6 +178,7 @@ fn expected_method(kind: LspRequestKind) -> &'static str {
         LspRequestKind::DocumentSymbol => "textDocument/documentSymbol",
         LspRequestKind::WorkspaceSymbol => "workspace/symbol",
         LspRequestKind::Completion => "textDocument/completion",
+        LspRequestKind::CompletionResolve => "completionItem/resolve",
         LspRequestKind::PrepareRename => "textDocument/prepareRename",
         LspRequestKind::Rename => "textDocument/rename",
         LspRequestKind::CodeAction => "textDocument/codeAction",

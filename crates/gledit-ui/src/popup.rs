@@ -21,8 +21,8 @@ use crate::theme::{Theme, tokens};
 const PADDING_X_PX: f32 = tokens::SPACE_MD_PX;
 const PADDING_Y_PX: f32 = tokens::SPACE_SM_PX;
 const BORDER_PX: f32 = tokens::HAIRLINE_PX;
-const INSET_X_PX: f32 = BORDER_PX + PADDING_X_PX;
-const INSET_Y_PX: f32 = BORDER_PX + PADDING_Y_PX;
+pub(crate) const INSET_X_PX: f32 = BORDER_PX + PADDING_X_PX;
+pub(crate) const INSET_Y_PX: f32 = BORDER_PX + PADDING_Y_PX;
 /// ウィンドウの左右の端との余白。
 const WINDOW_MARGIN_PX: f32 = 8.0;
 /// 見出しと注意書きのバッジの間隔と、バッジの左右の余白。
@@ -37,7 +37,7 @@ const FADE_OUT: Duration = Duration::from_millis(150);
 /// 大きさ `popup` のポップアップを `area` の中に置く。`anchor` の直下を既定にし、下に収まらなければ
 /// 直上に置く。どちらにも収まらなければ広い側へ寄せる。左端は `anchor` にそろえ、`area` の右端を
 /// 越える分は左へずらす。`area` より大きい幅と高さは、`area` の大きさにする。
-fn place_popup(
+pub(crate) fn place_popup(
     anchor: Bounds<Pixels>,
     popup: Size<Pixels>,
     area: Bounds<Pixels>,
@@ -59,6 +59,25 @@ fn place_popup(
         ),
         size(width, height),
     )
+}
+
+/// ポップアップを置く領域。狭いペインで潰れないように、横はウィンドウ全体を使う。
+/// `below_headers` はペインの上部の帯より下の領域。
+pub(crate) fn popup_area(below_headers: Bounds<Pixels>, window: &Window) -> Bounds<Pixels> {
+    let margin = px(WINDOW_MARGIN_PX);
+    Bounds::from_corners(
+        point(margin, below_headers.top()),
+        point(
+            window.viewport_size().width - margin,
+            below_headers.bottom(),
+        ),
+    )
+}
+
+/// ポップアップの枠の内側。
+pub(crate) fn popup_inner(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    let border = point(px(BORDER_PX), px(BORDER_PX));
+    Bounds::from_corners(bounds.origin + border, bounds.bottom_right() - border)
 }
 
 /// `area` に、枠と余白を除いて収まる `(表示列数, 行数)`。狭くても、どちらも1以上にする。行数は
@@ -220,14 +239,24 @@ fn removed_text_color(theme: &Theme) -> Rgba {
     theme.color(ThemeColor::Text).blend(deleted)
 }
 
-/// 注記と省略の案内の控えめな文字の色。行番号の色を使い、ポップアップの背景との明暗差が
-/// [`MIN_CONTRAST`] に満たなければ、満たすまで本文の色に近づける。
-fn muted_text_color(theme: &Theme) -> Rgba {
-    const STEPS: u8 = 20;
+/// ポップアップの背景を、本文の背景に重ねた色。
+pub(crate) fn popup_surface(theme: &Theme) -> Rgba {
     let mut surface = theme
         .color(ThemeColor::Background)
         .blend(theme.color(ThemeColor::PopupBackground));
     surface.a = 1.0;
+    surface
+}
+
+/// 注記と省略の案内の控えめな文字の色。
+fn muted_text_color(theme: &Theme) -> Rgba {
+    muted_text_color_on(theme, popup_surface(theme))
+}
+
+/// 控えめな文字の色。行番号の色を使い、`surface` との明暗差が [`MIN_CONTRAST`] に満たなければ、
+/// 満たすまで本文の色に近づける。
+pub(crate) fn muted_text_color_on(theme: &Theme, surface: Rgba) -> Rgba {
+    const STEPS: u8 = 20;
     let text = surface.blend(theme.color(ThemeColor::Text));
     let muted = surface.blend(theme.color(ThemeColor::GutterForeground));
     (0..STEPS)
@@ -289,6 +318,38 @@ pub(crate) struct PopupPrepaint {
 }
 
 impl PopupPrepaint {
+    /// `bounds` に枠と影を描き、枠の内側に `fills`、`glyphs` の順に重ねる内容。
+    pub(crate) fn framed(
+        theme: &Theme,
+        bounds: Bounds<Pixels>,
+        fills: Vec<PaintQuad>,
+        glyphs: Vec<(Point<Pixels>, ShapedLine)>,
+    ) -> Self {
+        let color = |key| Hsla::from(theme.color(key));
+        Self {
+            // テーマの色にせず、黒を薄く重ねる。
+            shadow: BoxShadow {
+                color: gpui::black().opacity(0.25),
+                offset: point(px(0.), px(tokens::SPACE_SM_PX)),
+                blur_radius: px(tokens::SPACE_LG_PX),
+                spread_radius: px(0.),
+                inset: false,
+            },
+            frame: quad(
+                bounds,
+                px(tokens::RADIUS_LG_PX),
+                color(ThemeColor::PopupBackground),
+                px(BORDER_PX),
+                color(ThemeColor::PopupBorder),
+                BorderStyle::default(),
+            ),
+            inner: popup_inner(bounds),
+            fills,
+            glyphs,
+            fade: None,
+        }
+    }
+
     pub(crate) fn paint(
         self,
         line_height: Pixels,
@@ -354,15 +415,7 @@ impl GleditAppView {
     ) -> PopupScene {
         let layout = &self.layout;
         let line_height = layout.line_height();
-        // 狭いペインで潰れないように、横はウィンドウ全体を使う。
-        let margin = px(WINDOW_MARGIN_PX);
-        let area = Bounds::from_corners(
-            point(margin, below_headers.top()),
-            point(
-                window.viewport_size().width - margin,
-                below_headers.bottom(),
-            ),
-        );
+        let area = popup_area(below_headers, window);
         let (columns, rows) = capacity(area.size, layout.cell_width, line_height);
         let max_width = area.size.width - px(INSET_X_PX * 2.0);
         let rows: Vec<_> = fit_rows(&popup.lines, popup.truncated_lines, columns, rows)
@@ -427,8 +480,7 @@ impl GleditAppView {
         let color = |key| Hsla::from(theme.color(key));
         let line_height = layout.line_height();
         let bounds = scene.bounds;
-        let border = point(px(BORDER_PX), px(BORDER_PX));
-        let inner = Bounds::from_corners(bounds.origin + border, bounds.bottom_right() - border);
+        let inner = popup_inner(bounds);
         let radius = px(tokens::RADIUS_LG_PX);
         let hairline = |top: Pixels| {
             fill(
@@ -525,33 +577,12 @@ impl GleditAppView {
             painter.push_glyphs(&line, origin, |_| text_color, &mut glyphs, window);
         }
 
-        PopupPrepaint {
-            // テーマの色にせず、黒を薄く重ねる。
-            shadow: BoxShadow {
-                color: gpui::black().opacity(0.25),
-                offset: point(px(0.), px(tokens::SPACE_SM_PX)),
-                blur_radius: px(tokens::SPACE_LG_PX),
-                spread_radius: px(0.),
-                inset: false,
-            },
-            frame: quad(
-                bounds,
-                radius,
-                color(ThemeColor::PopupBackground),
-                px(BORDER_PX),
-                color(ThemeColor::PopupBorder),
-                BorderStyle::default(),
-            ),
-            inner,
-            fills,
-            glyphs,
-            fade: None,
-        }
+        PopupPrepaint::framed(theme, bounds, fills, glyphs)
     }
 
     /// 表示中の文書の位置 `at` を、アクティブペインの本文 `body` に描くセル。ホイールで表示範囲の
     /// 外へ出た位置は、本文の近い側の端にあるとみなす。
-    fn cell_in_body(&self, at: ByteOffset, body: Bounds<Pixels>) -> Bounds<Pixels> {
+    pub(crate) fn cell_in_body(&self, at: ByteOffset, body: Bounds<Pixels>) -> Bounds<Pixels> {
         let (layout, view) = (&self.layout, self.workspace.view());
         let buffer = self.workspace.document().buffer();
         let column = buffer.byte_to_display_column(at, self.workspace.tab_width());

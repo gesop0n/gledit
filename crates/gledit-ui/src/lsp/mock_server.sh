@@ -5,6 +5,9 @@
 # 記録先の名前にそれぞれ `.definition`、`.references`、`.typeDefinition`、`.implementation`、
 # `.hover`、`.documentSymbol`、`.workspaceSymbol` を付けたファイルの内容を結果にして応答する。
 # ファイルがなければ結果は `null` にし、内容が `silent` なら応答しない。
+# 記録先の名前に `.completion` を付けたファイルがあれば、`.` を起動文字にして補完と候補の解決への
+# 対応を示し、その内容と `.completionResolve` の内容で応答する。`.completionHold` を付けた
+# ファイルがある間は、補完の応答を最大10秒待たせる。
 # 記録先の名前に `.diagnostics` を付けたファイルがあれば、`didOpen` の後にその内容を診断の配列
 # として通知する。`send` は文字数を長さにするため、ASCIIだけを書く。
 log=$1
@@ -36,6 +39,10 @@ while :; do
       providers="$providers,\"typeDefinitionProvider\":true,\"implementationProvider\":true"
       providers="$providers,\"hoverProvider\":true,\"documentSymbolProvider\":true"
       providers="$providers,\"workspaceSymbolProvider\":true"
+      if [ -f "$log.completion" ]; then
+        completion='{"triggerCharacters":["."],"resolveProvider":true}'
+        providers="$providers,\"completionProvider\":$completion"
+      fi
       capabilities="{\"textDocumentSync\":$sync,$providers}"
       send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":$capabilities}}"
       send '{"jsonrpc":"2.0","id":"cfg","method":"workspace/configuration","params":{"items":[{},{}]}}'
@@ -55,6 +62,15 @@ while :; do
     *'"method":"textDocument/hover"'*) answer hover ;;
     *'"method":"textDocument/documentSymbol"'*) answer documentSymbol ;;
     *'"method":"workspace/symbol"'*) answer workspaceSymbol ;;
+    *'"method":"textDocument/completion"'*)
+      waited=0
+      while [ -f "$log.completionHold" ] && [ "$waited" -lt 1000 ]; do
+        sleep 0.01
+        waited=$((waited + 1))
+      done
+      answer completion
+      ;;
+    *'"method":"completionItem/resolve"'*) answer completionResolve ;;
     *'"method":"shutdown"'*) send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}" ;;
     *'"method":"exit"'*) exit 0 ;;
   esac

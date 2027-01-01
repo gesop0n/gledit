@@ -106,6 +106,10 @@ impl Workspace {
                 .map_or("", |picker| picker.query.as_str());
             return json!({"query": query});
         }
+        // 候補の解決は、`arguments` で渡す候補そのものがパラメータになる。
+        if kind == LspRequestKind::CompletionResolve {
+            return json!({});
+        }
         let mut params = json!({"textDocument": {"uri": uri}});
         if let Some(position) = position {
             let (line, character) = self.document().buffer().byte_to_line_utf16(position);

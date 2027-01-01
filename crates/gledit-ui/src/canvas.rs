@@ -34,6 +34,8 @@ pub struct EditorCanvasElement {
 pub struct CanvasPrepaint {
     panes: Vec<PanePrepaint>,
     popup: Option<PopupPrepaint>,
+    /// 補完の候補一覧。
+    completion: Option<PopupPrepaint>,
 }
 
 /// 1つのペインの、塗る順に分けた描画内容。
@@ -275,11 +277,17 @@ impl Element for EditorCanvasElement {
             .fold(bounds.top(), Pixels::max);
         let popup_area =
             Bounds::from_corners(point(bounds.left(), popup_top), bounds.bottom_right());
-        let popup = panes
+        let active = panes
             .iter()
-            .find(|pane| pane.area.pane == view.workspace.active_pane())
-            .and_then(|pane| view.prepaint_popup(pane.area.body, popup_area, window));
-        CanvasPrepaint { panes, popup }
+            .find(|pane| pane.area.pane == view.workspace.active_pane());
+        let popup = active.and_then(|pane| view.prepaint_popup(pane.area.body, popup_area, window));
+        let completion =
+            active.and_then(|pane| view.prepaint_completion(pane.area.body, popup_area, window));
+        CanvasPrepaint {
+            panes,
+            popup,
+            completion,
+        }
     }
 
     fn paint(
@@ -371,10 +379,15 @@ impl Element for EditorCanvasElement {
             .popup
             .take()
             .map(|popup| popup.paint(line_height, window, cx));
+        let completion_bounds = prepaint
+            .completion
+            .take()
+            .map(|completion| completion.paint(line_height, window, cx));
 
         self.view.update(cx, |view, _| {
             view.layout.last_viewport_bounds = Some(bounds);
             view.layout.popup_bounds = popup_bounds;
+            view.layout.completion_bounds = completion_bounds;
             view.layout.set_panes(areas);
             // Commandモードではステータスバーが、ピッカーを開いている間はピッカーが、
             // この要素の後に描画して設定し直す。

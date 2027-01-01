@@ -154,18 +154,23 @@ impl E2eHarness {
     /// 渡る。
     pub(super) fn type_text(&mut self, text: &str) {
         for ch in text.chars() {
-            let keystroke = Keystroke {
-                modifiers: Modifiers::none(),
-                key: ch.to_string(),
-                key_char: Some(ch.to_string()),
-            };
-            self.cx
-                .update_window(self.window.into(), |_, window, app| {
-                    window.dispatch_keystroke(keystroke, app);
-                })
-                .expect("type text");
+            self.type_without_settling(ch);
             self.settle();
         }
+    }
+
+    /// [`Self::type_text`] と同じ経路で1文字を打つ。バックグラウンドの処理は進めない。
+    pub(super) fn type_without_settling(&mut self, ch: char) {
+        let keystroke = Keystroke {
+            modifiers: Modifiers::none(),
+            key: ch.to_string(),
+            key_char: Some(ch.to_string()),
+        };
+        self.cx
+            .update_window(self.window.into(), |_, window, app| {
+                window.dispatch_keystroke(keystroke, app);
+            })
+            .expect("type text");
     }
 
     pub(super) fn cursor(&self) -> (usize, usize) {
@@ -842,6 +847,12 @@ impl E2eHarness {
     pub(super) fn popup_bounds(&self) -> Option<Bounds<Pixels>> {
         self.cx
             .read_entity(&self.view, |view, _| view.layout.popup_bounds)
+    }
+
+    /// 直近に描画した補完の候補一覧の範囲。
+    pub(super) fn completion_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.cx
+            .read_entity(&self.view, |view, _| view.layout.completion_bounds)
     }
 
     pub(super) fn capture(&mut self, name: &str) -> (u32, u32, Vec<u8>) {

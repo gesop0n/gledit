@@ -312,6 +312,13 @@ fn a_started_server_is_initialized_and_becomes_ready() {
         params["capabilities"]["textDocument"]["hover"]["contentFormat"],
         json!(["plaintext", "markdown"])
     );
+    let completion = &params["capabilities"]["textDocument"]["completion"]["completionItem"];
+    assert_eq!(completion["snippetSupport"], json!(false));
+    assert_eq!(completion["insertReplaceSupport"], json!(true));
+    assert_eq!(
+        completion["resolveSupport"]["properties"],
+        json!(["detail", "documentation", "additionalTextEdits"])
+    );
 
     let id = request_id(&commands, "initialize");
     let commands = message(&mut ws, &server, response(id, json!({"capabilities": {}})));

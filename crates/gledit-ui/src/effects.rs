@@ -221,6 +221,14 @@ impl GleditAppView {
         let status = self.workspace.status_message().map(str::to_string);
         let diagnostics = self.workspace.diagnostics_revision();
         let popup = self.workspace.popup().cloned();
+        // 補完の応答は候補一覧だけを、言語サーバーの終了は一覧の有無だけを変える。
+        let completion = |workspace: &Workspace| {
+            (
+                workspace.completion_revision(),
+                workspace.completion_menu().is_some(),
+            )
+        };
+        let shown = completion(&self.workspace);
         // 検索の結果は、カーソルや表示中のビューを変えずにピッカーの一覧を変える。
         let picker = self.workspace.picker();
         apply(self);
@@ -232,6 +240,7 @@ impl GleditAppView {
         } else if self.workspace.status_message() != status.as_deref()
             || self.workspace.diagnostics_revision() != diagnostics
             || self.workspace.popup() != popup.as_ref()
+            || completion(&self.workspace) != shown
             || self.workspace.picker() != picker
         {
             cx.notify();

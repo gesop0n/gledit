@@ -22,6 +22,8 @@ pub(crate) enum LspRequestKind {
     DocumentSymbol,
     WorkspaceSymbol,
     Completion,
+    /// 補完の候補を確定するときの解決。
+    CompletionResolve,
     PrepareRename,
     Rename,
     CodeAction,
@@ -38,6 +40,7 @@ impl LspRequestKind {
             Self::DocumentSymbol => "textDocument/documentSymbol",
             Self::WorkspaceSymbol => "workspace/symbol",
             Self::Completion => "textDocument/completion",
+            Self::CompletionResolve => "completionItem/resolve",
             Self::PrepareRename => "textDocument/prepareRename",
             Self::Rename => "textDocument/rename",
             Self::CodeAction => "textDocument/codeAction",
@@ -55,6 +58,7 @@ impl LspRequestKind {
             Self::DocumentSymbol => "document symbols",
             Self::WorkspaceSymbol => "workspace symbols",
             Self::Completion => "completion",
+            Self::CompletionResolve => "completion resolve",
             Self::PrepareRename => "prepare rename",
             Self::Rename => "rename",
             Self::CodeAction => "code action",
@@ -149,6 +153,10 @@ impl ServerCapabilities {
             LspRequestKind::DocumentSymbol => self.document_symbol,
             LspRequestKind::WorkspaceSymbol => self.workspace_symbol,
             LspRequestKind::Completion => self.completion.is_some(),
+            LspRequestKind::CompletionResolve => self
+                .completion
+                .as_ref()
+                .is_some_and(|completion| completion.resolve_provider),
             LspRequestKind::PrepareRename => {
                 self.rename.is_some_and(|rename| rename.prepare_provider)
             }

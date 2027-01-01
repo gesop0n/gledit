@@ -98,7 +98,7 @@ impl<K: PartialEq> ScrollThumb<K> {
 
 /// `area` の右端に置くサムの範囲。全体が収まる場合は `None`。末尾より下までスクロールした場合は、
 /// その分も全体の長さに含めて、サムを下端に置いたまま縮める。
-fn thumb_bounds(lines: ShownLines, area: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
+pub(crate) fn thumb_bounds(lines: ShownLines, area: Bounds<Pixels>) -> Option<Bounds<Pixels>> {
     let width = f32::from(area.size.width);
     let height = f32::from(area.size.height);
     if lines.total <= lines.visible || height <= 0.0 || width < SCROLL_THUMB_WIDTH_PX {

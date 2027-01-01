@@ -4,6 +4,7 @@ mod bundle;
 mod canvas;
 mod command_env;
 mod command_queue;
+mod completion_popup;
 mod config_file;
 mod contrast;
 #[cfg(feature = "e2e")]
@@ -517,6 +518,7 @@ impl Render for GleditAppView {
         }
         let status_bar = self.status_bar(window, cx.entity());
         self.layout.popup_bounds = None;
+        self.layout.completion_bounds = None;
         // 本文を表示している間は、ペインごとのタブ一覧を本文の要素が描画する。
         // Gitビューのタブ一覧は、ウィンドウの上端に置くため統合タイトルバー帯になる。
         let git_tab_bar = (git_view_open && self.workspace.tabs().len() > 1).then(|| {

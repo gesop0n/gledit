@@ -276,6 +276,9 @@ fn gpui_key_to_core(event: &KeyDownEvent) -> Option<KeyEvent> {
                 && let Some(ch) = kc.chars().next()
             {
                 KeyCode::Char(ch)
+            } else if modifiers.ctrl && ks.key == "space" {
+                // Spaceはキーの名前が1文字ではないため、`Ctrl+Space` は名前で読み替える。
+                KeyCode::Char(' ')
             } else if ks.key.chars().count() == 1 {
                 let mut ch = ks.key.chars().next()?;
                 if modifiers.shift && ch.is_ascii_lowercase() {

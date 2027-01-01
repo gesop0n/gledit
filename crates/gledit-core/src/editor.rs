@@ -181,6 +181,7 @@ impl Editor<'_> {
             | EditorCommand::GoToTypeDefinition
             | EditorCommand::GoToImplementation
             | EditorCommand::Hover
+            | EditorCommand::TriggerCompletion
             | EditorCommand::GoToDiagnostic { .. }
             | EditorCommand::GoToHunk { .. }
             | EditorCommand::PreviewHunk
@@ -289,6 +290,50 @@ impl Editor<'_> {
         self.record_replaced(&range);
         self.vim.record_inserted_text(text);
         self.edit_in_insert(range, text, cursor);
+    }
+
+    /// 補完の候補を確定する。`main` を適用して `main` の挿入文字列の `cursor` バイト目に
+    /// カーソルを置き、`additional` を同じUndo単位で適用する（ADR-0057）。`additional` の範囲は、
+    /// 互いにも `main` とも重ならないこと。
+    pub(crate) fn accept_completion(
+        &mut self,
+        main: TextEdit,
+        cursor: usize,
+        additional: Vec<TextEdit>,
+    ) {
+        // ドットリピートは、候補を打って入力したものとして繰り返す。
+        let head = self.view.selection().head;
+        if main.range.start < head {
+            let erased = self
+                .document
+                .buffer()
+                .slice_to_string(main.range.start..head);
+            self.vim.record_completion_backward_deletion(&erased);
+        }
+        if head < main.range.end {
+            let erased = self.document.buffer().slice_to_string(head..main.range.end);
+            self.vim.record_completion_forward_deletion(&erased);
+        }
+        self.vim.record_inserted_text(&main.new_text);
+        if cursor < main.new_text.len() {
+            self.vim
+                .record_insert_step(InsertStep::CursorBack(main.new_text.len() - cursor));
+        }
+
+        let order = |edit: &TextEdit| (edit.range.start, edit.range.end);
+        let mut edits = additional;
+        edits.sort_by_key(order);
+        // `main` の開始位置への挿入は、`main` より前に入れる。
+        let main_index = edits.partition_point(|edit| order(edit) <= order(&main));
+        let cursor = edits[..main_index]
+            .iter()
+            .fold(main.range.start.0 + cursor, |cursor, edit| {
+                cursor + edit.new_text.len() - (edit.range.end.0 - edit.range.start.0)
+            });
+        edits.insert(main_index, main);
+        // 後ろから適用し、前の置き換えの位置をずらさない。
+        edits.reverse();
+        self.edits_and_place_cursor(edits, |_| ByteOffset(cursor));
     }
 
     /// `}` `)` `]` を入力して `range` を置き換える。行にインデントしかなければ、1段浅くする。
@@ -824,10 +869,43 @@ impl Editor<'_> {
                 &InsertStep::ClosingBracket(bracket) => {
                     self.type_closing_bracket(head..head, bracket)
                 }
+                &InsertStep::DeleteBackward(count) => self.delete_backward_in_insert(count),
+                &InsertStep::DeleteForward(count) => self.delete_forward_in_insert(count),
+                &InsertStep::CursorBack(bytes) => {
+                    let cursor = ByteOffset(head.0.saturating_sub(bytes));
+                    let cursor = self.document.buffer().floor_char_boundary(cursor);
+                    self.view.set_selection(Selection::cursor(cursor));
+                }
             }
         }
         let cursor = self.cursor_after_leaving_insert(self.view.selection().head);
         self.view.set_selection(Selection::cursor(cursor));
+    }
+
+    /// カーソルより前の書記素を、行頭を越えずに `count` 個まで消す。
+    fn delete_backward_in_insert(&mut self, count: usize) {
+        let head = self.view.selection().head;
+        let buffer = self.document.buffer();
+        let line_start = self.line_start(buffer.byte_to_point(head).line);
+        let start = (0..count)
+            .fold(head, |start, _| buffer.prev_grapheme_boundary(start))
+            .max(line_start);
+        if start < head {
+            self.edit_in_insert(start..head, "", 0);
+        }
+    }
+
+    /// カーソルより後ろの書記素を、行末を越えずに `count` 個まで消す。
+    fn delete_forward_in_insert(&mut self, count: usize) {
+        let head = self.view.selection().head;
+        let buffer = self.document.buffer();
+        let line_end = self.line_end(buffer.byte_to_point(head).line);
+        let end = (0..count)
+            .fold(head, |end, _| buffer.next_grapheme_boundary(end))
+            .min(line_end);
+        if head < end {
+            self.edit_in_insert(head..end, "", 0);
+        }
     }
 
     /// Where `motion` leads from `from`, or `None` when it cannot move at all.

@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use super::{Focus, Workspace};
+use super::{CompletionInput, Focus, Workspace};
 use crate::buffer::TextBuffer;
 use crate::command_history::SearchMode;
 use crate::composition::Composition;
@@ -153,6 +153,12 @@ impl Workspace {
                 self.sync_search_input();
             }
             InputTarget::Document => {
+                self.dismiss_stale_completion();
+                // 補完の候補の位置がずれないのは、カーソルの位置への挿入だけ。
+                let selection = self.view().selection();
+                let appends = selection.is_empty()
+                    && replacement.range == (selection.head..selection.head)
+                    && cursor == replacement.text.len();
                 self.take_search_jump();
                 self.active_view_mut().seen_cursor = None;
                 let bracket = ['}', ')', ']'].into_iter().find(|&bracket| {
@@ -169,6 +175,11 @@ impl Workspace {
                     ),
                 }
                 self.sync_views(self.view().document_id());
+                self.update_completion_after_input(if typed && appends {
+                    CompletionInput::Typed(&replacement.text)
+                } else {
+                    CompletionInput::Replace
+                });
             }
         }
     }
@@ -235,6 +246,8 @@ impl Workspace {
                 let view = self.active_view_mut();
                 view.seen_cursor = None;
                 view.set_composition(composition);
+                // 変換中のキーはIMEが使うため、候補を閉じて要求を取り消す（ADR-0057）。
+                self.close_completion();
             }
         }
     }

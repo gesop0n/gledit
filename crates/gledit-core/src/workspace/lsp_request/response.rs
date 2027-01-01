@@ -41,6 +41,11 @@ impl Workspace {
             self.fail_symbol_search(&message);
         }
         self.report_lsp_request(message);
+        match kind {
+            LspRequestKind::Completion => self.on_completion_failed(),
+            LspRequestKind::CompletionResolve => self.accept_unresolved_completion(),
+            _ => {}
+        }
     }
 
     /// 有効な待機中の要求が `matches` を満たせば、待つのをやめて種別を返す。
@@ -74,11 +79,14 @@ impl Workspace {
             LspRequestKind::Hover => return self.show_hover(result, server, generation),
             LspRequestKind::DocumentSymbol => return self.show_document_symbols(result),
             LspRequestKind::WorkspaceSymbol => return self.show_workspace_symbols(result),
+            LspRequestKind::Completion => {
+                return self.show_completion(result, server, generation);
+            }
+            LspRequestKind::CompletionResolve => return self.accept_resolved_completion(result),
             // 反映する画面と操作は、Phase 6Bで追加する。
-            LspRequestKind::Completion
-            | LspRequestKind::PrepareRename
-            | LspRequestKind::Rename
-            | LspRequestKind::CodeAction => return,
+            LspRequestKind::PrepareRename | LspRequestKind::Rename | LspRequestKind::CodeAction => {
+                return;
+            }
         };
         self.apply_locations(kind, list, result);
     }
