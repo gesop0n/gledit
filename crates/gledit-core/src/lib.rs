@@ -56,7 +56,9 @@ pub use file_io::{
     check_external_change, load_utf8_file, save_file_atomic,
 };
 pub use file_operation::{EntryKind, FileOperation, FileOperationResult, OpenPath, Renamed};
-pub use file_tree::{FileTreeRow, FileTreeRowKind};
+pub use file_tree::{
+    FILE_TREE_ICON_GAP, FILE_TREE_ICON_SIZE, FILE_TREE_TAB_WIDTH, FileTreeRow, FileTreeRowKind,
+};
 pub use file_tree_git::FileTreeGitStatus;
 pub use file_walk::{DirectoryEntry, DirectoryEntryKind, DirectoryListing, FileListing};
 pub use formatter::{FormatterSpec, formatter_input};

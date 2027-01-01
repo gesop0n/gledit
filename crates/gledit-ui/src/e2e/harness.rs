@@ -6,16 +6,17 @@ use gledit_core::{
     BackgroundKind, ByteOffset, DiffLineKind, PaneId, TextStyleKind, ThemeColor, Workspace,
 };
 use gpui::{
-    App, AppContext as _, Bounds, ClipboardItem, Context, Entity, EntityInputHandler,
-    HeadlessAppContext, IntoElement, KeyDownEvent, Keystroke, Modifiers, Pixels, PlatformInput,
-    Point, Render, Rgba, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, Window, WindowHandle,
-    div, point, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Context, Entity,
+    EntityInputHandler, HeadlessAppContext, IntoElement, KeyDownEvent, Keystroke, Modifiers,
+    Pixels, PlatformInput, Point, Render, Rgba, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase,
+    Window, WindowHandle, div, point, px, size,
 };
 
 use crate::GleditAppView;
 use crate::app_menu;
 use crate::command_env::{CommandEnv, CommandEnvSource};
-use crate::git_view::header_height;
+use crate::git_view::HEADER_HEIGHT_PX;
+use crate::icons::Assets;
 use crate::layout::RenderedLine;
 use crate::theme::Theme;
 
@@ -72,7 +73,7 @@ impl E2eHarness {
         let text_system = gpui_platform::current_platform(true).text_system();
         let mut cx = HeadlessAppContext::with_platform(
             text_system,
-            Arc::new(()),
+            Arc::new(Assets),
             gpui_platform::current_headless_renderer,
         );
         cx.update(|app: &mut App| {
@@ -183,16 +184,29 @@ impl E2eHarness {
 
     /// ほかのウィンドウへ移ってから、このウィンドウへ戻る。
     pub(super) fn refocus(&mut self) {
+        self.deactivate();
+        self.activate();
+    }
+
+    /// ウィンドウをアクティブにする。ヘッドレスのウィンドウは、非アクティブの状態で開く。
+    pub(super) fn activate(&mut self) {
+        self.activate_window(self.window.into());
+    }
+
+    /// 別のウィンドウへ移り、非アクティブにする。
+    pub(super) fn deactivate(&mut self) {
         let other = self
             .cx
             .open_window(size(px(120.0), px(80.0)), |_, app| app.new(|_| BlankWindow))
             .expect("open another window");
-        for window in [other.into(), self.window.into()] {
-            self.cx
-                .update_window(window, |_, window, _| window.activate_window())
-                .expect("activate a window");
-            self.settle();
-        }
+        self.activate_window(other.into());
+    }
+
+    fn activate_window(&mut self, window: AnyWindowHandle) {
+        self.cx
+            .update_window(window, |_, window, _| window.activate_window())
+            .expect("activate a window");
+        self.settle();
     }
 
     /// 描画する行にある、`kind` の背景の行と範囲。
@@ -405,7 +419,7 @@ impl E2eHarness {
             let bounds = view.layout.last_viewport_bounds.expect("painted viewport");
             let scroll_top = view.workspace.git_view().expect("git view").scroll_top;
             let x: f32 = view.git_layout.divider_x.into();
-            let top = f32::from(bounds.top()) + header_height(&view.layout);
+            let top = f32::from(bounds.top()) + HEADER_HEIGHT_PX;
             let offset = (row - scroll_top) as f32 * view.layout.line_height_px;
             (x, top + offset)
         });
@@ -502,7 +516,7 @@ impl E2eHarness {
             let bounds = view.layout.file_tree_bounds.expect("painted file tree");
             let line_height = view.layout.line_height_px;
             let top = f32::from(bounds.top())
-                + header_height(&view.layout)
+                + HEADER_HEIGHT_PX
                 + line_height * (index - tree.scroll_top) as f32;
             (
                 f32::from(bounds.left()),
@@ -526,7 +540,7 @@ impl E2eHarness {
             let line = tree.selected.expect("selected row") - tree.scroll_top;
             let bounds = view.layout.file_tree_bounds.expect("painted file tree");
             let y = f32::from(bounds.top())
-                + header_height(&view.layout)
+                + HEADER_HEIGHT_PX
                 + view.layout.line_height_px * line as f32;
             (f32::from(bounds.left()) + 2.0, y + 1.0)
         })

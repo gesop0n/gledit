@@ -13,6 +13,13 @@ use crate::file_tree_git::{FileTreeGitStatus, GitMarks};
 use crate::file_walk::{DirectoryEntry, DirectoryEntryKind, DirectoryListing};
 use crate::{FILE_TREE_INDENT, FILE_TREE_MARKER_COLUMNS};
 
+/// 行のアイコンの一辺。単位は論理ピクセル（ADR-0042）。
+pub const FILE_TREE_ICON_SIZE: f32 = 14.0;
+/// アイコンと名前の間の幅。単位は論理ピクセル。
+pub const FILE_TREE_ICON_GAP: f32 = 4.0;
+/// 名前に含まれるタブを展開する表示列数。幅の計算と描画でそろえる。
+pub const FILE_TREE_TAB_WIDTH: usize = 4;
+
 /// ファイルツリーの行の種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileTreeRowKind {
@@ -99,7 +106,8 @@ impl FileTree {
         &self.rows
     }
 
-    /// 1表示列の幅が `cell_width` の場合の、最も右まで伸びる行の右端。
+    /// 1表示列の幅が `cell_width` の場合の、最も右まで伸びる行の右端。行は、インデント、
+    /// 展開の状態の記号、アイコン、名前と末尾の印の順に並ぶ。
     pub(crate) fn widest_row(&mut self, cell_width: f32) -> f32 {
         if let Some((cached, widest)) = self.widest
             && cached == cell_width
@@ -110,8 +118,12 @@ impl FileTree {
             .rows
             .iter()
             .map(|row| {
-                let columns = FILE_TREE_MARKER_COLUMNS + display_width(&row.label(), 1);
-                row.depth as f32 * FILE_TREE_INDENT + columns as f32 * cell_width
+                let columns =
+                    FILE_TREE_MARKER_COLUMNS + display_width(&row.label(), FILE_TREE_TAB_WIDTH);
+                row.depth as f32 * FILE_TREE_INDENT
+                    + FILE_TREE_ICON_SIZE
+                    + FILE_TREE_ICON_GAP
+                    + columns as f32 * cell_width
             })
             .fold(0.0, f32::max);
         self.widest = Some((cell_width, widest));
@@ -433,4 +445,94 @@ fn chain(row: &FileTreeRow) -> Vec<PathBuf> {
         .collect();
     chain.reverse();
     chain
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{FILE_TREE_ICON_GAP, FILE_TREE_ICON_SIZE};
+    use crate::{
+        FILE_TREE_MARKER_COLUMNS, FILE_TREE_PADDING, GitStatus, KeyEvent, Workspace,
+        WorkspaceEffect, WorkspaceEvent, parse_git_status,
+    };
+
+    /// UIの代わりに要求がなくなるまで処理し、`git status` には `status` を返す。
+    fn settle(ws: &mut Workspace, status: &GitStatus) {
+        loop {
+            let effects = ws.take_effects();
+            if effects.is_empty() {
+                break;
+            }
+            for effect in effects {
+                let event = match effect {
+                    WorkspaceEffect::LoadGitStatus { request, .. } => {
+                        Some(WorkspaceEvent::GitStatusLoaded {
+                            request,
+                            result: Ok(status.clone()),
+                        })
+                    }
+                    effect => effect.run(),
+                };
+                if let Some(event) = event {
+                    ws.handle_event(event);
+                }
+            }
+        }
+    }
+
+    const CELL: f32 = 10.0;
+
+    /// `name` のファイルだけを持つツリーを右端まで送り、末尾の印が右の余白の手前にあることを
+    /// 確かめる。`label_columns` は、名前と印を合わせた表示列数。
+    fn assert_the_mark_is_shown_at_the_right_end(name: &str, label_columns: usize) {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("gledit-tree-width-{}-{unique}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(name), "").unwrap();
+        let status = GitStatus {
+            contains_workspace_root: true,
+            ..parse_git_status(
+                dir.canonicalize().unwrap(),
+                format!("? {name}\0").as_bytes(),
+            )
+        };
+        let mut ws = Workspace::new_in_directory(&dir);
+        ws.load_startup_git_status();
+        ws.handle_key(KeyEvent::char(' '));
+        ws.handle_key(KeyEvent::char('e'));
+        settle(&mut ws, &status);
+        ws.set_file_tree_viewport(10, CELL);
+
+        ws.scroll_file_tree_by(0, f32::MAX);
+
+        let tree = ws.file_tree().unwrap();
+        assert_eq!(tree.rows[0].label(), format!("{name} ?"));
+        let columns = FILE_TREE_MARKER_COLUMNS + label_columns;
+        let row_end =
+            FILE_TREE_PADDING + FILE_TREE_ICON_SIZE + FILE_TREE_ICON_GAP + columns as f32 * CELL;
+        assert_eq!(row_end - tree.scroll_left, tree.width - FILE_TREE_PADDING);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn scrolling_to_the_right_end_shows_the_git_mark_after_the_icon() {
+        let name = "a-long-file-name-that-does-not-fit-in-the-sidebar.rs";
+
+        assert_the_mark_is_shown_at_the_right_end(name, name.len() + " ?".len());
+    }
+
+    #[test]
+    fn a_tab_in_a_name_is_measured_up_to_the_next_tab_stop() {
+        let rest = "a-long-file-name-that-does-not-fit-in-the-sidebar.rs";
+
+        // 先頭の `a` の後のタブは、次のタブ位置の4列目まで進む。
+        assert_the_mark_is_shown_at_the_right_end(
+            &format!("a\t{rest}"),
+            4 + rest.len() + " ?".len(),
+        );
+    }
 }

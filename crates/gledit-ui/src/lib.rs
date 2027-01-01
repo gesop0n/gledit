@@ -5,13 +5,16 @@ mod canvas;
 mod command_env;
 mod command_queue;
 mod config_file;
+mod contrast;
 #[cfg(feature = "e2e")]
 pub mod e2e;
 mod formatter;
 mod git;
 mod git_view;
+mod icons;
 mod layout;
 mod lsp;
+mod motion;
 mod open_dialog;
 mod open_request;
 mod pane_layout;
@@ -53,7 +56,7 @@ use crate::lsp::LspHost;
 use crate::open_request::OpenRequest;
 use crate::pane_layout::{below_tab_bar, pane_frames};
 use crate::theme::Theme;
-use crate::tree_view::FileTreeElement;
+use crate::tree_view::{FileTreeElement, Sidebar};
 
 // OS-level application shortcuts only (ADR-0006). All Vim grammar lives in `gledit-core`.
 actions!(
@@ -96,6 +99,7 @@ struct GleditAppView {
     workspace: Workspace,
     layout: EditorLayout,
     git_layout: GitViewLayout,
+    sidebar: Sidebar,
     theme: Theme,
     /// `theme` と `layout` に反映した設定の番号。
     applied_config_revision: u64,
@@ -123,8 +127,11 @@ impl GleditAppView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        cx.set_reduce_motion(motion::reduces_motion());
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                // システム設定は、ほかのアプリへ移っている間に変わる。
+                cx.set_reduce_motion(motion::reduces_motion());
                 this.sync_clipboard(cx);
                 this.workspace.check_external_changes();
                 this.dispatch_effects(window, cx);
@@ -160,6 +167,7 @@ impl GleditAppView {
             workspace,
             layout: EditorLayout::default(),
             git_layout: GitViewLayout::default(),
+            sidebar: Sidebar::default(),
             theme: Theme::new(&ThemeConfig::default()),
             applied_config_revision: 0,
             tasks: HashMap::new(),
@@ -880,10 +888,22 @@ impl Render for GleditAppView {
             EditorCanvasElement { view: cx.entity() }.into_any_element()
         };
 
-        let sidebar = tree_width.map(|width| FileTreeElement {
-            view: cx.entity(),
-            width,
-        });
+        // Gitビューは全画面で表示するためサイドバーを隠し、見えない間のモーションは直ちに
+        // 終えて、再描画を要求し続けないようにする。
+        let now = cx.background_executor().now();
+        let instant = git_view_open || cx.reduce_motion();
+        let shown_width = self
+            .sidebar
+            .advance(tree_width, now, instant, window.viewport_size());
+        if self.sidebar.is_moving() {
+            window.request_animation_frame();
+        }
+        let sidebar = shown_width
+            .filter(|_| !git_view_open)
+            .map(|width| FileTreeElement {
+                view: cx.entity(),
+                width,
+            });
         let picker = self.picker_overlay(window, cx.entity());
 
         div()
@@ -1407,7 +1427,9 @@ pub fn run() {
 
     // Each process has one window (ADR-0007), so closing it ends the process. macOS keeps an app
     // running without windows unless it is told otherwise.
-    let app = application().with_quit_mode(QuitMode::LastWindowClosed);
+    let app = application()
+        .with_assets(icons::Assets)
+        .with_quit_mode(QuitMode::LastWindowClosed);
     let (url_sender, urls) = async_channel::unbounded();
     app.on_open_urls(move |opened| {
         // 受信側がなくなるのは終了するときだけのため、エラーは無視する。

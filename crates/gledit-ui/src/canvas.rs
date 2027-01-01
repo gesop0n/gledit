@@ -205,10 +205,12 @@ impl Element for EditorCanvasElement {
         // 分割やウィンドウの大きさの変更の直後も、このフレームからカーソルを表示範囲に入れる。
         self.view.update(cx, |view, _| {
             // 大きさが変わると指す位置との関係が変わるため、ポップアップを閉じる（ADR-0032）。
-            if view
-                .layout
-                .editor_area
-                .is_some_and(|area| area.size != bounds.size)
+            // サイドバーの開閉のモーション（ADR-0040）で本文の幅が変わるだけの場合は閉じない。
+            if !view.sidebar.moves_editor()
+                && view
+                    .layout
+                    .editor_area
+                    .is_some_and(|area| area.size != bounds.size)
             {
                 view.workspace.dismiss_popup();
             }

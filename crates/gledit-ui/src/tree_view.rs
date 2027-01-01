@@ -1,40 +1,111 @@
-//! 左サイドバーのファイルツリーの描画（ADR-0026）。
+//! 左サイドバーのファイルツリーの描画（ADR-0026、ADR-0042）と、開閉のモーション（ADR-0040）。
+
+use std::rc::Rc;
+use std::time::Instant;
 
 use gledit_core::{
-    DisplayLine, FILE_TREE_INDENT, FILE_TREE_MARKER_COLUMNS, FILE_TREE_PADDING, FileTreeGitStatus,
-    FileTreeRow, FileTreeRowKind, FileTreeView, ThemeColor, fit_path,
+    DisplayLine, FILE_TREE_ICON_GAP, FILE_TREE_ICON_SIZE, FILE_TREE_INDENT,
+    FILE_TREE_MARKER_COLUMNS, FILE_TREE_PADDING, FILE_TREE_TAB_WIDTH, FileTreeGitStatus,
+    FileTreeRow, FileTreeRowKind, FileTreeView, ThemeColor, ThemeConfig, fit_path,
 };
 use gpui::{
     App, Bounds, ContentMask, Element, ElementId, Entity, GlobalElementId, Hsla, LayoutId,
-    PaintQuad, Pixels, Point, ShapedLine, Style, Window, fill, point, px, size,
+    PaintQuad, Pixels, Point, ShapedLine, Size, Style, Window, fill, point, px, size,
 };
 
 use crate::GleditAppView;
 use crate::canvas::{LinePainter, paint_text};
-use crate::git_view::{header_height, printable};
+use crate::contrast::{ROW_SURFACES, status_text};
+use crate::git_view::{HEADER_HEIGHT_PX, accent_color, printable, shape_chrome};
+use crate::icons::{IconPack, PlacedIcon};
 use crate::layout::EditorLayout;
-use crate::theme::Theme;
+use crate::motion::Reveal;
+use crate::theme::{Theme, tokens};
 
-const DIVIDER_WIDTH_PX: f32 = 1.0;
+/// サイドバーの、フレームをまたいで持つ描画の状態。
+#[derive(Default)]
+pub struct Sidebar {
+    reveal: Reveal,
+    /// 直近に描画した、開いている間の幅と内容。閉じるモーションの間は、これを描く。
+    last: Option<(f32, Rc<TreePrepaint>)>,
+    /// 直近のフレームの、ウィンドウの大きさ。
+    window_size: Option<Size<Pixels>>,
+    /// このフレームの本文の幅の変化が、開閉のモーションだけによる。
+    moves_editor: bool,
+}
+
+impl Sidebar {
+    /// このフレームでサイドバーを表示する幅。表示しない場合は `None`。`open_width` は開いて
+    /// いる場合の幅で、閉じていれば `None`。`instant` なら、モーションなしで開閉する。
+    /// `window_size` はウィンドウの大きさ。
+    pub fn advance(
+        &mut self,
+        open_width: Option<f32>,
+        now: Instant,
+        instant: bool,
+        window_size: Size<Pixels>,
+    ) -> Option<f32> {
+        let was_moving = self.reveal.is_moving();
+        let amount = self.reveal.advance(open_width.is_some(), now, instant);
+        let resized = self
+            .window_size
+            .replace(window_size)
+            .is_some_and(|last| last != window_size);
+        // 動き終えるフレームも、前のフレームから幅が変わる。
+        self.moves_editor = !resized && (was_moving || self.reveal.is_moving());
+        if let Some(width) = open_width {
+            return Some(scaled(width, amount));
+        }
+        if amount <= 0.0 {
+            self.last = None;
+        }
+        self.last.as_ref().map(|(width, _)| scaled(*width, amount))
+    }
+
+    /// 次のフレームも幅が変わる。
+    pub fn is_moving(&self) -> bool {
+        self.reveal.is_moving()
+    }
+
+    /// このフレームで本文の大きさが変わる原因は、開閉のモーションだけである。
+    pub fn moves_editor(&self) -> bool {
+        self.moves_editor
+    }
+}
+
+/// `width` のうち、開いている度合い `amount` の分。本文の文字がにじまないように、途中は整数の
+/// ピクセルにする。
+fn scaled(width: f32, amount: f32) -> f32 {
+    if amount >= 1.0 {
+        width
+    } else {
+        (width * amount).round()
+    }
+}
 
 pub struct FileTreeElement {
     pub view: Entity<GleditAppView>,
+    /// このフレームで表示する幅。開閉のモーション中は、内容の幅より狭い。
     pub width: f32,
 }
 
 /// 1フレーム分の描画内容。
 #[derive(Default)]
 pub struct TreePrepaint {
+    /// 背景、見出し帯、選択行。
     quads: Vec<PaintQuad>,
+    /// 見出しの文字。位置は帯の上端を指す。
     header: Vec<(Point<Pixels>, ShapedLine)>,
     /// 一覧の領域。横スクロールした名前がサイドバーの外に出ないように切り抜く。
     list_area: Bounds<Pixels>,
+    guides: Vec<PaintQuad>,
+    icons: Vec<PlacedIcon>,
     rows: Vec<(Point<Pixels>, ShapedLine)>,
 }
 
 impl Element for FileTreeElement {
     type RequestLayoutState = ();
-    type PrepaintState = TreePrepaint;
+    type PrepaintState = Option<Rc<TreePrepaint>>;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -67,26 +138,39 @@ impl Element for FileTreeElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        let layout = &self.view.read(cx).layout;
-        let list_height = (f32::from(bounds.size.height) - header_height(layout)).max(0.0);
-        let capacity = layout.visible_line_capacity(px(list_height));
+        let view = self.view.read(cx);
+        let Some(width) = view.workspace.file_tree().map(|tree| tree.width) else {
+            // 閉じるモーションの間は、開いていたときの内容を描く。
+            return view
+                .sidebar
+                .last
+                .as_ref()
+                .map(|(_, content)| content.clone());
+        };
+        let list_height = (f32::from(bounds.size.height) - HEADER_HEIGHT_PX).max(0.0);
+        let capacity = view.layout.visible_line_capacity(px(list_height));
         self.view.update(cx, |view, _| {
             view.workspace
                 .set_file_tree_viewport(capacity, view.layout.cell_width);
         });
 
         let view = self.view.read(cx);
-        let Some(tree) = view.workspace.file_tree() else {
-            return TreePrepaint::default();
-        };
+        let tree = view.workspace.file_tree()?;
         let mut painter = Painter {
             layout: &view.layout,
             theme: &view.theme,
+            config: &view.workspace.config().theme,
             window,
             prepaint: TreePrepaint::default(),
         };
-        painter.paint_tree(bounds, &tree, capacity);
-        painter.prepaint
+        // 開閉の途中でも内容は開き切った幅で配置し、表示する幅で切り抜く。
+        let full = Bounds::new(bounds.origin, size(px(width), bounds.size.height));
+        painter.paint_tree(full, &tree, capacity);
+        let content = Rc::new(painter.prepaint);
+        self.view.update(cx, |view, _| {
+            view.sidebar.last = Some((width, content.clone()));
+        });
+        Some(content)
     }
 
     fn paint(
@@ -99,24 +183,49 @@ impl Element for FileTreeElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let line_height = self.view.read(cx).layout.line_height();
-        for quad in prepaint.quads.drain(..) {
-            window.paint_quad(quad);
-        }
-        for (origin, glyphs) in &prepaint.header {
-            paint_text(glyphs, *origin, line_height, window, cx);
-        }
-        let mask = ContentMask {
-            bounds: prepaint.list_area,
+        let Some(content) = prepaint.take() else {
+            return;
         };
-        window.with_content_mask(Some(mask), |window| {
-            for (origin, glyphs) in &prepaint.rows {
-                paint_text(glyphs, *origin, line_height, window, cx);
+        let view = self.view.read(cx);
+        let line_height = view.layout.line_height();
+        let divider_color = view.theme.color(ThemeColor::PanelBorder);
+        let open = view.workspace.file_tree().is_some();
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for quad in &content.quads {
+                window.paint_quad(quad.clone());
             }
+            for (origin, glyphs) in &content.header {
+                paint_text(glyphs, *origin, px(HEADER_HEIGHT_PX), window, cx);
+            }
+            let mask = ContentMask {
+                bounds: content.list_area,
+            };
+            window.with_content_mask(Some(mask), |window| {
+                for quad in &content.guides {
+                    window.paint_quad(quad.clone());
+                }
+                for icon in &content.icons {
+                    icon.paint(window, cx);
+                }
+                for (origin, glyphs) in &content.rows {
+                    paint_text(glyphs, *origin, line_height, window, cx);
+                }
+            });
+            // 区切り線は、内容の幅ではなく、表示している右端に引く。
+            let hairline = px(tokens::HAIRLINE_PX);
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(bounds.right() - hairline, bounds.top()),
+                    size(hairline, bounds.size.height),
+                ),
+                divider_color,
+            ));
         });
-        self.view.update(cx, |view, _| {
-            view.layout.file_tree_bounds = Some(bounds);
-        });
+        if open {
+            self.view.update(cx, |view, _| {
+                view.layout.file_tree_bounds = Some(bounds);
+            });
+        }
     }
 }
 
@@ -159,6 +268,7 @@ fn git_color(status: FileTreeGitStatus) -> ThemeColor {
 struct Painter<'a> {
     layout: &'a EditorLayout,
     theme: &'a Theme,
+    config: &'a ThemeConfig,
     window: &'a mut Window,
     prepaint: TreePrepaint,
 }
@@ -166,51 +276,21 @@ struct Painter<'a> {
 impl Painter<'_> {
     fn paint_tree(&mut self, bounds: Bounds<Pixels>, tree: &FileTreeView, capacity: usize) {
         let line_height = self.layout.line_height();
-        let header = px(header_height(self.layout));
-        let right = bounds.right() - px(DIVIDER_WIDTH_PX);
-        self.fill(bounds, ThemeColor::PanelBackground);
-        self.fill(
-            Bounds::new(
-                point(right, bounds.top()),
-                size(px(DIVIDER_WIDTH_PX), bounds.size.height),
-            ),
-            ThemeColor::PanelBorder,
-        );
-
+        let header = px(HEADER_HEIGHT_PX);
+        let right = bounds.right() - px(tokens::HAIRLINE_PX);
         let width = (right - bounds.left()).max(px(0.));
-        self.fill(
-            Bounds::new(bounds.origin, size(width, header)),
-            if tree.focused {
-                ThemeColor::SelectedRow
-            } else {
-                ThemeColor::StatusBackground
-            },
-        );
-        let title_left = bounds.left() + px(FILE_TREE_PADDING);
-        let title_right = right - px(FILE_TREE_PADDING);
-        let columns = self.columns_in(title_right - title_left);
-        let color = self.text_color(if tree.focused {
-            ThemeColor::Text
-        } else {
-            ThemeColor::GutterForeground
-        });
-        let title_origin = point(title_left, bounds.top() + (header - line_height) / 2.0);
-        let title = self.shape(
-            &fit_path(&tree.header, columns),
-            title_origin,
-            title_right,
-            color,
-        );
-        self.prepaint.header = title;
+        self.fill(bounds, ThemeColor::PanelBackground);
+        self.header(bounds.origin, width, tree);
 
         let list_top = (bounds.top() + header).min(bounds.bottom());
         self.prepaint.list_area = Bounds::from_corners(
             point(bounds.left(), list_top),
             point(right, bounds.bottom()),
         );
+        let text_left = bounds.left() + px(FILE_TREE_PADDING);
         if tree.rows.is_empty() && tree.loading {
             let color = self.text_color(ThemeColor::GutterForeground);
-            let origin = point(title_left, list_top);
+            let origin = point(text_left, list_top);
             let glyphs = self.shape("Loading…", origin, right, color);
             self.prepaint.rows.extend(glyphs);
         }
@@ -228,18 +308,68 @@ impl Painter<'_> {
             }
             if tree.selected == Some(index) {
                 let height = line_height.min(bounds.bottom() - y);
-                self.fill(
-                    Bounds::new(point(bounds.left(), y), size(width, height)),
-                    if tree.focused {
-                        ThemeColor::SelectedRow
-                    } else {
-                        ThemeColor::InactiveSelectedRow
-                    },
-                );
+                let background = if tree.focused {
+                    ThemeColor::SelectedRow
+                } else {
+                    ThemeColor::InactiveSelectedRow
+                };
+                let accent = accent_color(tree.focused, self.window);
+                let origin = point(bounds.left(), y);
+                self.fill(Bounds::new(origin, size(width, height)), background);
+                let bar = size(px(tokens::ACCENT_WIDTH_PX), height);
+                self.fill(Bounds::new(origin, bar), accent);
             }
-            let x = bounds.left() + px(FILE_TREE_PADDING + row.depth as f32 * FILE_TREE_INDENT)
-                - px(tree.scroll_left);
-            self.row(row, point(x, y), right);
+            let origin = point(text_left - px(tree.scroll_left), y);
+            self.indent_guides(row.depth, origin);
+            let indent = px(row.depth as f32 * FILE_TREE_INDENT);
+            self.row(row, point(origin.x + indent, y), right);
+        }
+    }
+
+    /// 見出し帯。一覧の起点の名前と、下端の線を置く。フォーカスの有無は、上端の線の色で示す。
+    fn header(&mut self, origin: Point<Pixels>, width: Pixels, tree: &FileTreeView) {
+        let height = px(HEADER_HEIGHT_PX);
+        let hairline = px(tokens::HAIRLINE_PX);
+        self.fill(
+            Bounds::new(origin, size(width, height)),
+            ThemeColor::TabInactiveBackground,
+        );
+        self.fill(
+            Bounds::new(
+                point(origin.x, origin.y + height - hairline),
+                size(width, hairline),
+            ),
+            ThemeColor::PanelBorder,
+        );
+        self.fill(
+            Bounds::new(origin, size(width, px(tokens::ACCENT_WIDTH_PX))),
+            accent_color(tree.focused, self.window),
+        );
+        let color = self.text_color(ThemeColor::Text);
+        let available = width - px(FILE_TREE_PADDING * 2.0);
+        let window = &*self.window;
+        let title = fit_framed("", &printable(&tree.header), "", |text| {
+            shape_chrome(window, text, color).width <= available
+        });
+        let glyphs = shape_chrome(window, &title, color);
+        let left = origin.x + px(FILE_TREE_PADDING);
+        self.prepaint.header.push((point(left, origin.y), glyphs));
+    }
+
+    /// `depth` 段目の行の、祖先の階層を示す縦線。祖先の展開の記号の下にそろえる。
+    fn indent_guides(&mut self, depth: usize, origin: Point<Pixels>) {
+        let line_height = self.layout.line_height();
+        for level in 0..depth {
+            let x = origin.x
+                + px(level as f32 * FILE_TREE_INDENT)
+                + px((self.layout.cell_width / 2.0).floor());
+            let line = Bounds::new(
+                point(x.floor(), origin.y),
+                size(px(tokens::HAIRLINE_PX), line_height),
+            );
+            self.prepaint
+                .guides
+                .push(fill(line, self.theme.color(ThemeColor::IndentGuide)));
         }
     }
 
@@ -252,11 +382,35 @@ impl Painter<'_> {
         let muted = self.text_color(ThemeColor::GutterForeground);
         let glyphs = self.shape(marker, origin, right, muted);
         self.prepaint.rows.extend(glyphs);
-        let name_origin = point(
+
+        let icon_origin = point(
             origin.x + self.layout.column_x(FILE_TREE_MARKER_COLUMNS),
             origin.y,
         );
-        let color = self.text_color(row.git.map_or(ThemeColor::Text, git_color));
+        let icon = IconPack::default().icon(&row.name, row.kind);
+        let line_height = self.layout.line_height();
+        self.prepaint
+            .icons
+            .push(PlacedIcon::new(icon, icon_origin, line_height, self.theme));
+
+        let name_origin = point(
+            icon_origin.x + px(FILE_TREE_ICON_SIZE + FILE_TREE_ICON_GAP),
+            origin.y,
+        );
+        let color = row.git.map_or_else(
+            || self.text_color(ThemeColor::Text),
+            |status| {
+                let key = git_color(status);
+                let color = self.theme.color(key);
+                Hsla::from(status_text(
+                    self.theme,
+                    self.config,
+                    key,
+                    color,
+                    ROW_SURFACES,
+                ))
+            },
+        );
         let glyphs = self.shape(&row.label(), name_origin, right, color);
         self.prepaint.rows.extend(glyphs);
     }
@@ -271,11 +425,6 @@ impl Painter<'_> {
         Hsla::from(self.theme.color(color))
     }
 
-    /// `width` に収まる表示列数。
-    fn columns_in(&self, width: Pixels) -> usize {
-        (f32::from(width).max(0.0) / self.layout.cell_width).floor() as usize
-    }
-
     /// `origin` から `right` までに一部でも見える分の文字を配置する。
     fn shape(
         &mut self,
@@ -286,7 +435,7 @@ impl Painter<'_> {
     ) -> Vec<(Point<Pixels>, ShapedLine)> {
         let width = f32::from(right - origin.x).max(0.0);
         let columns = (width / self.layout.cell_width).ceil() as usize;
-        let display = DisplayLine::expand(&printable(text), 4);
+        let display = DisplayLine::expand(&printable(text), FILE_TREE_TAB_WIDTH);
         let mut glyphs = Vec::new();
         LinePainter {
             layout: self.layout,
