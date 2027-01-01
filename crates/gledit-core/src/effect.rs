@@ -5,7 +5,6 @@
 //! どのExecutorで実行するかは呼び出し側が決める。子プロセスも起動しないため、クリップボード、
 //! 外部フォーマッタ、`git`、言語サーバーは呼び出し側が実行する。
 
-use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -22,12 +21,11 @@ use crate::file_operation::{self, FileOperation, FileOperationResult, OpenPath};
 use crate::file_walk::{DirectoryListing, FileListing, list_files, read_directory};
 use crate::formatter::FormatterSpec;
 use crate::fuzzy::{Candidates, FuzzyMatcher};
-use crate::git::{FileDiff, GitDiffKind, GitStatus};
+use crate::git::{DocumentDiff, FileDiff, GitDiffKind, GitStatus};
 use crate::grep::{GrepOverlay, GrepResult, grep_project};
 use crate::language::{LanguageDefinition, LanguageId};
 use crate::lsp::{LspCommand, LspEvent};
 use crate::position::ByteOffset;
-use crate::render::DiffLineKind;
 use crate::search::{SearchMatches, SearchQuery, find_matches};
 use crate::substitute::{SubstituteMatchResult, SubstituteSpec, find_substitute_matches};
 use crate::syntax;
@@ -361,8 +359,8 @@ pub enum WorkspaceEvent {
         document: DocumentId,
         /// 差分を取得したファイル。
         path: PathBuf,
-        /// 変更した行（0始まり）の印。リポジトリの外では空。
-        result: Result<BTreeMap<usize, DiffLineKind>, String>,
+        /// 保存済みの内容と `HEAD` の差分。リポジトリの外では空。
+        result: Result<DocumentDiff, String>,
     },
     FileLoaded {
         request: RequestId,

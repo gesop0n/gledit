@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::{
-    DIFF_LINE_LIMIT, DiffRow, DiffRowKind, FileDiff, GitBranch, GitStatus, GitStatusEntry,
-    hunk_marks, new_file_diff, new_file_marks, parse_git_status, parse_unified_diff,
+    DIFF_LINE_LIMIT, DiffRow, DiffRowKind, DocumentDiff, DocumentHunk, FileDiff, GitBranch,
+    GitStatus, GitStatusEntry, HunkKind, HunkTarget, new_file_diff, new_file_document_diff,
+    parse_document_diff, parse_git_status, parse_unified_diff,
 };
 use crate::render::DiffLineKind::{self, Added, DeletedBelow, Modified};
 
@@ -52,7 +53,7 @@ fn summary(rows: &[DiffRow]) -> Vec<RowSummary<'_>> {
 }
 
 fn marks(diff: &str) -> BTreeMap<usize, DiffLineKind> {
-    hunk_marks(diff.as_bytes(), DIFF_LINE_LIMIT)
+    parse_document_diff(diff.as_bytes(), DIFF_LINE_LIMIT).marks()
 }
 
 /// `records` をNULで区切った、`git status --porcelain=v2 --branch -z` の出力を解釈する。
@@ -240,25 +241,203 @@ fn hunk_headers_tell_modified_added_and_deleted_lines_apart() {
     );
 }
 
+/// `(旧範囲, 新範囲, 種類, 対象, 削除した行)`。
+type HunkSummary<'a> = (
+    (usize, usize),
+    (usize, usize),
+    HunkKind,
+    HunkTarget,
+    Vec<&'a str>,
+);
+
+fn hunk_summary(hunk: &DocumentHunk) -> HunkSummary<'_> {
+    (
+        (hunk.old_start, hunk.old_len),
+        (hunk.new_start, hunk.new_len),
+        hunk.kind,
+        hunk.target,
+        hunk.removed_lines.iter().map(String::as_str).collect(),
+    )
+}
+
 #[test]
-fn marks_over_the_limit_are_omitted_as_a_whole() {
-    let diff = b"@@ -1 +1 @@\n-a\n+A\n@@ -3,0 +4,3 @@\n+b\n+c\n+d\n";
-    assert_eq!(hunk_marks(diff, 4).len(), 4);
-    assert_eq!(hunk_marks(diff, 3), BTreeMap::new());
-    // 行数が非常に大きい見出しは、印を作らずに省略する。
-    let huge = format!("@@ -0,0 +1,{} @@\n", usize::MAX);
-    assert_eq!(
-        hunk_marks(huge.as_bytes(), DIFF_LINE_LIMIT),
-        BTreeMap::new()
-    );
+fn document_hunks_keep_both_ranges_and_the_removed_lines() {
+    use HunkTarget::{Anchor, Lines};
+
+    let diff = "diff --git a/a.txt b/a.txt
+index 83db48f..f735c4a 100644
+--- a/a.txt
++++ b/a.txt
+@@ -1 +0,0 @@
+--- first\r
+@@ -4,0 +4,2 @@ fn section()
++++ added
++second
+@@ -7,2 +8 @@
+-古い行
+-
++新しい行
+@@ -12 +12 @@
+-last
+\\ No newline at end of file
++last line
+\\ No newline at end of file
+";
+
+    let parsed = parse_document_diff(diff.as_bytes(), DIFF_LINE_LIMIT);
 
     assert_eq!(
-        new_file_marks(b"a\nb\nc", 3),
+        parsed.hunks().iter().map(hunk_summary).collect::<Vec<_>>(),
+        [
+            // 内容が `-- ` や `++ ` で始まる行は、ファイル見出しではなく本文になる。
+            (
+                (1, 1),
+                (0, 0),
+                HunkKind::Deleted,
+                Anchor { anchor_line: 0 },
+                vec!["-- first"],
+            ),
+            (
+                (4, 0),
+                (4, 2),
+                HunkKind::Added,
+                Lines { start: 3, count: 2 },
+                vec![],
+            ),
+            (
+                (7, 2),
+                (8, 1),
+                HunkKind::Modified,
+                Lines { start: 7, count: 1 },
+                vec!["古い行", ""],
+            ),
+            (
+                (12, 1),
+                (12, 1),
+                HunkKind::Modified,
+                Lines {
+                    start: 11,
+                    count: 1,
+                },
+                vec!["last"],
+            ),
+        ]
+    );
+    assert_eq!(
+        parsed.marks(),
+        BTreeMap::from([
+            (0, DeletedBelow),
+            (3, Added),
+            (4, Added),
+            (7, Modified),
+            (11, Modified),
+        ])
+    );
+}
+
+#[test]
+fn the_deleted_source_of_an_undetected_rename_has_no_hunks() {
+    let diff = "diff --git a/new.txt b/new.txt
+new file mode 100644
+--- /dev/null
++++ b/new.txt
+@@ -0,0 +1 @@
++new
+diff --git a/old.txt b/old.txt
+deleted file mode 100644
+--- a/old.txt
++++ /dev/null
+@@ -1,2 +0,0 @@
+-a
+-b
+";
+
+    let parsed = parse_document_diff(diff.as_bytes(), DIFF_LINE_LIMIT);
+
+    assert_eq!(
+        parsed.hunks().iter().map(hunk_summary).collect::<Vec<_>>(),
+        [(
+            (0, 0),
+            (1, 1),
+            HunkKind::Added,
+            HunkTarget::Lines { start: 0, count: 1 },
+            vec![],
+        )]
+    );
+}
+
+#[test]
+fn document_diffs_over_the_limit_are_omitted_as_a_whole() {
+    let diff = b"@@ -1 +1 @@\n-a\n+A\n@@ -3,0 +4,3 @@\n+b\n+c\n+d\n";
+    assert_eq!(parse_document_diff(diff, 4).hunks().len(), 2);
+    assert_eq!(parse_document_diff(diff, 3), DocumentDiff::Omitted);
+    // 削除した行も、対象の行と別に数える。
+    let removed = b"@@ -1,3 +0,0 @@\n-a\n-b\n-c\n";
+    assert_eq!(parse_document_diff(removed, 3).hunks().len(), 1);
+    assert_eq!(parse_document_diff(removed, 2), DocumentDiff::Omitted);
+    // 行数が非常に大きい見出しは、本文を読まずに省略する。
+    let huge = format!("@@ -0,0 +1,{} @@\n", usize::MAX);
+    assert_eq!(
+        parse_document_diff(huge.as_bytes(), DIFF_LINE_LIMIT),
+        DocumentDiff::Omitted
+    );
+}
+
+#[test]
+fn a_document_diff_that_ends_inside_a_hunk_is_omitted_as_a_whole() {
+    for diff in [
+        "@@ -1,2 +0,0 @@\n-a\n",
+        "@@ -1,2 +0,0 @@\n-a",
+        "@@ -1 +1,2 @@\n-a\n+b\n",
+        "@@ -1 +1 @@\n-a\n+A\n@@ -3 +3 @@\n",
+        "@@ -1 +1 @@\n-a\n+A\n@@ -3",
+    ] {
+        let parsed = parse_document_diff(diff.as_bytes(), DIFF_LINE_LIMIT);
+        assert_eq!(parsed, DocumentDiff::Omitted, "{diff:?}");
+    }
+}
+
+#[test]
+fn a_binary_document_diff_is_omitted_unless_it_is_the_deleted_source_of_a_rename() {
+    let changed = b"diff --git a/a b/a\nindex 1..2 100644\nBinary files a/a and b/a differ\n";
+    assert_eq!(
+        parse_document_diff(changed, DIFF_LINE_LIMIT),
+        DocumentDiff::Omitted
+    );
+    let source = b"diff --git a/b b/b\ndeleted file mode 100644\n\
+        Binary files a/b and /dev/null differ\n";
+    assert_eq!(
+        parse_document_diff(source, DIFF_LINE_LIMIT),
+        DocumentDiff::default()
+    );
+}
+
+#[test]
+fn a_new_file_is_one_added_hunk() {
+    let diff = new_file_document_diff(b"a\nb\nc", 3);
+
+    assert_eq!(
+        diff.hunks().iter().map(hunk_summary).collect::<Vec<_>>(),
+        [(
+            (0, 0),
+            (1, 3),
+            HunkKind::Added,
+            HunkTarget::Lines { start: 0, count: 3 },
+            vec![],
+        )]
+    );
+    assert_eq!(
+        diff.marks(),
         BTreeMap::from([(0, Added), (1, Added), (2, Added)])
     );
-    assert_eq!(new_file_marks(b"a\nb\nc", 2), BTreeMap::new());
-    assert_eq!(new_file_marks(b"a\0b\n", 3), BTreeMap::new());
-    assert_eq!(new_file_marks(b"", 3), BTreeMap::new());
+    assert_eq!(new_file_document_diff(b"", 3), DocumentDiff::default());
+    for (content, max_lines) in [(&b"a\nb\nc"[..], 2), (b"a\0b\n", 3)] {
+        assert_eq!(
+            new_file_document_diff(content, max_lines),
+            DocumentDiff::Omitted,
+            "{content:?}"
+        );
+    }
 }
 
 #[test]

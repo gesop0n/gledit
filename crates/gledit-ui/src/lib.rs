@@ -1512,7 +1512,7 @@ fn run_effect(effect: WorkspaceEffect, env: &CommandEnv) -> Option<WorkspaceEven
         } => Some(WorkspaceEvent::DocumentDiffLoaded {
             request,
             document,
-            result: git::load_line_marks(env, &root, &path),
+            result: git::load_document_diff(env, &root, &path),
             path,
         }),
         WorkspaceEffect::LoadConfig { request, path } => Some(WorkspaceEvent::ConfigLoaded {

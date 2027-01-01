@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use gledit_core::{DiffRow, DiffRowKind, GitBranch, KeyEvent, Workspace};
+use gledit_core::{DiffLineKind, DiffRow, DiffRowKind, GitBranch, KeyEvent, Workspace};
 
 use super::*;
 
@@ -216,10 +217,15 @@ fn the_marks_of_a_saved_file_are_computed_against_head() {
     let untracked = dir.write("untracked.txt", "x\ny\n");
     let ignored = dir.write("ignored.txt", "x\n");
 
-    let marks = |path: &Path| {
-        load_line_marks(&CommandEnv::inherit(), path.parent().unwrap(), path)
-            .unwrap()
-            .into_iter()
+    let diff = |path: &Path| {
+        load_document_diff(&CommandEnv::inherit(), path.parent().unwrap(), path).unwrap()
+    };
+    let marks = |path: &Path| diff(path).marks().into_iter().collect::<Vec<_>>();
+    let removed = |path: &Path| {
+        diff(path)
+            .hunks()
+            .iter()
+            .map(|hunk| hunk.removed_lines.clone())
             .collect::<Vec<_>>()
     };
 
@@ -230,6 +236,9 @@ fn the_marks_of_a_saved_file_are_computed_against_head() {
     assert_eq!(marks(&renamed), [(2, Modified)]);
     assert_eq!(marks(&untracked), [(0, Added), (1, Added)]);
     assert_eq!(marks(&unchanged), []);
+    assert_eq!(removed(&edited), [vec!["1"], vec!["5"], vec![]]);
+    assert_eq!(removed(&renamed), [vec!["2"]]);
+    assert_eq!(removed(&untracked), [Vec::<String>::new()]);
     assert_eq!(marks(&ignored), []);
 }
 
@@ -251,7 +260,9 @@ fn a_repository_without_commits_is_compared_with_an_empty_tree() {
     // 作業ツリーにないファイルは、インデックスの内容を表示する。
     assert_eq!(lines(&diff("gone.txt"), DiffRowKind::Added), ["g"]);
     assert_eq!(
-        load_line_marks(&CommandEnv::inherit(), &dir.0, &staged).unwrap(),
+        load_document_diff(&CommandEnv::inherit(), &dir.0, &staged)
+            .unwrap()
+            .marks(),
         BTreeMap::from([(0, DiffLineKind::Added)])
     );
 }
@@ -269,8 +280,8 @@ fn outside_a_repository_or_without_git_a_message_is_returned() {
         Err(format!("Not a git repository: {}", outside.0.display()))
     );
     assert_eq!(
-        load_line_marks(&CommandEnv::inherit(), &outside.0, &file),
-        Ok(BTreeMap::new())
+        load_document_diff(&CommandEnv::inherit(), &outside.0, &file),
+        Ok(DocumentDiff::default())
     );
     // 検索ルートがリポジトリの外でも、開いている文書のディレクトリから見つける。
     let status = load_status(&CommandEnv::inherit(), &outside.0, Some(&repository.0)).unwrap();
@@ -329,7 +340,7 @@ fn a_copy_is_compared_without_the_changes_of_its_source() {
 }
 
 #[test]
-fn a_diff_that_is_cut_off_or_too_long_has_no_marks() {
+fn a_diff_that_is_cut_off_or_too_long_is_omitted() {
     let Some(dir) = repository() else {
         return;
     };
@@ -348,24 +359,23 @@ fn a_diff_that_is_cut_off_or_too_long_has_no_marks() {
         limit: 1024,
     };
 
-    assert_eq!(
-        load_line_marks(&CommandEnv::inherit(), &dir.0, &changed)
+    let marked_lines = |path: &Path| {
+        load_document_diff(&CommandEnv::inherit(), &dir.0, path)
             .unwrap()
-            .len(),
-        1_000
-    );
-    assert_eq!(limited.line_marks(&dir.0, &changed), Ok(BTreeMap::new()));
-    assert_eq!(
-        load_line_marks(&CommandEnv::inherit(), &dir.0, &untracked)
-            .unwrap()
-            .len(),
-        1_000
-    );
-    assert_eq!(limited.line_marks(&dir.0, &untracked), Ok(BTreeMap::new()));
+            .marks()
+            .len()
+    };
+    // 省略は、差分がない場合と区別する。
+    let omitted = Ok(DocumentDiff::Omitted);
+
+    assert_eq!(marked_lines(&changed), 1_000);
+    assert_eq!(limited.document_diff(&dir.0, &changed), omitted);
+    assert_eq!(marked_lines(&untracked), 1_000);
+    assert_eq!(limited.document_diff(&dir.0, &untracked), omitted);
     for path in [long, generated] {
         assert_eq!(
-            load_line_marks(&CommandEnv::inherit(), &dir.0, &path),
-            Ok(BTreeMap::new())
+            load_document_diff(&CommandEnv::inherit(), &dir.0, &path),
+            omitted
         );
     }
 }

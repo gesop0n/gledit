@@ -141,7 +141,7 @@ impl Workspace {
                 *selection = Selection::new(map(selection.anchor), map(selection.head));
             }
         }
-        entry.document.follow_line_marks(&applied);
+        entry.document.follow_line_diff(&applied);
         let after = entry.document.buffer().clone();
         let splices = entry.document.take_splices();
 

@@ -3,16 +3,16 @@
 //!
 //! `git` の実行は、[`WorkspaceEffect`] で呼び出し側に任せる（ADR-0009）。
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::{DiskState, Overlay, PaneFocus, Workspace};
 use crate::DocumentId;
 use crate::display::display_width;
 use crate::effect::{RequestId, WorkspaceEffect};
-use crate::git::{DiffRow, DiffRowKind, FileDiff, GitDiffKind, GitStatus, GitStatusEntry};
+use crate::git::{
+    DiffRow, DiffRowKind, DocumentDiff, FileDiff, GitDiffKind, GitStatus, GitStatusEntry,
+};
 use crate::jump::TargetPosition;
-use crate::render::DiffLineKind;
 use crate::vim::{KeyCode, KeyEvent, VimOutcome};
 
 /// 差分ビューの大きさを呼び出し側が渡す前に使う、表示行数と表示列数。
@@ -268,7 +268,7 @@ impl Workspace {
     }
 
     /// 本文の行差分を取得し直す。ディスクにないファイルでは取得しない。ディスクと食い違う
-    /// 文書の結果は、古い印を消す場合だけ反映する。
+    /// 文書の結果は、古いハンクと印を消す場合だけ反映する。
     pub(super) fn request_document_diff(&mut self, document: DocumentId) {
         let Some(entry) = self.documents.get(&document) else {
             return;
@@ -299,7 +299,7 @@ impl Workspace {
         request: RequestId,
         document: DocumentId,
         path: &Path,
-        result: Result<BTreeMap<usize, DiffLineKind>, String>,
+        result: Result<DocumentDiff, String>,
     ) {
         let Some(entry) = self.documents.get_mut(&document) else {
             return;
@@ -319,12 +319,12 @@ impl Workspace {
             return;
         }
         match entry.disk {
-            // 失敗は編集を妨げないように知らせず、印を消す。
-            DiskState::InSync => entry.document.set_line_diffs(result.unwrap_or_default()),
+            // 失敗は編集を妨げないように知らせず、ハンクと印を消す。
+            DiskState::InSync => entry.document.set_line_diff(result.unwrap_or_default()),
             // ディスクの行は本文の行と対応しないため、ディスクに `HEAD` との差分がない場合に
-            // 古い印を消すだけにする。
-            DiskState::Conflict if result.as_ref().is_ok_and(BTreeMap::is_empty) => {
-                entry.document.set_line_diffs(BTreeMap::new());
+            // 古いハンクと印を消すだけにする。省略した差分は、差分がないとは限らない。
+            DiskState::Conflict if result == Ok(DocumentDiff::default()) => {
+                entry.document.set_line_diff(DocumentDiff::default());
             }
             DiskState::Conflict | DiskState::Deleted => {}
         }

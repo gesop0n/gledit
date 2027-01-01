@@ -60,9 +60,9 @@ pub use file_walk::{DirectoryEntry, DirectoryEntryKind, DirectoryListing, FileLi
 pub use formatter::{FormatterSpec, formatter_input};
 pub use fuzzy::Candidates;
 pub use git::{
-    DIFF_LINE_LIMIT, DiffRow, DiffRowKind, FileDiff, GitBranch, GitDiffKind, GitStatus,
-    GitStatusEntry, hunk_marks, new_file_diff, new_file_marks, parse_git_status,
-    parse_unified_diff,
+    DIFF_LINE_LIMIT, DiffRow, DiffRowKind, DocumentDiff, DocumentHunk, FileDiff, GitBranch,
+    GitDiffKind, GitStatus, GitStatusEntry, HunkKind, HunkTarget, new_file_diff,
+    new_file_document_diff, parse_document_diff, parse_git_status, parse_unified_diff,
 };
 pub use grep::{GREP_HIT_LIMIT, GrepHit, GrepOverlay, GrepResult};
 pub use history::{AppliedEdit, EditHistory, HistoryNodeId, TextEdit};
@@ -141,8 +141,8 @@ pub struct Document {
     saved_node: HistoryNodeId,
     /// 最新の構文木。編集のたびに位置を追従させる（ADR-0015）。
     syntax_tree: Option<tree_sitter::Tree>,
-    /// `HEAD` との行差分の印（ADR-0016）。
-    line_marks: git::LineMarks,
+    /// `HEAD` との行差分（ADR-0016、ADR-0035）。
+    line_diff: git::LineDiff,
     /// 移動履歴が指す行（ADR-0017）。
     anchors: anchor::LineAnchors,
     /// 別のビューの位置へ、まだ反映していない置き換え（ADR-0021）。
@@ -171,7 +171,7 @@ impl Document {
             revision: DocumentRevision::default(),
             saved_node,
             syntax_tree: None,
-            line_marks: git::LineMarks::default(),
+            line_diff: git::LineDiff::default(),
             anchors: anchor::LineAnchors::default(),
             splices: Vec::new(),
             track_splices: false,
@@ -255,7 +255,7 @@ impl Document {
         self.saved_node = self.history.current_node();
         self.revision = self.revision.next();
         self.syntax_tree = None;
-        self.line_marks = git::LineMarks::default();
+        self.line_diff = git::LineDiff::default();
         // 読み込み直した本文では、ビューの位置を行と列で戻す。
         self.splices.clear();
         self.diagnostics = None;
@@ -292,12 +292,18 @@ impl Document {
     /// 本文の行（0始まり）ごとの `HEAD` との差分の印。保存済みの内容に対する差分で、未保存の
     /// 編集では行の追加と削除に合わせて移動する。
     pub fn line_diffs(&self) -> &BTreeMap<usize, DiffLineKind> {
-        self.line_marks.get()
+        self.line_diff.marks()
+    }
+
+    /// `HEAD` との差分のハンク。行の順に並ぶ。[`Self::line_diffs`] と同じく保存済みの内容に対する
+    /// 差分で、対象の行は現在の本文の行に対応する。
+    pub fn hunks(&self) -> &[DocumentHunk] {
+        self.line_diff.hunks()
     }
 
     /// 保存済みの内容に対して取得した行差分を反映する。
-    pub(crate) fn set_line_diffs(&mut self, marks: BTreeMap<usize, DiffLineKind>) {
-        self.line_marks.set(marks, self.saved_node, &self.history);
+    pub(crate) fn set_line_diff(&mut self, diff: DocumentDiff) {
+        self.line_diff.set(diff, self.saved_node, &self.history);
     }
 
     /// 現在の本文の `line` 行目を指し、編集に追従する位置を追加する。
@@ -433,7 +439,7 @@ impl Document {
         selection_after: Selection,
     ) -> AppliedEdit {
         let applied = self.apply_without_marks(edit, selection_before, selection_after);
-        self.follow_line_marks(std::slice::from_ref(&applied));
+        self.follow_line_diff(std::slice::from_ref(&applied));
         applied
     }
 
@@ -448,12 +454,12 @@ impl Document {
             .into_iter()
             .map(|edit| self.apply_without_marks(edit, selection_before, selection_after))
             .collect();
-        self.follow_line_marks(&applied);
+        self.follow_line_diff(&applied);
         applied
     }
 
     /// [`Self::apply_edit`] から、行の差分の印を移す処理を除いたもの。呼び出し側は、適用した
-    /// 編集をまとめて [`Self::follow_line_marks`] に渡す。印は編集ごとに移すより、まとめて移す
+    /// 編集をまとめて [`Self::follow_line_diff`] に渡す。印は編集ごとに移すより、まとめて移す
     /// 方が速い。
     pub(crate) fn apply_without_marks(
         &mut self,
@@ -465,7 +471,7 @@ impl Document {
         if applied.old_text == applied.new_text {
             return applied;
         }
-        self.line_marks.rebase_before_edit(&self.history);
+        self.line_diff.rebase_before_edit(&self.history);
         self.anchors
             .rebase_before_edit(&self.history, self.saved_node);
         self.record_splice(&applied, false);
@@ -476,8 +482,8 @@ impl Document {
     }
 
     /// 適用した順に並ぶ `applied` に合わせて、行の差分の印を移す。
-    pub(crate) fn follow_line_marks(&mut self, applied: &[AppliedEdit]) {
-        self.line_marks
+    pub(crate) fn follow_line_diff(&mut self, applied: &[AppliedEdit]) {
+        self.line_diff
             .follow_edits(applied.iter().map(|edit| (edit, false)));
     }
 
@@ -510,9 +516,9 @@ impl Document {
             self.record_splice(edit, true);
             applied_edits.push(inverse);
         }
-        self.line_marks
+        self.line_diff
             .follow_edits(entry.edits.iter().rev().map(|edit| (edit, true)));
-        self.line_marks.replay(&self.history);
+        self.line_diff.replay(&self.history);
         self.revision = self.revision.next();
         Some(UndoRedoOutcome {
             edits: applied_edits,
@@ -530,8 +536,8 @@ impl Document {
             self.record_splice(edit, false);
             applied_edits.push(forward);
         }
-        self.follow_line_marks(&entry.edits);
-        self.line_marks.replay(&self.history);
+        self.follow_line_diff(&entry.edits);
+        self.line_diff.replay(&self.history);
         self.revision = self.revision.next();
         Some(UndoRedoOutcome {
             edits: applied_edits,

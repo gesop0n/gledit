@@ -1,4 +1,4 @@
-//! `git` の出力を解釈する純粋な関数とデータモデル（ADR-0016、ADR-0031）。
+//! `git` の出力を解釈する純粋な関数とデータモデル（ADR-0016、ADR-0031、ADR-0035）。
 //!
 //! このモジュールは子プロセスを起動しない。`git` は呼び出し側が実行し、標準出力のバイト列を
 //! 渡す（ADR-0009）。
@@ -437,102 +437,345 @@ pub fn new_file_diff(content: &[u8], max_lines: usize) -> FileDiff {
     )
 }
 
-/// `git diff -U0` の出力のハンク見出しから、変更後の本文の行（0始まり）に付ける印を求める。
-/// 削除した行と置き換えた追加行は [`DiffLineKind::Modified`]、それ以外の追加行は
-/// [`DiffLineKind::Added`]、追加のない削除は直前の行の [`DiffLineKind::DeletedBelow`] になる。
-/// 差分の本文は読み込まない。印が `max_lines` 行を超える場合は、一部の印だけを返さずに空にする。
-pub fn hunk_marks(output: &[u8], max_lines: usize) -> BTreeMap<usize, DiffLineKind> {
-    let mut marks = BTreeMap::new();
-    // 内容の行は記号で始まるため、見出しと取り違えない。
-    let headers = output
-        .split(|&byte| byte == b'\n')
-        .filter(|line| line.starts_with(b"@@ -"))
-        .filter_map(|line| parse_hunk_header(&String::from_utf8_lossy(line)));
-    for range in headers {
-        if marks.len().saturating_add(range.new_len.max(1)) > max_lines {
-            return BTreeMap::new();
+/// 本文のハンクの種類（ADR-0035）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HunkKind {
+    /// `HEAD` にない行の追加。
+    Added,
+    /// `HEAD` の行の置き換え。
+    Modified,
+    /// `HEAD` の行の削除だけで、置き換えた行がない。
+    Deleted,
+}
+
+/// ハンクが本文で対象にする行（0始まり）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HunkTarget {
+    /// 追加・変更した行。`count` は1以上。
+    Lines { start: usize, count: usize },
+    /// 削除のみのハンクの停止行。削除した位置の直前の行で、先頭の行より前の削除では先頭の行。
+    Anchor { anchor_line: usize },
+}
+
+impl HunkTarget {
+    /// 対象の最初の行。
+    pub fn line(self) -> usize {
+        match self {
+            Self::Lines { start, .. } => start,
+            Self::Anchor { anchor_line } => anchor_line,
         }
-        // 追加のないハンクの開始位置は、削除の直前の行を指す。先頭の行より前の削除は、上に
-        // 行がないため先頭の行に付ける。
-        if range.new_len == 0 {
-            if range.old_len > 0 {
-                marks
-                    .entry(range.new_start.saturating_sub(1))
-                    .or_insert(DiffLineKind::DeletedBelow);
+    }
+
+    fn set_line(&mut self, line: usize) {
+        match self {
+            Self::Lines { start, .. } => *start = line,
+            Self::Anchor { anchor_line } => *anchor_line = line,
+        }
+    }
+}
+
+/// 保存済みの内容と `HEAD` の差分のハンク。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentHunk {
+    /// `HEAD` の範囲の先頭（1始まり）。`old_len` が0の場合は、追加した位置の直前の行。
+    pub old_start: usize,
+    pub old_len: usize,
+    /// 保存済みの内容の範囲の先頭（1始まり）。`new_len` が0の場合は、削除した位置の直前の行。
+    pub new_start: usize,
+    pub new_len: usize,
+    /// `target` の行に対する種類。置き換えた行を編集ですべて削除すると
+    /// [`HunkKind::Deleted`] になる。
+    pub kind: HunkKind,
+    pub target: HunkTarget,
+    /// `HEAD` の範囲の行。改行と行末の `\r` は含まない。
+    pub removed_lines: Vec<String>,
+}
+
+/// 保存済みの内容と `HEAD` の差分。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocumentDiff {
+    /// 行の順に並ぶハンク。本文の行に差分がなければ空。
+    Hunks(Vec<DocumentHunk>),
+    /// 差分を本文のハンクにできない。バイナリ、行数か大きさの上限超過、途中で切れた出力の場合で、
+    /// 差分がないことは意味しない。
+    Omitted,
+}
+
+impl Default for DocumentDiff {
+    /// 差分がない。
+    fn default() -> Self {
+        Self::Hunks(Vec::new())
+    }
+}
+
+impl DocumentDiff {
+    /// 行の順に並ぶハンク。省略した場合は空。
+    pub fn hunks(&self) -> &[DocumentHunk] {
+        match self {
+            Self::Hunks(hunks) => hunks,
+            Self::Omitted => &[],
+        }
+    }
+
+    /// 本文のガターに付ける印。削除した行と置き換えた追加行は [`DiffLineKind::Modified`]、
+    /// それ以外の追加行は [`DiffLineKind::Added`]、追加のない削除は停止行の
+    /// [`DiffLineKind::DeletedBelow`] になる。
+    pub fn marks(&self) -> BTreeMap<usize, DiffLineKind> {
+        gutter_marks(self.hunks(), &changed_lines(self.hunks()))
+    }
+}
+
+/// `git diff -U0` の出力を解釈する。削除されたファイルの節は、名前の変更を検出できなかった場合の
+/// 変更元で、本文の差分ではないため読み飛ばす。
+///
+/// バイナリの差分、ハンクが対象にする行か削除した行の総数が `max_lines` を超える差分、途中で
+/// 切れた出力は、一部のハンクだけを返さずに [`DocumentDiff::Omitted`] にする。
+pub fn parse_document_diff(output: &[u8], max_lines: usize) -> DocumentDiff {
+    let text = String::from_utf8_lossy(output);
+    let mut hunks: Vec<DocumentHunk> = Vec::new();
+    let mut body: Option<Hunk> = None;
+    let mut deleted_file = false;
+    let (mut targeted, mut removed) = (0usize, 0usize);
+    for line in text.split('\n') {
+        if let Some(current) = &mut body
+            && (current.expects_lines() || line.starts_with('\\'))
+        {
+            // `-U0` の本文に文脈の行はないため、記号のない行があれば途中で切れている。
+            if !line.starts_with(['-', '+', '\\']) {
+                return DocumentDiff::Omitted;
+            }
+            let row = current.row(line);
+            if row.kind == DiffRowKind::Removed
+                && let Some(hunk) = hunks.last_mut()
+            {
+                hunk.removed_lines.push(row.text);
             }
             continue;
         }
-        for offset in 0..range.new_len {
-            let kind = if offset < range.old_len {
-                DiffLineKind::Modified
-            } else {
-                DiffLineKind::Added
+        body = None;
+        if line.starts_with("diff --git ") {
+            deleted_file = false;
+        } else if line.starts_with("deleted file mode ") {
+            deleted_file = true;
+        } else if deleted_file {
+            continue;
+        } else if line.starts_with("Binary files ") || line == "GIT binary patch" {
+            return DocumentDiff::Omitted;
+        } else if line.starts_with("@@ -") {
+            let Some(range) = parse_hunk_header(line) else {
+                return DocumentDiff::Omitted;
             };
-            marks.insert(range.new_start.saturating_sub(1) + offset, kind);
+            targeted = targeted.saturating_add(range.new_len.max(1));
+            removed = removed.saturating_add(range.old_len);
+            if targeted > max_lines || removed > max_lines {
+                return DocumentDiff::Omitted;
+            }
+            body = Some(Hunk::new(&range));
+            hunks.push(document_hunk(&range));
+        }
+    }
+    if body.is_some_and(|hunk| hunk.expects_lines()) {
+        return DocumentDiff::Omitted;
+    }
+    DocumentDiff::Hunks(hunks)
+}
+
+/// 削除した行を読み込む前のハンク。
+fn document_hunk(range: &HunkRange) -> DocumentHunk {
+    let &HunkRange {
+        old_start,
+        old_len,
+        new_start,
+        new_len,
+    } = range;
+    // 追加のないハンクの開始位置は、削除の直前の行を指す。先頭の行より前の削除は、上に行が
+    // ないため先頭の行に付ける。
+    let first = new_start.saturating_sub(1);
+    let (kind, target) = if new_len == 0 {
+        (HunkKind::Deleted, HunkTarget::Anchor { anchor_line: first })
+    } else {
+        let kind = if old_len == 0 {
+            HunkKind::Added
+        } else {
+            HunkKind::Modified
+        };
+        let target = HunkTarget::Lines {
+            start: first,
+            count: new_len,
+        };
+        (kind, target)
+    };
+    DocumentHunk {
+        old_start,
+        old_len,
+        new_start,
+        new_len,
+        kind,
+        target,
+        removed_lines: Vec::new(),
+    }
+}
+
+/// 全体が追加されたファイル（未追跡など）の内容の差分。全体を1つの追加ハンクにし、空の内容は
+/// 差分なしにする。バイナリと、`max_lines` 行を超える内容は [`DocumentDiff::Omitted`] にする。
+pub fn new_file_document_diff(content: &[u8], max_lines: usize) -> DocumentDiff {
+    match text_line_count(content) {
+        Some(0) => DocumentDiff::default(),
+        Some(count) if count <= max_lines => DocumentDiff::Hunks(vec![document_hunk(&HunkRange {
+            old_start: 0,
+            old_len: 0,
+            new_start: 1,
+            new_len: count,
+        })]),
+        Some(_) | None => DocumentDiff::Omitted,
+    }
+}
+
+/// 追加・変更した行の印。
+fn changed_lines(hunks: &[DocumentHunk]) -> BTreeMap<usize, DiffLineKind> {
+    hunks
+        .iter()
+        .filter_map(|hunk| match hunk.target {
+            HunkTarget::Lines { start, count } => Some((hunk.old_len, start, count)),
+            HunkTarget::Anchor { .. } => None,
+        })
+        .flat_map(|(old_len, start, count)| {
+            (0..count).map(move |offset| {
+                let kind = if offset < old_len {
+                    DiffLineKind::Modified
+                } else {
+                    DiffLineKind::Added
+                };
+                (start + offset, kind)
+            })
+        })
+        .collect()
+}
+
+/// 追加・変更した行の印 `lines` に、削除のみのハンクの停止行の印を加える。取得した時点の行が
+/// 編集ですべてなくなり、挿入した行だけが残るハンクは、先頭の行に印を付ける。
+fn gutter_marks(
+    hunks: &[DocumentHunk],
+    lines: &BTreeMap<usize, DiffLineKind>,
+) -> BTreeMap<usize, DiffLineKind> {
+    let mut marks = lines.clone();
+    for hunk in hunks {
+        match hunk.target {
+            // 同じ行の追加・変更の印を優先する。
+            HunkTarget::Anchor { anchor_line } => {
+                marks
+                    .entry(anchor_line)
+                    .or_insert(DiffLineKind::DeletedBelow);
+            }
+            HunkTarget::Lines { start, count } => {
+                if lines.range(start..start + count).next().is_none() {
+                    let kind = match hunk.kind {
+                        HunkKind::Added => DiffLineKind::Added,
+                        HunkKind::Modified | HunkKind::Deleted => DiffLineKind::Modified,
+                    };
+                    marks.insert(start, kind);
+                }
+            }
         }
     }
     marks
 }
 
-/// 全体が追加されたファイル（未追跡など）の内容の印。バイナリと、`max_lines` 行を超える内容では
-/// 空にする。
-pub fn new_file_marks(content: &[u8], max_lines: usize) -> BTreeMap<usize, DiffLineKind> {
-    match text_line_count(content) {
-        Some(count) if count <= max_lines => {
-            (0..count).map(|line| (line, DiffLineKind::Added)).collect()
+/// ある本文の行に対応させた、差分のハンクと行の印。
+#[derive(Debug, Clone, Default)]
+struct Positions {
+    hunks: Vec<DocumentHunk>,
+    /// 追加・変更した行の印。差分を取得した後に挿入した行には付かない。
+    lines: BTreeMap<usize, DiffLineKind>,
+}
+
+impl Positions {
+    fn new(diff: DocumentDiff) -> Self {
+        let hunks = match diff {
+            DocumentDiff::Hunks(hunks) => hunks,
+            DocumentDiff::Omitted => Vec::new(),
+        };
+        Self {
+            lines: changed_lines(&hunks),
+            hunks,
         }
-        Some(_) | None => BTreeMap::new(),
+    }
+
+    /// `edits` の行の追加と削除に合わせて移動する。移動するものがない場合は `false`。
+    fn shift<'a>(&mut self, edits: impl IntoIterator<Item = (&'a AppliedEdit, bool)>) -> bool {
+        if self.hunks.is_empty() {
+            return false;
+        }
+        let shifts: Vec<LineShift> = edits
+            .into_iter()
+            .filter_map(|(edit, inverted)| edit.line_shift(inverted))
+            .collect();
+        if shifts.is_empty() {
+            return false;
+        }
+        shift_marks(&mut self.lines, &shifts);
+        shift_hunks(&mut self.hunks, &shifts);
+        true
     }
 }
 
-/// 文書の行差分の印。保存済みの内容に対して取得し、その内容から現在の本文までの行の追加と
+/// 文書の行差分。保存済みの内容に対して取得し、その内容から現在の本文までの行の追加と
 /// 削除に合わせて移動する。編集中の本文と `HEAD` の差分は計算しない。
 #[derive(Debug, Clone, Default)]
-pub(crate) struct LineMarks {
-    saved: BTreeMap<usize, DiffLineKind>,
+pub(crate) struct LineDiff {
+    saved: Positions,
     /// `saved` が対応する本文を指す、履歴の位置。
     saved_node: HistoryNodeId,
-    shown: BTreeMap<usize, DiffLineKind>,
+    shown: Positions,
+    /// `shown` から作ったガターの印。
+    marks: BTreeMap<usize, DiffLineKind>,
 }
 
-impl LineMarks {
+impl LineDiff {
     /// 現在の本文の行に対応する印。
-    pub(crate) fn get(&self) -> &BTreeMap<usize, DiffLineKind> {
-        &self.shown
+    pub(crate) fn marks(&self) -> &BTreeMap<usize, DiffLineKind> {
+        &self.marks
     }
 
-    /// `saved_node` の本文に対する印 `marks` に置き換える。
+    /// 現在の本文の行に対応するハンク。
+    pub(crate) fn hunks(&self) -> &[DocumentHunk] {
+        &self.shown.hunks
+    }
+
+    /// `saved_node` の本文に対する差分 `diff` に置き換える。
     pub(crate) fn set(
         &mut self,
-        marks: BTreeMap<usize, DiffLineKind>,
+        diff: DocumentDiff,
         saved_node: HistoryNodeId,
         history: &EditHistory,
     ) {
-        if marks.is_empty() {
-            self.shown.clear();
+        if diff.hunks().is_empty() {
+            self.shown = Positions::default();
+            self.marks.clear();
         } else if history.edits_since(saved_node).is_none() {
-            // 現在の本文の行へ対応づけられないため、表示中の印を残す。
+            // 現在の本文の行へ対応づけられないため、表示中の差分を残す。
             return;
         }
-        self.saved = marks;
+        self.saved = Positions::new(diff);
         self.saved_node = saved_node;
         self.replay(history);
     }
 
-    /// 印を取得した内容から現在の本文まで履歴をたどり、印の位置を計算し直す。削除した行の印は、
-    /// Undoするとこれで戻る。たどれない場合は、[`Self::follow_edit`] で移動した位置を残す。
+    /// 差分を取得した内容から現在の本文まで履歴をたどり、位置を計算し直す。削除した行のハンクと
+    /// 印は、Undoするとこれで戻る。たどれない場合は、[`Self::follow_edits`] で移動した位置を残す。
     pub(crate) fn replay(&mut self, history: &EditHistory) {
-        if self.saved.is_empty() {
+        if self.saved.hunks.is_empty() {
             return;
         }
         if let Some(edits) = history.edits_since(self.saved_node) {
             self.shown.clone_from(&self.saved);
-            shift_marks(&mut self.shown, edits);
+            self.shown.shift(edits);
+            self.marks = gutter_marks(&self.shown.hunks, &self.shown.lines);
         }
     }
 
-    /// 新しい編集を記録する前に呼ぶ。Redoが捨てられて印を取得した内容へ進めなくなる場合は、
-    /// 現在の位置と表示中の印を、以後の基準にする。
+    /// 新しい編集を記録する前に呼ぶ。Redoが捨てられて差分を取得した内容へ進めなくなる場合は、
+    /// 現在の位置と表示中の差分を、以後の基準にする。
     pub(crate) fn rebase_before_edit(&mut self, history: &EditHistory) {
         if history.can_redo_to(self.saved_node) {
             self.saved.clone_from(&self.shown);
@@ -540,37 +783,32 @@ impl LineMarks {
         }
     }
 
-    /// 本文に順に適用した `edits` に合わせて、印の行を動かす。2つ目の値が `true` の編集は、
-    /// 打ち消す向きに適用した。
+    /// 本文に順に適用した `edits` に合わせて、ハンクと印の行を動かす。2つ目の値が `true` の
+    /// 編集は、打ち消す向きに適用した。
     pub(crate) fn follow_edits<'a>(
         &mut self,
         edits: impl IntoIterator<Item = (&'a AppliedEdit, bool)>,
     ) {
-        shift_marks(&mut self.shown, edits);
+        if self.shown.shift(edits) {
+            self.marks = gutter_marks(&self.shown.hunks, &self.shown.lines);
+        }
     }
 }
 
-/// `edits` の行の追加と削除に合わせて、印の行を順に動かす。
+/// `shifts` の行の追加と削除に合わせて、印の行を順に動かす。
 ///
 /// 編集ごとに印を作り直すと、印の数と編集の数の積の時間がかかる。そのため、印を直前の編集の位置で
 /// 前後に分けて持ち、後ろの印は行の増減をまとめて記録する。前か後ろへ順に進む編集では、印と編集の
 /// 数の和に比例する時間で終わる。
-fn shift_marks<'a>(
-    marks: &mut BTreeMap<usize, DiffLineKind>,
-    edits: impl IntoIterator<Item = (&'a AppliedEdit, bool)>,
-) {
-    let mut shifts = edits
-        .into_iter()
-        .filter_map(|(edit, inverted)| edit.line_shift(inverted))
-        .peekable();
-    if marks.is_empty() || shifts.peek().is_none() {
+fn shift_marks(marks: &mut BTreeMap<usize, DiffLineKind>, shifts: &[LineShift]) {
+    if marks.is_empty() {
         return;
     }
     // どちらも末尾が直前の編集に最も近い。`below` の行は、`offset` を足すと現在の行になる。
     let mut above: Vec<(usize, DiffLineKind)> = std::mem::take(marks).into_iter().collect();
     let mut below: Vec<(isize, DiffLineKind)> = Vec::new();
     let mut offset = 0;
-    for LineShift {
+    for &LineShift {
         first,
         removed,
         added,
@@ -595,6 +833,124 @@ fn shift_marks<'a>(
         .rev()
         .map(|(line, kind)| ((line + offset) as usize, kind));
     *marks = above.into_iter().chain(below).collect();
+}
+
+/// [`shift_hunks`] で、直前の編集より前にあるハンク。
+#[derive(Default)]
+struct Passed {
+    hunks: Vec<DocumentHunk>,
+    /// `hunks` のうち、追加・変更ハンクの添字。削除のみのハンクを読み飛ばさずに、直前の追加・
+    /// 変更ハンクを取り出す。
+    lines: Vec<usize>,
+}
+
+impl Passed {
+    fn push(&mut self, hunk: DocumentHunk) {
+        if matches!(hunk.target, HunkTarget::Lines { .. }) {
+            self.lines.push(self.hunks.len());
+        }
+        self.hunks.push(hunk);
+    }
+
+    /// 末尾のハンクが `line` 行目以降にあれば取り出す。
+    fn pop_from(&mut self, line: usize) -> Option<DocumentHunk> {
+        let hunk = self.hunks.pop_if(|hunk| hunk.target.line() >= line)?;
+        if self.lines.last() == Some(&self.hunks.len()) {
+            self.lines.pop();
+        }
+        Some(hunk)
+    }
+
+    /// 最後の追加・変更ハンクの、先頭の行と行数。
+    fn last_lines(&mut self) -> Option<(usize, &mut usize)> {
+        match &mut self.hunks[*self.lines.last()?].target {
+            HunkTarget::Lines { start, count } => Some((*start, count)),
+            HunkTarget::Anchor { .. } => None,
+        }
+    }
+}
+
+/// `shifts` の行の追加と削除に合わせて、ハンクの対象を順に動かす（ADR-0035）。
+///
+/// [`shift_marks`] と同じく、ハンクを直前の編集の位置で前後に分けて持つ。追加・変更ハンクは、
+/// 内部か末尾に行を挿入すると伸び、行を削除すると縮む。すべての行を削除すると、削除した行を持つ
+/// ハンクは停止行へ縮退し、持たないハンクはなくなる。
+fn shift_hunks(hunks: &mut Vec<DocumentHunk>, shifts: &[LineShift]) {
+    // どちらも末尾が直前の編集に最も近い。`below` のハンクは、1つ目の値に `offset` を足した行に
+    // ある。
+    let mut above = Passed::default();
+    for hunk in hunks.drain(..) {
+        above.push(hunk);
+    }
+    let mut below: Vec<(isize, DocumentHunk)> = Vec::new();
+    let mut offset = 0;
+    for &LineShift {
+        first,
+        removed,
+        added,
+    } in shifts
+    {
+        // `at` より前の行は残る。行が増える場合は `at` の前に挿入し、減る場合は `at` から `end`
+        // の手前までを削除する。
+        let at = first + removed.min(added);
+        let end = first + removed;
+        while let Some(hunk) = above.pop_from(at) {
+            below.push((hunk.target.line() as isize - offset, hunk));
+        }
+        while let Some((line, mut hunk)) =
+            below.pop_if(|(line, _)| ((*line + offset) as usize) < at)
+        {
+            hunk.target.set_line((line + offset) as usize);
+            above.push(hunk);
+        }
+        // 追加・変更ハンクは重ならないため、`at` をまたぐのは手前の最後の1つだけ。
+        let preceding = above.last_lines();
+        if added > removed {
+            if let Some((start, count)) = preceding
+                && start + *count >= at
+            {
+                *count += added - removed;
+            }
+            offset += (added - removed) as isize;
+        } else {
+            if let Some((start, count)) = preceding {
+                *count -= (start + *count).min(end).saturating_sub(at);
+            }
+            let mut remaining = None;
+            while let Some((line, mut hunk)) =
+                below.pop_if(|(line, _)| ((*line + offset) as usize) < end)
+            {
+                let line = (line + offset) as usize;
+                match hunk.target {
+                    HunkTarget::Lines { count, .. } if line + count > end => {
+                        hunk.target = HunkTarget::Lines {
+                            start: at,
+                            count: line + count - end,
+                        };
+                        remaining = Some(hunk);
+                    }
+                    HunkTarget::Lines { .. } if hunk.removed_lines.is_empty() => {}
+                    HunkTarget::Lines { .. } | HunkTarget::Anchor { .. } => {
+                        hunk.kind = HunkKind::Deleted;
+                        hunk.target = HunkTarget::Anchor {
+                            anchor_line: at.saturating_sub(1),
+                        };
+                        above.push(hunk);
+                    }
+                }
+            }
+            offset -= (removed - added) as isize;
+            // 削除した範囲より後ろの行が残るハンクは、残りの先頭が `at` になる。
+            if let Some(hunk) = remaining {
+                below.push((at as isize - offset, hunk));
+            }
+        }
+    }
+    *hunks = above.hunks;
+    hunks.extend(below.into_iter().rev().map(|(line, mut hunk)| {
+        hunk.target.set_line((line + offset) as usize);
+        hunk
+    }));
 }
 
 #[cfg(test)]

@@ -2,17 +2,16 @@
 //!
 //! `gofmt` がなくても実行できるように、整形結果は [`WorkspaceEvent`] として渡す。
 
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::Workspace;
-use super::editing_tests::{TempDir, open, press, run_with_line_marks, type_keys};
+use super::editing_tests::{TempDir, open, press, run_with_line_diff, type_keys};
 use super::lifecycle_tests::{edit, open_all, point, read, status, text};
 use crate::effect::RequestId;
 use crate::{
-    DiffLineKind, DocumentId, DocumentRevision, Point, TaskSlot, VimMode, WorkspaceEffect,
-    WorkspaceEvent, formatter_input,
+    DIFF_LINE_LIMIT, DocumentId, DocumentRevision, HunkTarget, Point, TaskSlot, VimMode,
+    WorkspaceEffect, WorkspaceEvent, formatter_input, new_file_document_diff,
 };
 
 #[derive(Clone, Copy)]
@@ -134,6 +133,13 @@ fn moved_added_and_removed_lines_are_applied_exactly_and_undone_at_once() {
 
 #[test]
 fn line_marks_survive_formatting_that_splits_many_lines_and_its_undo_and_redo() {
+    let targets = |ws: &Workspace| -> Vec<HunkTarget> {
+        ws.document()
+            .hunks()
+            .iter()
+            .map(|hunk| hunk.target)
+            .collect()
+    };
     // 行の差分の印が行ごとにある、未追跡のファイルに当たる。
     for count in [3, 5_000] {
         let content: String = (0..count)
@@ -142,13 +148,13 @@ fn line_marks_survive_formatting_that_splits_many_lines_and_its_undo_and_redo() 
         let formatted: String = (0..count)
             .map(|n| format!("if a == {n} {{\n\treturn\n}}\n"))
             .collect();
-        let added: BTreeMap<usize, DiffLineKind> =
-            (0..count).map(|line| (line, DiffLineKind::Added)).collect();
+        let diff = new_file_document_diff(content.as_bytes(), DIFF_LINE_LIMIT);
+        let added = diff.marks();
         let dir = TempDir::new();
         let path = dir.file("main.go", &content);
         let mut ws = Workspace::new();
         ws.open_path(&path, None, None);
-        run_with_line_marks(&mut ws, &added);
+        run_with_line_diff(&mut ws, &diff);
 
         let started = Instant::now();
         format_as(&mut ws, &formatted);
@@ -156,14 +162,26 @@ fn line_marks_survive_formatting_that_splits_many_lines_and_its_undo_and_redo() 
         let marks = ws.document().line_diffs().clone();
         let lines = ws.document().buffer().line_count();
         assert!(marks.keys().all(|&line| line < lines), "{count}");
+        // 全体が1つの追加ハンクのため、分割した行もハンクに含まれる。
+        let formatted_lines = HunkTarget::Lines {
+            start: 0,
+            count: lines,
+        };
+        assert_eq!(targets(&ws), [formatted_lines], "{count}");
 
         press(&mut ws, "u");
         assert_eq!(text(&ws), content.trim_end(), "{count}");
         assert_eq!(ws.document().line_diffs(), &added, "{count}");
+        assert_eq!(
+            targets(&ws),
+            [HunkTarget::Lines { start: 0, count }],
+            "{count}"
+        );
 
         press(&mut ws, "\x12");
         assert_eq!(text(&ws), formatted.trim_end(), "{count}");
         assert_eq!(ws.document().line_diffs(), &marks, "{count}");
+        assert_eq!(targets(&ws), [formatted_lines], "{count}");
         // 編集の数の2乗の時間がかかると、devビルドではこの何倍もかかる。
         assert!(started.elapsed() < Duration::from_secs(5), "{count}");
 

@@ -1,17 +1,16 @@
 //! 画面分割、ペインの移動と閉鎖、ペインをまたぐ編集の追従（ADR-0021）の振る舞い。
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
 use super::Workspace;
-use super::editing_tests::{TempDir, open, press, run_effects, run_with_line_marks, type_keys};
+use super::editing_tests::{TempDir, open, press, run_effects, run_with_line_diff, type_keys};
 use super::lifecycle_tests::{deliver, edit, open_all, perform, point, read, status, text, titles};
 use crate::search::SEARCH_MATCH_LIMIT;
 use crate::{
-    BackgroundKind, ByteOffset, DiffLineKind, DisplayColumn, KeyEvent, PaneId, PaneTree, Point,
-    SplitAxis, TextStyleKind, TokenKind, ViewId, VimMode, VisibleLine, WorkspaceEffect,
-    WorkspaceEvent,
+    BackgroundKind, ByteOffset, DIFF_LINE_LIMIT, DiffLineKind, DisplayColumn, KeyEvent, PaneId,
+    PaneTree, Point, SplitAxis, TextStyleKind, TokenKind, ViewId, VimMode, VisibleLine,
+    WorkspaceEffect, WorkspaceEvent, parse_document_diff,
 };
 
 /// `Ctrl+w` に続けて `key` を押す。
@@ -1029,10 +1028,10 @@ fn another_pane_can_be_drawn_without_moving_the_focus() {
     let dir = TempDir::new();
     let main = dir.file("main.go", "package main\n\nfunc main() {\n}\n");
     let other = dir.file("other.txt", "other");
-    let marks = BTreeMap::from([(2, DiffLineKind::Modified)]);
+    let diff = parse_document_diff(b"@@ -3 +3 @@\n-x\n+func main() {\n", DIFF_LINE_LIMIT);
     let mut ws = Workspace::new();
     ws.open_path(&main, None, None);
-    run_with_line_marks(&mut ws, &marks);
+    run_with_line_diff(&mut ws, &diff);
     press(&mut ws, "jj$");
     let width = ws.tab_width();
     let focused_line = ws.visible_lines(0..10).remove(2);

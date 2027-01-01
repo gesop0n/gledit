@@ -43,6 +43,8 @@ mod diagnostics_tests;
 #[cfg(test)]
 mod directory_tests;
 #[cfg(test)]
+mod document_hunks_tests;
+#[cfg(test)]
 mod editing_tests;
 #[cfg(test)]
 mod external_open_tests;

@@ -1,7 +1,7 @@
 //! Gitの変更一覧、差分ビュー、本文の行差分（ADR-0016）と、共有するリポジトリの状態
 //! （ADR-0031）の振る舞い。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -9,9 +9,9 @@ use super::editing_tests::{TempDir, press, run_effects, type_keys};
 use super::lifecycle_tests::{active_title, edit, open_all, point, status, titles};
 use super::{Focus, GitViewState, Overlay, PaneFocus, Workspace};
 use crate::{
-    DIFF_LINE_LIMIT, DiffLineKind, FileDiff, GitDiffKind, GitStatus, KeyCode, KeyEvent,
-    KeyModifiers, Point, VimOutcome, WorkspaceEffect, WorkspaceEvent, parse_git_status,
-    parse_unified_diff,
+    DIFF_LINE_LIMIT, DiffLineKind, DocumentDiff, FileDiff, GitDiffKind, GitStatus, KeyCode,
+    KeyEvent, KeyModifiers, Point, VimOutcome, WorkspaceEffect, WorkspaceEvent,
+    parse_document_diff, parse_git_status, parse_unified_diff,
 };
 
 const EDITOR: Focus = Focus::Pane(PaneFocus::Editor);
@@ -54,13 +54,22 @@ pub(super) fn porcelain(branch: &str, short: &str) -> Vec<u8> {
     output.into_bytes()
 }
 
+/// 本文の行差分。行1が置き換え、行10が追加。
+const A_LINE_DIFF: &str = "@@ -2 +2 @@
+-two
++TWO
+@@ -10,0 +11 @@
++eleven
+";
+
 /// `git` の代わりに、要求へ決まった内容を返すリポジトリ。
 struct Repo {
     dir: TempDir,
     branch: &'static str,
     status: String,
     diffs: HashMap<PathBuf, String>,
-    marks: BTreeMap<usize, DiffLineKind>,
+    /// 本文の行差分にする、`git diff -U0` の出力。
+    line_diff: String,
 }
 
 impl Repo {
@@ -68,13 +77,12 @@ impl Repo {
         let dir = TempDir::new();
         dir.file("a.txt", A_CONTENT);
         dir.file("b.txt", "b\n");
-        let marks = BTreeMap::from([(1, DiffLineKind::Modified), (10, DiffLineKind::Added)]);
         Self {
             dir,
             branch: "main",
             status: status.to_string(),
             diffs: HashMap::from([(PathBuf::from("a.txt"), A_DIFF.to_string())]),
-            marks,
+            line_diff: A_LINE_DIFF.to_string(),
         }
     }
 
@@ -114,7 +122,10 @@ impl Repo {
                 request: *request,
                 document: *document,
                 path: path.clone(),
-                result: Ok(self.marks.clone()),
+                result: Ok(parse_document_diff(
+                    self.line_diff.as_bytes(),
+                    DIFF_LINE_LIMIT,
+                )),
             },
             effect => panic!("not a git request: {effect:?}"),
         }
@@ -619,7 +630,7 @@ fn only_the_latest_line_diff_of_the_current_file_is_applied() {
         request,
         document,
         path: repo.dir.0.join("renamed.txt"),
-        result: Ok(BTreeMap::new()),
+        result: Ok(DocumentDiff::default()),
     });
     assert_eq!(marks(&ws).len(), 2);
 }
@@ -636,7 +647,8 @@ fn line_marks_move_with_unsaved_edits_and_return_after_undo() {
         ("jOx\x1b", vec![2, 11]),
         ("jox\x1b", vec![1, 11]),
         ("ggdd", vec![0, 9]),
-        ("jdd", vec![9]),
+        // 置き換えた行を削除すると、直前の行に削除の印が付く。
+        ("jdd", vec![0, 9]),
         // 行の結合では、前の行の印が残る。
         ("jA\x1b", vec![1, 10]),
     ] {
@@ -703,12 +715,11 @@ fn undoing_a_deletion_restores_its_mark_while_earlier_edits_are_unsaved() {
 fn a_line_diff_without_marks_clears_the_marks_over_unsaved_edits() {
     let mut repo = Repo::new("");
     let a = repo.dir.0.join("a.txt");
-    let marked = repo.marks.clone();
 
     // 2つ目は、保存した内容より前まで戻してから編集するため、行を対応づけられない。
     for keys in ["ggA!\x1b", "ggA!\x1b:w\nuggA?\x1b"] {
         fs::write(&a, A_CONTENT).unwrap();
-        repo.marks = marked.clone();
+        repo.line_diff = A_LINE_DIFF.to_string();
         let mut ws = Workspace::new();
         ws.open_path(&a, None, None);
         repo.settle(&mut ws);
@@ -716,7 +727,7 @@ fn a_line_diff_without_marks_clears_the_marks_over_unsaved_edits() {
         assert_eq!(marked_lines(&ws), [1, 10], "{keys:?}");
 
         // 別の端末でコミットすると、保存済みの内容と `HEAD` の差分がなくなる。
-        repo.marks.clear();
+        repo.line_diff.clear();
         repo.keys(&mut ws, " grq");
 
         assert_eq!(marked_lines(&ws), [0_usize; 0], "{keys:?}");
@@ -730,10 +741,11 @@ fn line_marks_around_an_empty_line_stay_with_their_lines() {
     let mut repo = Repo::new("");
     let a = repo.dir.0.join("a.txt");
 
-    for (content, marked, keys, expected) in [
+    for (content, line_diff, marked, keys, expected) in [
         // 空行を削除すると、後ろの行が上がる。
         (
             "a\n\nnew\n",
+            "@@ -2 +2,2 @@\n-x\n+\n+new\n",
             vec![(1, Modified), (2, Added)],
             "2Gdd",
             vec![(1, Added)],
@@ -741,6 +753,7 @@ fn line_marks_around_an_empty_line_stay_with_their_lines() {
         // 末尾の行を削除しても、手前の空行は残る。
         (
             "a\n\nnew\n",
+            "@@ -2 +2,2 @@\n-x\n+\n+new\n",
             vec![(1, Modified), (2, Added)],
             "Gdd",
             vec![(1, Modified)],
@@ -748,6 +761,7 @@ fn line_marks_around_an_empty_line_stay_with_their_lines() {
         // 末尾の空行を削除する。
         (
             "a\n\n",
+            "@@ -1 +1,2 @@\n-x\n+a\n+\n",
             vec![(0, Modified), (1, Added)],
             "Gdd",
             vec![(0, Modified)],
@@ -755,6 +769,7 @@ fn line_marks_around_an_empty_line_stay_with_their_lines() {
         // 空行への行の貼り付けは、空行の下へ行を追加する。
         (
             "a\n\nnew\n",
+            "@@ -2 +2,2 @@\n-x\n+\n+new\n",
             vec![(1, Modified), (2, Added)],
             "yyjp",
             vec![(1, Modified), (3, Added)],
@@ -762,13 +777,14 @@ fn line_marks_around_an_empty_line_stay_with_their_lines() {
         // 字下げした行の行頭で改行すると、印は行の内容とともに下がる。
         (
             "a\n    b\n",
+            "@@ -2 +2 @@\n-b\n+    b\n",
             vec![(1, Modified)],
             "j0i\n\x1b",
             vec![(2, Modified)],
         ),
     ] {
         fs::write(&a, content).unwrap();
-        repo.marks = BTreeMap::from_iter(marked.clone());
+        repo.line_diff = line_diff.to_string();
         let mut ws = Workspace::new();
         ws.open_path(&a, None, None);
         repo.settle(&mut ws);
@@ -788,14 +804,14 @@ fn refreshing_the_git_state_reloads_a_changed_file_before_marking_it() {
     // 変更一覧で `r` を押す場合と、本文から `<Space>g` で開く場合。
     for (before, after) in [(" g", "rq"), ("", " gq")] {
         fs::write(&c, "a\nb\nc\n").unwrap();
-        repo.marks = BTreeMap::new();
+        repo.line_diff = String::new();
         let mut ws = Workspace::new();
         ws.open_path(&c, None, None);
         repo.settle(&mut ws);
         repo.keys(&mut ws, before);
 
         fs::write(&c, "a\nX\nb\nc\n").unwrap();
-        repo.marks = BTreeMap::from([(1, DiffLineKind::Added)]);
+        repo.line_diff = "@@ -1,0 +2 @@\n+X\n".to_string();
         repo.keys(&mut ws, after);
 
         let buffer = ws.document().buffer();
@@ -814,13 +830,38 @@ fn a_line_diff_of_a_conflicting_file_only_clears_marks() {
     repo.keys(&mut ws, "ggOx\x1b");
 
     fs::write(&a, "changed outside\n").unwrap();
-    repo.marks = BTreeMap::from([(0, DiffLineKind::Added)]);
+    repo.line_diff = "@@ -0,0 +1 @@\n+changed outside\n".to_string();
     repo.keys(&mut ws, " grq");
     assert_eq!(marked_lines(&ws), [2, 11]);
 
-    repo.marks.clear();
+    repo.line_diff.clear();
     repo.keys(&mut ws, " grq");
     assert_eq!(marked_lines(&ws), [0_usize; 0]);
+}
+
+#[test]
+fn an_omitted_line_diff_clears_marks_only_while_the_file_matches_the_disk() {
+    let mut repo = Repo::new("");
+    let a = repo.dir.0.join("a.txt");
+    let over_limit = format!("@@ -0,0 +1,{} @@\n", DIFF_LINE_LIMIT + 1);
+
+    for (conflicting, expected) in [(false, vec![]), (true, vec![2, 11])] {
+        fs::write(&a, A_CONTENT).unwrap();
+        repo.line_diff = A_LINE_DIFF.to_string();
+        let mut ws = Workspace::new();
+        ws.open_path(&a, None, None);
+        repo.settle(&mut ws);
+        repo.keys(&mut ws, "ggOx\x1b");
+        if conflicting {
+            fs::write(&a, "changed outside\n").unwrap();
+        }
+
+        repo.line_diff = over_limit.clone();
+        repo.keys(&mut ws, " grq");
+
+        assert_eq!(marked_lines(&ws), expected, "conflicting: {conflicting}");
+        assert_eq!(ws.document().hunks().len(), expected.len());
+    }
 }
 
 #[test]

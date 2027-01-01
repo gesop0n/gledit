@@ -3,7 +3,6 @@
 //! どの関数も子プロセスの終了まで呼び出し元のスレッドを止めるため、UIスレッドの外で呼ぶ。
 //! 失敗した場合は、画面に表示する1行の説明を返す。
 
-use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -12,8 +11,8 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use gledit_core::{
-    DIFF_LINE_LIMIT, DiffLineKind, FileDiff, GitDiffKind, GitStatus, hunk_marks, new_file_diff,
-    new_file_marks, parse_git_status, parse_unified_diff,
+    DIFF_LINE_LIMIT, DocumentDiff, FileDiff, GitDiffKind, GitStatus, new_file_diff,
+    new_file_document_diff, parse_document_diff, parse_git_status, parse_unified_diff,
 };
 
 use crate::command_env::CommandEnv;
@@ -21,7 +20,7 @@ use crate::command_env::CommandEnv;
 /// 1回の実行を打ち切るまでの時間。ロックの待ちや遅いファイルシステムで、終わらないプロセスが
 /// 残ることを防ぐ。
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// 読み込む出力と未追跡ファイルの大きさの上限。超える差分は、本文の印も含めて省略する。
+/// 読み込む出力と未追跡ファイルの大きさの上限。超える差分は、本文のハンクと印も含めて省略する。
 const OUTPUT_LIMIT: u64 = 32 * 1024 * 1024;
 const ERROR_LIMIT: u64 = 64 * 1024;
 
@@ -45,14 +44,14 @@ pub(crate) fn load_diff(
     Git::new(env, "git").diff(root, path, kind)
 }
 
-/// 保存済みのファイル `path` と `HEAD` の差分の印を取得する。`directory` は `path` の親で、
-/// リポジトリになければ印はない。
-pub(crate) fn load_line_marks(
+/// 保存済みのファイル `path` と `HEAD` の差分を取得する。`directory` は `path` の親で、
+/// リポジトリになければ差分はない。
+pub(crate) fn load_document_diff(
     env: &CommandEnv,
     directory: &Path,
     path: &Path,
-) -> Result<BTreeMap<usize, DiffLineKind>, String> {
-    Git::new(env, "git").line_marks(directory, path)
+) -> Result<DocumentDiff, String> {
+    Git::new(env, "git").document_diff(directory, path)
 }
 
 /// 作業ツリー内の位置。
@@ -305,13 +304,9 @@ impl<'a> Git<'a> {
         Ok(None)
     }
 
-    fn line_marks(
-        &self,
-        directory: &Path,
-        path: &Path,
-    ) -> Result<BTreeMap<usize, DiffLineKind>, String> {
+    fn document_diff(&self, directory: &Path, path: &Path) -> Result<DocumentDiff, String> {
         let (Some(location), Some(name)) = (self.locate(directory)?, path.file_name()) else {
-            return Ok(BTreeMap::new());
+            return Ok(DocumentDiff::default());
         };
         let root = location.root;
         let relative = location.prefix.join(name);
@@ -330,12 +325,12 @@ impl<'a> Git<'a> {
         // 変更がないファイルと無視しているファイルは、一覧に出ない。
         let entries = parse_git_status(root.clone(), &status.stdout).entries;
         let Some(entry) = entries.first() else {
-            return Ok(BTreeMap::new());
+            return Ok(DocumentDiff::default());
         };
         if entry.is_untracked() {
             let content = self.read_new_file(path)?;
-            return Ok(content.map_or_else(BTreeMap::new, |content| {
-                new_file_marks(&content, DIFF_LINE_LIMIT)
+            return Ok(content.map_or(DocumentDiff::Omitted, |content| {
+                new_file_document_diff(&content, DIFF_LINE_LIMIT)
             }));
         }
         let base = self.base(&root)?;
@@ -351,11 +346,11 @@ impl<'a> Git<'a> {
             .chain([relative.as_path()])
             .collect();
         let diff = self.tracked_diff(&root, "-U0", false, &base, &paths)?;
-        // 途中で切れた出力からは、一部の印しか求められない。
+        // 途中で切れた出力からは、一部のハンクしか求められない。
         if diff.truncated {
-            return Ok(BTreeMap::new());
+            return Ok(DocumentDiff::Omitted);
         }
-        Ok(hunk_marks(&diff.stdout, DIFF_LINE_LIMIT))
+        Ok(parse_document_diff(&diff.stdout, DIFF_LINE_LIMIT))
     }
 }
 
