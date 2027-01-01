@@ -35,6 +35,10 @@ pub enum Overlay {
     WorkspaceSymbolPicker,
     /// プロジェクト横断置換の適用前の確認（ADR-0058）。
     ReplacePreview,
+    /// カーソル位置か選択範囲のコードアクションの一覧（ADR-0056）。
+    CodeActionPicker,
+    /// 複数ファイルの編集を適用する前の確認（ADR-0056）。
+    EditPreview,
 }
 
 /// 位置の候補の一覧が並べる候補の種類。
@@ -77,6 +81,7 @@ impl Workspace {
             return false;
         }
         match self.active_focus() {
+            Focus::Overlay(Overlay::EditPreview) => false,
             Focus::Overlay(_) => !self.is_picker_accepting(),
             Focus::ConfirmSubstitute => false,
             Focus::CommandLine => true,

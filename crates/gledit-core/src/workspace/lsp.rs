@@ -57,6 +57,8 @@ struct OpenedDocument {
     uri: String,
     /// 最後に送った本文のバージョン。`didOpen` が1で、`didChange` ごとに増やす。
     version: i32,
+    /// サーバーへ最後に送った本文の、文書のバージョン。本文を送っていない場合は `None`。
+    sent: Option<DocumentRevision>,
     /// サーバーが持つ本文の末尾の改行。ない場合は空文字列。
     final_line_break: &'static str,
     /// 待っている [`WorkspaceEffect::ScheduleLspSync`] の要求と、要求した時点の本文のバージョン。
@@ -290,6 +292,11 @@ impl Workspace {
                 generation: server.generation,
                 uri,
                 version: 1,
+                sent: server
+                    .capabilities
+                    .sync
+                    .open_close
+                    .then(|| entry.document.revision()),
                 final_line_break,
                 scheduled: None,
             });
@@ -409,8 +416,9 @@ impl Workspace {
             return;
         };
         // 末尾の改行はバッファの外にあり、編集の範囲で表せないため、有無が変わる場合は全文を送る。
+        // 本文を一度も送っていないサーバーの内容には差分を重ねられないため、この場合も全文を送る。
         let final_line_break = current_final_line_break(entry);
-        if opened.final_line_break != final_line_break {
+        if opened.sent.is_none() || opened.final_line_break != final_line_break {
             changes.replace_all();
             opened.final_line_break = final_line_break;
         }
@@ -425,6 +433,7 @@ impl Workspace {
             "textDocument/didChange",
             params,
         );
+        opened.sent = Some(entry.document.revision());
     }
 
     /// 保存を始めるときに呼ぶ。文書自身のファイルへの保存（`own`）では、未送信の変更を先に送り、
@@ -511,6 +520,7 @@ impl Workspace {
         else {
             return;
         };
+        let (server, generation) = (opened.server, opened.generation);
         let mut params = json!({"textDocument": {"uri": opened.uri}});
         if options.include_text {
             let text = save
@@ -518,12 +528,20 @@ impl Workspace {
                 .slice_to_string(ByteOffset::ZERO..save.snapshot.byte_len());
             params["text"] = with_final_line_break(text, save.format).into();
         }
-        self.lsp.manager.notify(
-            opened.server,
-            opened.generation,
-            "textDocument/didSave",
-            params,
-        );
+        self.lsp
+            .manager
+            .notify(server, generation, "textDocument/didSave", params);
+        // 全文を送った場合は、サーバーの本文が保存した内容になる。保存中に編集していれば、
+        // 現在の本文とは異なるままになる。
+        if options.include_text
+            && let Some(opened) = self
+                .lsp
+                .documents
+                .get_mut(&document)
+                .and_then(|registered| registered.opened.as_mut())
+        {
+            opened.sent = Some(save.revision);
+        }
     }
 
     pub(super) fn on_lsp_root_resolved(
@@ -584,6 +602,27 @@ impl Workspace {
         }
     }
 
+    /// `server` の `generation` のプロセスへ `document` の本文を送っていれば、最後に送った
+    /// バージョンと、それが現在の本文かどうか。変更を受け取らないサーバーは、編集した後の本文を
+    /// 持たない。
+    pub(super) fn lsp_sent_text(
+        &self,
+        server: LspServerId,
+        generation: ServerGeneration,
+        document: DocumentId,
+    ) -> Option<(i32, bool)> {
+        self.lsp.manager.sync_options(server, generation)?;
+        let opened = self
+            .lsp
+            .documents
+            .get(&document)?
+            .opened
+            .as_ref()
+            .filter(|opened| opened.server == server && opened.generation == generation)?;
+        let current = self.documents.get(&document)?.document.revision();
+        opened.sent.map(|sent| (opened.version, sent == current))
+    }
+
     /// `server` の `generation` のプロセスで `path` を開いている文書と、最後に送ったバージョン。
     pub(super) fn synced_document(
         &self,
@@ -629,7 +668,7 @@ fn format_of(entry: &DocumentEntry) -> FileFormat {
 }
 
 /// 現在の本文を保存するときに、後ろに付ける改行。
-fn current_final_line_break(entry: &DocumentEntry) -> &'static str {
+pub(super) fn current_final_line_break(entry: &DocumentEntry) -> &'static str {
     format_of(entry).final_line_break(entry.document.buffer().is_empty())
 }
 

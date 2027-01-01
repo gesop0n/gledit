@@ -31,6 +31,8 @@ impl Workspace {
     pub(super) fn cancel_lsp_request(&mut self) {
         self.cancel_lsp_slot(LspRequestSlot::Normal);
         self.cancel_lsp_slot(LspRequestSlot::Edit);
+        self.close_rename_input();
+        self.drop_code_action_listing();
     }
 
     /// `slot` の要求を待つのをやめる。後から届く応答は使わない。

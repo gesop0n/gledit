@@ -123,6 +123,9 @@ impl Workspace {
                 path,
                 result,
             } => self.on_hunk_revert_loaded(request, document, &path, result),
+            WorkspaceEvent::FilesSnapshotted { request, snapshots } => {
+                self.on_files_snapshotted(request, snapshots);
+            }
             WorkspaceEvent::MultiFileEditPlanned {
                 request,
                 root,

@@ -347,7 +347,9 @@ impl Workspace {
     /// キーを押し続けて繰り返し届いたキー。置換のプレビューを確定するキーは、表示の直前から
     /// 押し続けていても適用しないように無視する。ほかは [`Self::handle_key`] と同じ。
     pub fn handle_repeated_key(&mut self, key: KeyEvent) -> VimOutcome {
-        if self.replace_preview().is_some() && confirms_preview(key.code) {
+        if (self.replace_preview().is_some() || self.edit_review().is_some())
+            && confirms_preview(key.code)
+        {
             return VimOutcome::Consumed;
         }
         self.handle_key(key)

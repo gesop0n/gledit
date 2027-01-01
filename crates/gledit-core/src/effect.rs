@@ -31,7 +31,8 @@ use crate::history_io::{HistoryError, load_history, save_history};
 use crate::language::{LanguageDefinition, LanguageId};
 use crate::lsp::{LspCommand, LspEvent};
 use crate::multi_edit::{
-    FailedFile, MultiFileEditError, MultiFileEditPlan, MultiFileEditReport, PlanRequest, StagedEdit,
+    FailedFile, FileSnapshots, MultiFileEditError, MultiFileEditPlan, MultiFileEditReport,
+    PlanRequest, StagedEdit,
 };
 use crate::position::ByteOffset;
 use crate::project_replace::{ProjectReplaceError, ReplaceScan, ReplaceScanRequest, scan_project};
@@ -343,6 +344,15 @@ pub enum WorkspaceEffect {
         /// ほかの文書が開いているファイルの解決した表記。`path` がこれらを指す場合は保存しない。
         others: Vec<PathBuf>,
     },
+    /// 言語サーバーの置き換えを後で照合するために、対象のパスが指すファイルを記録する
+    /// （ADR-0056）。内容は、`root` の中にあり、`open`（開いている文書のパス）のどれとも同じ
+    /// ファイルでない `targets` だけを読み込む。
+    SnapshotFiles {
+        request: RequestId,
+        root: PathBuf,
+        targets: Vec<PathBuf>,
+        open: Vec<PathBuf>,
+    },
     /// 複数ファイルの編集を検証して計画を作る（ADR-0051）。開いていないファイルは読み込む。
     PlanMultiFileEdit {
         request: RequestId,
@@ -353,6 +363,9 @@ pub enum WorkspaceEffect {
     StageMultiFileEdit {
         request: RequestId,
         plan: Arc<MultiFileEditPlan>,
+        /// 言語サーバーの置き換えの要求元。対象でなくても、ディスク上で変わっていないことを
+        /// 確かめる。
+        requester: Option<Box<FileMeta>>,
     },
     /// すべての一時ファイルを書き出した後に、対象が変わっていないことを確かめ直す。
     VerifyMultiFileEdit {
@@ -361,6 +374,8 @@ pub enum WorkspaceEffect {
         /// 開いている文書の解決した表記。開いていないファイルとして計画した対象を、別の表記で
         /// 開いていないことも確かめる。
         open: Vec<PathBuf>,
+        /// [`Self::StageMultiFileEdit`] と同じ。
+        requester: Option<Box<FileMeta>>,
     },
     /// 一時ファイルを置き換え先へ順に移す。呼び出し側は、最後まで実行する。
     CommitMultiFileEdit {
@@ -532,6 +547,10 @@ pub enum WorkspaceEvent {
         /// 保存を終えた時点で `path` にファイルがあるか。
         target_exists: bool,
     },
+    FilesSnapshotted {
+        request: RequestId,
+        snapshots: FileSnapshots,
+    },
     MultiFileEditPlanned {
         request: RequestId,
         /// リンクを解決したルート。
@@ -590,6 +609,7 @@ impl WorkspaceEffect {
             | Self::LoadConfig { request, .. }
             | Self::LoadHistory { request, .. }
             | Self::SaveHistory { request, .. }
+            | Self::SnapshotFiles { request, .. }
             | Self::PlanMultiFileEdit { request, .. }
             | Self::StageMultiFileEdit { request, .. }
             | Self::CommitMultiFileEdit { request, .. }
@@ -636,6 +656,7 @@ impl WorkspaceEffect {
             | Self::FileOperation { .. }
             | Self::LoadHistory { .. }
             | Self::SaveHistory { .. }
+            | Self::SnapshotFiles { .. }
             | Self::PlanMultiFileEdit { .. }
             | Self::StageMultiFileEdit { .. }
             | Self::CommitMultiFileEdit { .. }
@@ -856,6 +877,15 @@ impl WorkspaceEffect {
                     target_exists,
                 }
             }
+            Self::SnapshotFiles {
+                request,
+                root,
+                targets,
+                open,
+            } => WorkspaceEvent::FilesSnapshotted {
+                request,
+                snapshots: FileSnapshots::take(&root, targets, open),
+            },
             Self::PlanMultiFileEdit { request, job } => {
                 let (root, result) = MultiFileEditPlan::build(job);
                 WorkspaceEvent::MultiFileEditPlanned {
@@ -864,8 +894,12 @@ impl WorkspaceEffect {
                     result,
                 }
             }
-            Self::StageMultiFileEdit { request, plan } => {
-                let (result, leftover) = plan.stage();
+            Self::StageMultiFileEdit {
+                request,
+                plan,
+                requester,
+            } => {
+                let (result, leftover) = plan.stage(requester.as_deref());
                 WorkspaceEvent::MultiFileEditStaged {
                     request,
                     result,
@@ -876,9 +910,10 @@ impl WorkspaceEffect {
                 request,
                 plan,
                 open,
+                requester,
             } => WorkspaceEvent::MultiFileEditVerified {
                 request,
-                result: plan.verify_with_open(&open),
+                result: plan.verify_with_open(&open, requester.as_deref()),
             },
             Self::DiscardStagedEdit { request, staged } => WorkspaceEvent::StagedEditDiscarded {
                 request,

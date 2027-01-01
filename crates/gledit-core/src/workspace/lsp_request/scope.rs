@@ -81,6 +81,11 @@ impl Workspace {
         }
     }
 
+    /// `origin` を作った時点の文書を、本文を変えずに同じペインで表示しているか。
+    pub(in crate::workspace) fn shows(&self, origin: Origin) -> bool {
+        self.shown_document() == origin.shown
+    }
+
     fn shown_document(&self) -> ShownDocument {
         ShownDocument {
             pane: self.active_pane,
@@ -107,9 +112,10 @@ impl Workspace {
             LspRequestKind::Completion | LspRequestKind::CompletionResolve => {
                 RequestScope::Completion(self.origin())
             }
-            LspRequestKind::PrepareRename | LspRequestKind::Rename | LspRequestKind::CodeAction => {
-                RequestScope::Edit(self.origin())
-            }
+            LspRequestKind::PrepareRename
+            | LspRequestKind::Rename
+            | LspRequestKind::CodeAction
+            | LspRequestKind::CodeActionResolve => RequestScope::Edit(self.origin()),
         }
     }
 

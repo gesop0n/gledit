@@ -316,6 +316,12 @@ pub enum EditorCommand {
     OpenSymbolPicker,
     /// `<Space>S`。ワークスペース全体のシンボルの検索（ADR-0053）。
     OpenWorkspaceSymbolPicker,
+    /// `<Space>rn`。カーソル位置のシンボルのリネーム（ADR-0056）。
+    RenameSymbol,
+    /// リネームの入力欄の確定。
+    ConfirmRenameSymbol(String),
+    /// `<Space>ca`。カーソル位置か選択範囲のコードアクション（ADR-0056）。
+    CodeAction,
     /// `Ctrl+o`。移動履歴を1つ戻る。
     JumpBack,
     /// `Ctrl+i`。移動履歴を1つ進む。

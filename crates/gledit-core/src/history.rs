@@ -127,6 +127,16 @@ impl Splice {
         }
     }
 
+    /// 置き換える前の位置 `at` より前から置き換えるか。
+    pub(crate) fn starts_before(&self, at: ByteOffset) -> bool {
+        self.start < at.0
+    }
+
+    /// 置き換えが `at` より前だけを変える場合の、`at` の移った先。ほかの場合は `None`。
+    pub(crate) fn shift_after(&self, at: ByteOffset) -> Option<ByteOffset> {
+        (at.0 >= self.start + self.removed).then(|| ByteOffset(at.0 - self.removed + self.inserted))
+    }
+
     /// 置き換える前の位置 `at` と同じ文字を指す位置。置き換えた範囲の中は、置き換えた後の
     /// 範囲に収める。
     pub(crate) fn offset(&self, at: ByteOffset) -> ByteOffset {

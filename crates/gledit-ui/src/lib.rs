@@ -19,6 +19,7 @@ mod input;
 mod layout;
 mod lsp;
 mod motion;
+mod multi_edit_preview;
 mod open_dialog;
 mod open_request;
 mod pane_layout;
@@ -552,6 +553,7 @@ impl Render for GleditAppView {
             });
         let picker = self.picker_overlay(window, cx.entity());
         let replace_preview = self.replace_preview_overlay(cx.entity());
+        let edit_preview = self.edit_preview_overlay(window);
 
         div()
             .flex()
@@ -584,7 +586,8 @@ impl Render for GleditAppView {
                             .child(div().flex_1().min_w_0().h_full().child(content)),
                     )
                     .children(picker)
-                    .children(replace_preview),
+                    .children(replace_preview)
+                    .children(edit_preview),
             )
             .child(status_bar)
             .into_any_element()
@@ -637,6 +640,7 @@ impl InputField {
                 CommandLineKind::NewEntry => "New: ",
                 CommandLineKind::Rename => "Rename: ",
                 CommandLineKind::ProjectReplacement => "with: ",
+                CommandLineKind::RenameSymbol => "Rename symbol: ",
             },
             Self::PickerQuery => "> ",
         }

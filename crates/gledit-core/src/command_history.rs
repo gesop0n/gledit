@@ -179,7 +179,8 @@ impl CommandHistory {
             ),
             CommandLineKind::NewEntry
             | CommandLineKind::Rename
-            | CommandLineKind::ProjectReplacement => {}
+            | CommandLineKind::ProjectReplacement
+            | CommandLineKind::RenameSymbol => {}
         }
         for line in &added.ex {
             push(&mut self.ex.entries, line.clone());
@@ -220,7 +221,8 @@ impl CommandHistory {
             }
             CommandLineKind::NewEntry
             | CommandLineKind::Rename
-            | CommandLineKind::ProjectReplacement => None,
+            | CommandLineKind::ProjectReplacement
+            | CommandLineKind::RenameSymbol => None,
         }
     }
 

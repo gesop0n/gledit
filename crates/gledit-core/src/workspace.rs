@@ -21,6 +21,7 @@ mod jump;
 mod lifecycle;
 mod location;
 mod lsp;
+mod lsp_edit;
 mod lsp_request;
 mod motion;
 mod multi_edit;
@@ -95,6 +96,8 @@ mod lifecycle_tests;
 #[cfg(test)]
 mod location_tests;
 #[cfg(test)]
+mod lsp_edit_tests;
+#[cfg(test)]
 mod lsp_scope_tests;
 #[cfg(test)]
 mod lsp_sync_tests;
@@ -166,6 +169,7 @@ use git::{GitState, PendingRevert};
 use history_store::HistoryStore;
 use lifecycle::{CloseIntent, QUIT_CANCELED, Quit, QuitAfterSave};
 use lsp::LspState;
+use lsp_edit::LspEditState;
 use lsp_request::PendingLspRequest;
 use multi_edit::MultiFileEditState;
 use open::{ExternalOpens, PendingGoto, PendingOpen};
@@ -186,6 +190,7 @@ pub use file_tree::{
 };
 pub use focus::{Focus, LocationPickerKind, Overlay, PaneFocus};
 pub use git::{GitConfirmation, GitViewState};
+pub use multi_edit::EditReview;
 pub use picker::{FILE_LIMIT, PickerDiagnostic, PickerRow, PickerState};
 pub use popup::{PopupKind, ReadOnlyPopup};
 pub use substitute::SubstitutePrompt;
@@ -380,6 +385,8 @@ pub struct Workspace {
     multi_edit: MultiFileEditState,
     /// プロジェクト横断置換（ADR-0058）。
     project_replace: ProjectReplaceState,
+    /// 言語サーバーによるリネームとコードアクション（ADR-0056）。
+    lsp_edit: LspEditState,
     /// `:wqa` の実行中だけ値を持つ。
     quit_after_save: Option<QuitAfterSave>,
     effects: Vec<WorkspaceEffect>,
@@ -451,6 +458,7 @@ impl Workspace {
             file_operations: HashSet::new(),
             multi_edit: MultiFileEditState::default(),
             project_replace: ProjectReplaceState::default(),
+            lsp_edit: LspEditState::default(),
             quit_after_save: None,
             effects: Vec::new(),
             next_document_id: 2,
@@ -598,6 +606,10 @@ impl Workspace {
         self.refresh_diagnostics_picker();
         // 再読み込みや整形で本文が変わった文書のシンボルの一覧は閉じる。
         self.close_stale_symbol_picker();
+        // 名前の入力欄と編集の確認画面も、対象の本文や表示が変われば閉じる。
+        self.discard_stale_rename_input();
+        self.discard_stale_code_actions();
+        self.discard_stale_edit_review();
         // ピッカーを開く操作や、保存の完了でタブを閉じる処理の後も、確認を残さない。
         self.discard_stale_substitution();
         // プレビューの後に本文が変わるか、ほかの操作が編集の計画を置き換えた置換を閉じる。
@@ -862,15 +874,25 @@ impl Workspace {
         // 表示できなくなったポップアップが残っていても、`Esc` を消費させない。
         self.dismiss_stale_popup();
         self.dismiss_stale_completion();
+        // 準備を待つ一覧は、`Esc` の後には開かない。
+        if key.code == KeyCode::Escape && self.vim.mode() == VimMode::Normal {
+            self.drop_code_action_listing();
+        }
         if self.popup.take().is_some() && key.code == KeyCode::Escape {
             return VimOutcome::Consumed;
         }
         self.discard_stale_substitution();
+        self.discard_stale_rename_input();
+        self.discard_stale_code_actions();
+        self.discard_stale_edit_review();
         if self.picker.is_some() {
             return self.handle_picker_key(key);
         }
         if self.is_project_replace_active() {
             return self.handle_project_replace_key(key);
+        }
+        if self.edit_review().is_some() {
+            return self.handle_edit_review_key(key);
         }
         if self.is_confirming_substitute() {
             return self.handle_substitute_key(key);
@@ -1023,6 +1045,9 @@ impl Workspace {
                     | EditorCommand::RevertHunk
                     | EditorCommand::OpenSymbolPicker
                     | EditorCommand::OpenWorkspaceSymbolPicker
+                    | EditorCommand::RenameSymbol
+                    | EditorCommand::ConfirmRenameSymbol(_)
+                    | EditorCommand::CodeAction
             )
         {
             self.clear_status();
@@ -1109,6 +1134,12 @@ impl Workspace {
             EditorCommand::OpenDiagnosticsPicker => self.open_diagnostics_picker(),
             EditorCommand::OpenSymbolPicker => self.request_document_symbols(),
             EditorCommand::OpenWorkspaceSymbolPicker => self.open_workspace_symbol_picker(),
+            EditorCommand::RenameSymbol => self.start_rename(),
+            EditorCommand::ConfirmRenameSymbol(name) => {
+                self.command_composition = None;
+                self.confirm_rename(&name);
+            }
+            EditorCommand::CodeAction => self.request_code_actions(),
             EditorCommand::NextTab { index: None } => self.cycle_tabs(1),
             EditorCommand::NextTab { index: Some(index) } => self.go_to_tab(index),
             EditorCommand::PreviousTab { count } => self.cycle_tabs(-(count as isize)),

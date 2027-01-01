@@ -215,6 +215,8 @@ impl GleditAppView {
                 workspace.overlay(),
                 workspace.active_view_id(),
                 workspace.view().selection(),
+                // `prepareRename` の応答は、モードを変えて名前の入力欄を開く。
+                workspace.vim().mode(),
             )
         };
         let before = place(&self.workspace);

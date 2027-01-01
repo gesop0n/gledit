@@ -95,7 +95,7 @@ pub use lsp::{
     ServerGeneration, encode_frame, file_uri, path_from_file_uri,
 };
 pub use multi_edit::{
-    FailedFile, FileEdits, MULTI_FILE_EDIT_COUNT_LIMIT, MULTI_FILE_EDIT_FILE_LIMIT,
+    FailedFile, FileEdits, FileSnapshots, MULTI_FILE_EDIT_COUNT_LIMIT, MULTI_FILE_EDIT_FILE_LIMIT,
     MULTI_FILE_EDIT_FILE_SIZE_LIMIT, MULTI_FILE_EDIT_TOTAL_SIZE_LIMIT, MultiFileEditError,
     MultiFileEditOutcome, MultiFileEditPlan, MultiFileEditPreview, MultiFileEditReport,
     PlanRequest, PreviewFile, RangeError, SourceEdits, StagedEdit, Utf16Edit, Utf16Position,
@@ -130,11 +130,11 @@ pub use vim::{
 };
 pub use virtual_text::{Replacement, VirtualText, utf16_offset_to_str_byte};
 pub use workspace::{
-    CompletionMenu, CompletionRow, DiagnosticCounts, FILE_LIMIT, FILE_TREE_DEFAULT_WIDTH,
-    FILE_TREE_INDENT, FILE_TREE_MARKER_COLUMNS, FILE_TREE_MIN_WIDTH, FILE_TREE_PADDING,
-    FILE_TREE_WIDTH_STEP, FileTreeView, Focus, GitConfirmation, GitViewState, LocationPickerKind,
-    Overlay, PaneFocus, PickerDiagnostic, PickerRow, PickerState, PopupKind, ReadOnlyPopup,
-    SubstitutePrompt, TabSummary, Workspace,
+    CompletionMenu, CompletionRow, DiagnosticCounts, EditReview, FILE_LIMIT,
+    FILE_TREE_DEFAULT_WIDTH, FILE_TREE_INDENT, FILE_TREE_MARKER_COLUMNS, FILE_TREE_MIN_WIDTH,
+    FILE_TREE_PADDING, FILE_TREE_WIDTH_STEP, FileTreeView, Focus, GitConfirmation, GitViewState,
+    LocationPickerKind, Overlay, PaneFocus, PickerDiagnostic, PickerRow, PickerState, PopupKind,
+    ReadOnlyPopup, SubstitutePrompt, TabSummary, Workspace,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

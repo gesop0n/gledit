@@ -18,6 +18,10 @@ pub(super) enum PendingPrefix {
     Leader,
     /// `<Space>h` の後の、ハンクの操作を選ぶキー待ち。
     LeaderHunk,
+    /// `<Space>r` の後のキー待ち。
+    LeaderRename,
+    /// `<Space>c` の後のキー待ち。
+    LeaderCode,
     /// `"` の後の、レジスタ名の待ち。
     Register,
     /// `Ctrl+w` の後の、ペイン操作を選ぶキー待ち。
@@ -43,6 +47,8 @@ impl PendingPrefix {
             Self::Z => "z",
             Self::Leader => "Space",
             Self::LeaderHunk => "Space h",
+            Self::LeaderRename => "Space r",
+            Self::LeaderCode => "Space c",
             Self::Register => "\"",
             Self::Window => "Ctrl+w",
             Self::Bracket { forward: true } => "]",

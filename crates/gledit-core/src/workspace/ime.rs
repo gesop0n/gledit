@@ -27,9 +27,9 @@ impl Workspace {
         match self.active_focus() {
             // Gitのペインと置換の確認やプレビューはテキスト入力を受け付けないため、入力先は本文の
             // ままになる。
-            Focus::Overlay(Overlay::ReplacePreview) | Focus::ConfirmSubstitute | Focus::Pane(_) => {
-                InputTarget::Document
-            }
+            Focus::Overlay(Overlay::ReplacePreview | Overlay::EditPreview)
+            | Focus::ConfirmSubstitute
+            | Focus::Pane(_) => InputTarget::Document,
             Focus::Overlay(_) => InputTarget::PickerQuery,
             Focus::CommandLine => InputTarget::CommandLine,
         }

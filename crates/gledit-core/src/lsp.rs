@@ -1,13 +1,14 @@
 //! 常駐する言語サーバーとの接続を管理する、純同期の状態機械（ADR-0020）と、文書同期の
 //! 通知（ADR-0022）、位置の応答の解釈（ADR-0024、ADR-0030）、サーバーの対応機能（ADR-0028）、
 //! ホバーの応答の解釈（ADR-0032）、ドキュメント内シンボルの応答の解釈（ADR-0045）、要求の
-//! 取り消し（ADR-0052）、ワークスペースシンボルの応答の解釈（ADR-0053）、補完の応答の解釈
-//! （ADR-0057）。
+//! 取り消し（ADR-0052）、ワークスペースシンボルの応答の解釈（ADR-0053）、コードアクションと
+//! `WorkspaceEdit` の応答の解釈（ADR-0056）、補完の応答の解釈（ADR-0057）。
 //!
 //! このクレートはプロセスを起動しない。状態機械は [`LspCommand`] で起動、送信、停止を指示し、
 //! 呼び出し側がその結果を [`LspEvent`] として返す。
 
 mod capabilities;
+mod code_action;
 mod completion;
 mod diagnostics;
 mod hover;
@@ -16,6 +17,7 @@ mod rpc;
 mod symbols;
 mod sync;
 mod uri;
+mod workspace_edit;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -25,9 +27,11 @@ use serde_json::{Value, json};
 
 pub(crate) use capabilities::LspRequestKind;
 pub use capabilities::{CodeActionOptions, CompletionOptions, RenameOptions, ServerCapabilities};
+pub(crate) use code_action::{CodeAction, has_command, parse_code_actions};
 pub(crate) use completion::{
     AdditionalEdits, CompletionEntry, MAX_INSERT_BYTES, parse_additional_edits, parse_completion,
 };
+pub(crate) use diagnostics::SourcePosition;
 pub use diagnostics::{DiagnosticSeverity, DocumentDiagnostic, DocumentDiagnostics};
 pub(crate) use diagnostics::{PublishedDiagnostics, parse_publish_diagnostics};
 pub(crate) use hover::parse_hover;
@@ -40,6 +44,7 @@ pub(crate) use sync::{
     LspContentChange, PendingLspChanges, SyncKind, TextDocumentSync, language_id,
 };
 pub use uri::{file_uri, path_from_file_uri};
+pub(crate) use workspace_edit::parse_workspace_edit;
 
 use crate::config::{Config, LspSpec};
 use crate::effect::RequestId;
@@ -228,6 +233,8 @@ pub(crate) struct ReadyServer {
     pub(crate) id: LspServerId,
     pub(crate) generation: ServerGeneration,
     pub(crate) capabilities: ServerCapabilities,
+    /// LSPプロジェクトルート。
+    pub(crate) root: PathBuf,
 }
 
 /// サーバーへリクエストを送れるかの判定。
@@ -270,6 +277,7 @@ impl LspManager {
                 id: server.id,
                 generation: server.generation,
                 capabilities: server.capabilities.clone(),
+                root: server.key.root.clone(),
             }),
             // `initialize` に失敗したサーバーは、終了を待つ間も失敗として扱う。
             LspServerState::Stopping if !server.fails_after_exit => Availability::Starting,
@@ -756,6 +764,8 @@ fn initialize_params(root: &Path) -> Value {
                 "configuration": true,
                 // 宣言しないと、サーバーは `Array`（18）より後の種別を返さないことがある。
                 "symbol": {"symbolKind": {"valueSet": (1..=26).collect::<Vec<u8>>()}},
+                // 宣言しないと、サーバーは文書のバージョンを付けた `documentChanges` を返さない。
+                "workspaceEdit": {"documentChanges": true},
             },
             "textDocument": {
                 "synchronization": {"didSave": true},
@@ -771,6 +781,23 @@ fn initialize_params(root: &Path) -> Value {
                     "hierarchicalDocumentSymbolSupport": true,
                     // 宣言しないと、サーバーは `Array`（18）より後の種別を返さないことがある。
                     "symbolKind": {"valueSet": (1..=26).collect::<Vec<u8>>()},
+                },
+                "rename": {"prepareSupport": true},
+                "codeAction": {
+                    // 宣言しないと、サーバーは `Command` だけを返すことがある。
+                    "codeActionLiteralSupport": {"codeActionKind": {"valueSet": [
+                        "",
+                        "quickfix",
+                        "refactor",
+                        "refactor.extract",
+                        "refactor.inline",
+                        "refactor.rewrite",
+                        "source",
+                        "source.organizeImports",
+                    ]}},
+                    "resolveSupport": {"properties": ["edit"]},
+                    // `data` を `codeAction/resolve` で返せないと、省いた編集を返さないサーバーがある。
+                    "dataSupport": true,
                 },
             },
         },

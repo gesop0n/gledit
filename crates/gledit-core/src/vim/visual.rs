@@ -17,6 +17,12 @@ impl VimState {
             return VimOutcome::Command(EditorCommand::ExitVisual);
         }
 
+        match self.pending.prefix {
+            Some(PendingPrefix::Leader) => return self.handle_visual_leader_key(key),
+            Some(PendingPrefix::LeaderCode) => return self.handle_leader_code_key(key),
+            _ => {}
+        }
+
         if let Some(outcome) = self.consume_prefix_or_count(key, true) {
             return outcome;
         }
@@ -74,6 +80,10 @@ impl VimState {
                 } else {
                     Operator::Dedent { levels }
                 })
+            }
+            ' ' if self.pending.is_empty() => {
+                self.pending.prefix = Some(PendingPrefix::Leader);
+                VimOutcome::Pending
             }
             'i' => {
                 self.pending.prefix = Some(PendingPrefix::InnerObject);

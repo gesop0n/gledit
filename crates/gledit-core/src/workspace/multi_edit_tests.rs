@@ -1802,6 +1802,24 @@ fn a_byte_range_that_splits_a_crlf_is_rejected_whether_or_not_the_file_is_open()
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_large_unopened_file_is_rejected_by_its_size_without_being_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, mut ws) = project(&[("a.txt", "")], &[]);
+    let a = dir.0.join("a.txt");
+    fs::write(&a, "x".repeat(MULTI_FILE_EDIT_FILE_SIZE_LIMIT + 1)).unwrap();
+    // 読み込もうとすると、権限のエラーになる。
+    fs::set_permissions(&a, fs::Permissions::from_mode(0o200)).unwrap();
+
+    plan(&mut ws, vec![mark(&a)]);
+
+    assert_eq!(
+        *canceled(&ws),
+        MultiFileEditError::FileTooLarge(canonical(&a))
+    );
+}
+
 #[test]
 fn an_open_file_replaced_with_a_large_one_is_rejected_by_its_size() {
     for at in [At::Planned, At::Staged] {

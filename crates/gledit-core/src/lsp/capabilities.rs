@@ -6,13 +6,6 @@ use super::TextDocumentSync;
 
 /// 利用者の操作で起動するリクエストの種別。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Phase 6Bが接続するまで、一部の種別を作る呼び出し元がない"
-    )
-)]
 pub(crate) enum LspRequestKind {
     Definition,
     References,
@@ -27,6 +20,7 @@ pub(crate) enum LspRequestKind {
     PrepareRename,
     Rename,
     CodeAction,
+    CodeActionResolve,
 }
 
 impl LspRequestKind {
@@ -44,6 +38,7 @@ impl LspRequestKind {
             Self::PrepareRename => "textDocument/prepareRename",
             Self::Rename => "textDocument/rename",
             Self::CodeAction => "textDocument/codeAction",
+            Self::CodeActionResolve => "codeAction/resolve",
         }
     }
 
@@ -62,6 +57,7 @@ impl LspRequestKind {
             Self::PrepareRename => "prepare rename",
             Self::Rename => "rename",
             Self::CodeAction => "code action",
+            Self::CodeActionResolve => "resolve code action",
         }
     }
 }
@@ -162,6 +158,9 @@ impl ServerCapabilities {
             }
             LspRequestKind::Rename => self.rename.is_some(),
             LspRequestKind::CodeAction => self.code_action.is_some(),
+            LspRequestKind::CodeActionResolve => self
+                .code_action
+                .is_some_and(|action| action.resolve_provider),
         }
     }
 }

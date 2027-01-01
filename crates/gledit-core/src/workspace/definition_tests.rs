@@ -44,7 +44,7 @@ pub(super) struct Session {
 
 impl Session {
     /// `files` を作り、最初のファイルを開く。サーバーは起動を指示されたままになる。
-    fn open(files: &[(&str, &str)]) -> Self {
+    pub(super) fn open(files: &[(&str, &str)]) -> Self {
         let dir = TempDir::new();
         let root = dir.0.canonicalize().expect("canonical root");
         for (name, content) in files {
@@ -186,7 +186,7 @@ impl Session {
         });
     }
 
-    fn make_ready(&mut self, capabilities: Value) {
+    pub(super) fn make_ready(&mut self, capabilities: Value) {
         self.spawned();
         let id = request_id(&self.sent, "initialize");
         self.message(response(id, json!({"capabilities": capabilities})));

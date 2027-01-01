@@ -182,6 +182,7 @@ fn expected_method(kind: LspRequestKind) -> &'static str {
         LspRequestKind::PrepareRename => "textDocument/prepareRename",
         LspRequestKind::Rename => "textDocument/rename",
         LspRequestKind::CodeAction => "textDocument/codeAction",
+        LspRequestKind::CodeActionResolve => "codeAction/resolve",
     }
 }
 

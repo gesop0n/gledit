@@ -15,17 +15,19 @@ use std::sync::Arc;
 
 use super::files::SaveTarget;
 use super::lifecycle::QUIT_CANCELED;
-use super::{DiskState, Workspace};
+use super::lsp_request::Origin;
+use super::{DiskState, PaneFocus, Workspace};
 use crate::editor::clamp_normal_cursor;
 use crate::effect::{RequestId, WorkspaceEffect};
+use crate::file_io::FileMeta;
 use crate::history::TextEdit;
 use crate::multi_edit::{
     FailedFile, FileEdits, MultiFileEditError, MultiFileEditOutcome, MultiFileEditPlan,
     MultiFileEditPreview, MultiFileEditReport, OpenDocument, PlanInput, PlanRequest, PlannedTarget,
-    StagedEdit,
+    Requester, ServerCopy, ServerEdit, StagedEdit,
 };
 use crate::selection::Selection;
-use crate::vim::VimMode;
+use crate::vim::{KeyCode, KeyEvent, VimMode, VimOutcome};
 use crate::{DocumentId, ViewId};
 
 /// 同時に扱う編集は1件だけ。
@@ -36,6 +38,31 @@ pub(super) struct MultiFileEditState {
     outcome: Option<MultiFileEditOutcome>,
     /// 一時ファイルの削除を終えていない要求。準備中に破棄した要求は、結果が届くまで含む。
     cleanups: HashSet<RequestId>,
+    /// 計画ができたら確認画面を開く要求（ADR-0056）。適用か取り消しで消す。
+    review: Option<Review>,
+    /// 直前の要求が言語サーバーの置き換えの場合の要求元。適用を終えるまで確かめる。
+    requester: Option<Requester>,
+}
+
+#[derive(Debug)]
+struct Review {
+    title: String,
+    /// 確認を要求した時点の表示。
+    origin: Origin,
+    /// 選択中のファイルの行。
+    selected: usize,
+}
+
+/// 適用の確認を待っている編集の表示内容。
+#[derive(Debug, Clone, Copy)]
+pub struct EditReview<'a> {
+    /// 編集を指示した操作の名前。
+    pub title: &'a str,
+    /// ファイルのパスを相対表示する基準のディレクトリ。
+    pub root: &'a Path,
+    pub preview: &'a MultiFileEditPreview,
+    /// 選択中のファイルの行。
+    pub selected: usize,
 }
 
 impl MultiFileEditState {
@@ -117,6 +144,16 @@ impl Workspace {
     /// 結果は [`Self::multi_file_edit_preview`] か [`Self::multi_file_edit_outcome`] で確かめる。
     /// 適用していない計画は置き換える。適用中は受け付けずに `false` を返す。
     pub fn plan_multi_file_edit(&mut self, root: &Path, files: Vec<FileEdits>) -> bool {
+        self.request_plan(root, files, None)
+    }
+
+    /// `server` は、置き換えが言語サーバーの返した内容の場合の前提（ADR-0056）。
+    fn request_plan(
+        &mut self,
+        root: &Path,
+        files: Vec<FileEdits>,
+        server: Option<ServerEdit>,
+    ) -> bool {
         if self.multi_edit.is_applying() {
             self.report_failure("Another edit is being applied".to_string());
             return false;
@@ -145,12 +182,122 @@ impl Workspace {
         let request = self.alloc_request_id();
         self.multi_edit.phase = Phase::Planning(request);
         self.multi_edit.outcome = None;
+        self.multi_edit.review = None;
+        self.multi_edit.requester = server.as_ref().and_then(|server| server.requester.clone());
         let root = self.resolve_path(root);
         self.effects.push(WorkspaceEffect::PlanMultiFileEdit {
             request,
-            job: PlanRequest { root, files, open },
+            job: PlanRequest {
+                root,
+                files,
+                open,
+                server,
+            },
         });
         true
+    }
+
+    /// [`Self::plan_multi_file_edit`] の計画ができたら、`title` の操作の確認画面を開く。
+    /// 確認画面では `y` か `Enter` で適用し、`n` か `Esc` で取り消す。`server` は、言語サーバーが
+    /// 返した置き換えの前提。
+    pub(super) fn review_multi_file_edit(
+        &mut self,
+        title: String,
+        root: &Path,
+        files: Vec<FileEdits>,
+        server: Option<ServerEdit>,
+    ) {
+        let origin = self.origin();
+        if self.request_plan(root, files, server) {
+            self.multi_edit.review = Some(Review {
+                title,
+                origin,
+                selected: 0,
+            });
+        }
+    }
+
+    /// 開いている確認画面の内容。
+    pub fn edit_review(&self) -> Option<EditReview<'_>> {
+        let review = self.multi_edit.review.as_ref()?;
+        match &self.multi_edit.phase {
+            Phase::Planned { plan, preview, .. } => Some(EditReview {
+                title: &review.title,
+                root: &plan.root,
+                preview,
+                selected: review.selected,
+            }),
+            _ => None,
+        }
+    }
+
+    pub(super) fn handle_edit_review_key(&mut self, key: KeyEvent) -> VimOutcome {
+        let modifiers = key.modifiers;
+        if modifiers.meta {
+            return VimOutcome::Consumed;
+        }
+        match key.code {
+            KeyCode::Enter => {
+                self.apply_multi_file_edit();
+            }
+            KeyCode::Char('y') if !modifiers.ctrl => {
+                self.apply_multi_file_edit();
+            }
+            KeyCode::Escape => self.cancel_multi_file_edit(),
+            KeyCode::Char('n') if !modifiers.ctrl => self.cancel_multi_file_edit(),
+            KeyCode::Down | KeyCode::Char('j') => self.move_edit_review_selection(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_edit_review_selection(-1),
+            KeyCode::Char('n') => self.move_edit_review_selection(1),
+            KeyCode::Char('p') if modifiers.ctrl => self.move_edit_review_selection(-1),
+            _ => {}
+        }
+        VimOutcome::Consumed
+    }
+
+    fn move_edit_review_selection(&mut self, offset: isize) {
+        let Some(count) = self.edit_review().map(|review| review.preview.files.len()) else {
+            return;
+        };
+        if let Some(review) = &mut self.multi_edit.review {
+            review.selected = review
+                .selected
+                .saturating_add_signed(offset)
+                .min(count.saturating_sub(1));
+        }
+    }
+
+    /// 確認画面を開く要求があれば、取り消す。
+    pub(super) fn close_edit_review(&mut self) {
+        if self.multi_edit.review.is_some() {
+            self.cancel_multi_file_edit();
+        }
+    }
+
+    /// 確認画面を開いた後に、対象の表示かフォーカスが変わった場合と、要求元が適用できない状態に
+    /// なった場合は閉じる。
+    pub(super) fn discard_stale_edit_review(&mut self) {
+        let Some(EditReview { title, root, .. }) = self.edit_review() else {
+            return;
+        };
+        let Some(review) = &self.multi_edit.review else {
+            return;
+        };
+        let message = match self.check_requester() {
+            Err(error) => format!(
+                "{title} canceled, nothing changed: {}",
+                described(&error, root)
+            ),
+            Ok(())
+                if self.shows(review.origin)
+                    && self.pane_focus == PaneFocus::Editor
+                    && self.vim.mode() == VimMode::Normal =>
+            {
+                return;
+            }
+            Ok(()) => format!("{title} canceled, nothing changed"),
+        };
+        self.cancel_multi_file_edit();
+        self.report_lsp_request(message);
     }
 
     /// 適用を待っている計画の内容。
@@ -181,6 +328,7 @@ impl Workspace {
                 return false;
             }
         };
+        self.multi_edit.review = None;
         let canceled = self.cancel_waiting_quit();
         if !self.showing_save_error {
             self.clear_status();
@@ -203,6 +351,7 @@ impl Workspace {
 
     /// 文書とファイルを変更する前の編集を破棄する。置き換えを始めた後は何もしない。
     pub fn cancel_multi_file_edit(&mut self) {
+        self.multi_edit.review = None;
         match std::mem::take(&mut self.multi_edit.phase) {
             // 一時ファイルは、準備の結果が届いてから削除する。
             Phase::Staging {
@@ -265,6 +414,7 @@ impl Workspace {
         self.effects.push(WorkspaceEffect::StageMultiFileEdit {
             request,
             plan: Arc::clone(&plan),
+            requester: self.requester_file(),
         });
         self.multi_edit.phase = Phase::Staging {
             request,
@@ -292,6 +442,16 @@ impl Workspace {
         // ファイルツリーの操作は、対象のパスを変更することがある。
         if !self.file_operations.is_empty() {
             return Err(MultiFileEditError::FileOperationInProgress);
+        }
+        self.check_requester()?;
+        // 保存中の要求元は、ディスクの内容が定まらない。確認画面は、保存しても閉じない。
+        if let Some(requester) = &self.multi_edit.requester
+            && self
+                .documents
+                .get(&requester.document)
+                .is_some_and(|entry| entry.is_saving())
+        {
+            return Err(MultiFileEditError::Saving(requester.path.clone()));
         }
         // この編集の予約はファイルの数だけあるため、先に除いておく。
         let own: HashSet<&RequestId> = own.iter().collect();
@@ -346,6 +506,44 @@ impl Workspace {
         Ok(())
     }
 
+    /// 要求元のファイルについて、文書が現在認識しているディスクの内容。ディスクが変わって
+    /// いないことは、ファイルを参照する側で確かめる。
+    fn requester_file(&self) -> Option<Box<FileMeta>> {
+        let requester = self.multi_edit.requester.as_ref()?;
+        let file = self.documents.get(&requester.document)?.file.clone()?;
+        Some(Box::new(file))
+    }
+
+    /// 言語サーバーの置き換えは、対象に含まない要求元の内容からも決まるため、要求元を確かめる。
+    fn check_requester(&self) -> Result<(), MultiFileEditError> {
+        let Some(requester) = &self.multi_edit.requester else {
+            return Ok(());
+        };
+        let path = || requester.path.clone();
+        let entry = self
+            .documents
+            .get(&requester.document)
+            .filter(|entry| {
+                entry
+                    .file
+                    .as_ref()
+                    .is_some_and(|file| file.canonical_path == requester.path)
+            })
+            .ok_or_else(|| MultiFileEditError::OpenStateChanged(path()))?;
+        // 再読み込みで本文が変わった場合も、理由はディスクの変更として知らせる。
+        if entry.disk != DiskState::InSync || entry.reload.is_some() {
+            return Err(MultiFileEditError::ExternalChange(path()));
+        }
+        if entry.document.revision() != requester.revision {
+            return Err(MultiFileEditError::DocumentChanged(path()));
+        }
+        match self.server_copy(requester.server, requester.generation, requester.document) {
+            ServerCopy::Unsaved => Err(MultiFileEditError::UnsavedChanges(path())),
+            ServerCopy::Outdated => Err(MultiFileEditError::OutdatedServerText(path())),
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn on_multi_file_edit_planned(
         &mut self,
         request: RequestId,
@@ -358,6 +556,20 @@ impl Workspace {
         match result {
             Ok(plan) => {
                 let preview = plan.preview();
+                if let Some(review) = &self.multi_edit.review {
+                    let interrupted = !self.is_idle() || !self.shows(review.origin);
+                    let message = if preview.files.is_empty() {
+                        Some(format!("{}: no changes", review.title))
+                    } else {
+                        interrupted.then(|| format!("{} canceled, nothing changed", review.title))
+                    };
+                    if let Some(message) = message {
+                        self.multi_edit.review = None;
+                        self.multi_edit.phase = Phase::Idle;
+                        self.report_lsp_request(message);
+                        return;
+                    }
+                }
                 self.multi_edit.phase = Phase::Planned {
                     request,
                     plan: Arc::new(plan),
@@ -366,7 +578,19 @@ impl Workspace {
             }
             Err(error) => {
                 self.multi_edit.phase = Phase::Idle;
-                self.cancel_multi_file_edit_with(error, &root);
+                match self.multi_edit.review.take() {
+                    // 確認画面を開く前の中止は、指示した操作の名前で知らせる。
+                    Some(review) => {
+                        self.cancel_pending_closes();
+                        self.report_lsp_request(format!(
+                            "{} canceled, nothing changed: {}",
+                            review.title,
+                            described(&error, &root)
+                        ));
+                        self.multi_edit.outcome = Some(MultiFileEditOutcome::Canceled(error));
+                    }
+                    None => self.cancel_multi_file_edit_with(error, &root),
+                }
             }
         }
     }
@@ -429,6 +653,7 @@ impl Workspace {
             request,
             plan: Arc::clone(&plan),
             open: open.clone(),
+            requester: self.requester_file(),
         });
         self.multi_edit.phase = Phase::Verifying {
             request,
@@ -450,20 +675,20 @@ impl Workspace {
         request: RequestId,
         result: Result<(), MultiFileEditError>,
     ) {
-        let (plan, reservations, staged, checked) = match std::mem::take(&mut self.multi_edit.phase)
-        {
-            Phase::Verifying {
-                request: current,
-                plan,
-                reservations,
-                staged,
-                open,
-            } if current == request => (plan, reservations, staged, open),
-            other => {
-                self.multi_edit.phase = other;
-                return;
-            }
-        };
+        let (plan, reservations, mut staged, checked) =
+            match std::mem::take(&mut self.multi_edit.phase) {
+                Phase::Verifying {
+                    request: current,
+                    plan,
+                    reservations,
+                    staged,
+                    open,
+                } if current == request => (plan, reservations, staged, open),
+                other => {
+                    self.multi_edit.phase = other;
+                    return;
+                }
+            };
         if let Err(error) = result.and_then(|()| self.check_multi_file_edit(&plan, &reservations)) {
             self.cancel_multi_file_edit_with(error, &plan.root);
             self.discard_staged_edit(staged);
@@ -506,6 +731,7 @@ impl Workspace {
             self.release_multi_file_reservations(reservations, false);
             return;
         }
+        staged.require(self.requester_file());
         let request = self.alloc_request_id();
         self.effects
             .push(WorkspaceEffect::CommitMultiFileEdit { request, staged });
@@ -651,10 +877,7 @@ impl Workspace {
     fn cancel_multi_file_edit_with(&mut self, error: MultiFileEditError, root: &Path) {
         // 保存の完了後に終了するかタブを閉じると、中止したことを利用者が確認できない。
         self.cancel_pending_closes();
-        let reason = match error.path() {
-            Some(path) => format!("{}: {}", shown(path, root), error.reason()),
-            None => error.reason(),
-        };
+        let reason = described(&error, root);
         self.report_attempt_failure(format!("Edit canceled, nothing changed: {reason}"));
         self.showing_save_error = true;
         self.multi_edit.outcome = Some(MultiFileEditOutcome::Canceled(error));
@@ -678,6 +901,14 @@ impl Workspace {
             self.status_message = Some(message);
         }
         self.multi_edit.outcome = Some(MultiFileEditOutcome::Applied(report));
+    }
+}
+
+/// ステータスメッセージに表示する、中止した理由。
+fn described(error: &MultiFileEditError, root: &Path) -> String {
+    match error.path() {
+        Some(path) => format!("{}: {}", shown(path, root), error.reason()),
+        None => error.reason(),
     }
 }
 

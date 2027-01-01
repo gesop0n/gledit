@@ -205,6 +205,14 @@ pub(crate) fn search_word(
         .or_else(|| find(WordKind::Punctuation).map(|run| (run.start..run.end, false)))
 }
 
+/// カーソル位置の単語。カーソル位置が単語の文字でなければ `None`。
+pub(crate) fn word_at(buf: &TextBuffer, cursor: ByteOffset) -> Option<Range<ByteOffset>> {
+    line_runs(buf, buf.byte_to_point(cursor).line)
+        .into_iter()
+        .find(|run| run.kind == WordKind::Word && (run.start..run.end).contains(&cursor))
+        .map(|run| run.start..run.end)
+}
+
 /// Range of the `iw` (or `aw` when `around`) text object under `cursor`, extended over `count`
 /// objects, or `None` when there are not that many. For `iw` the blanks between words count too;
 /// for `aw` only words count. Line breaks never count.

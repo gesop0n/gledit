@@ -83,10 +83,10 @@ impl Workspace {
                 return self.show_completion(result, server, generation);
             }
             LspRequestKind::CompletionResolve => return self.accept_resolved_completion(result),
-            // 反映する画面と操作は、Phase 6Bで追加する。
-            LspRequestKind::PrepareRename | LspRequestKind::Rename | LspRequestKind::CodeAction => {
-                return;
-            }
+            LspRequestKind::PrepareRename => return self.on_prepare_rename(result),
+            LspRequestKind::Rename => return self.on_rename(result),
+            LspRequestKind::CodeAction => return self.show_code_actions(result),
+            LspRequestKind::CodeActionResolve => return self.on_code_action_resolved(result),
         };
         self.apply_locations(kind, list, result);
     }

@@ -7,6 +7,8 @@
 //! 編集の位置は、ファイルに保存される内容（末尾の改行を含む）で表す。開いている文書では、
 //! 言語サーバーへ送る本文と同じである（ADR-0022）。
 
+mod server_edit;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
@@ -16,11 +18,14 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+pub use server_edit::FileSnapshots;
+pub(crate) use server_edit::{Requester, ServerCopy, ServerEdit};
+
 use crate::buffer::TextSnapshot;
 use crate::editor::with_line_breaks;
 use crate::file_io::{
-    FileFingerprint, FileFormat, FileIoError, FileMeta, FinalNewline, LineEnding, create_temp_file,
-    normalize_path, unique_temp_path,
+    ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, FinalNewline, LineEnding,
+    check_external_change, create_temp_file, normalize_path, unique_temp_path,
 };
 use crate::history::TextEdit;
 use crate::position::ByteOffset;
@@ -113,6 +118,16 @@ pub enum MultiFileEditError {
     NulInNewText(PathBuf),
     /// ファイル末尾の改行の有無が変わる。
     FinalNewline(PathBuf),
+    /// 言語サーバーの置き換えが、同じファイルを2回指定している。
+    RepeatedDocument(PathBuf),
+    /// 言語サーバーへ要求した後に、文書が編集されたか開かれた。
+    ChangedSinceRequest(PathBuf),
+    /// 言語サーバーが、送った本文より前のバージョンを前提にしている。
+    OldServerVersion(PathBuf),
+    /// 言語サーバーが知らない未保存の変更がある。
+    UnsavedChanges(PathBuf),
+    /// 言語サーバーが持つ本文が、開いている文書の本文より古い。
+    OutdatedServerText(PathBuf),
     /// 計画を作った後に、文書が編集された。
     DocumentChanged(PathBuf),
     /// 計画を作った後に、ファイルが開かれたか閉じられた。
@@ -151,6 +166,11 @@ impl MultiFileEditError {
             | Self::InvalidRange { path, .. }
             | Self::NulInNewText(path)
             | Self::FinalNewline(path)
+            | Self::RepeatedDocument(path)
+            | Self::ChangedSinceRequest(path)
+            | Self::OldServerVersion(path)
+            | Self::UnsavedChanges(path)
+            | Self::OutdatedServerText(path)
             | Self::DocumentChanged(path)
             | Self::OpenStateChanged(path)
             | Self::Saving(path)
@@ -186,6 +206,15 @@ impl MultiFileEditError {
             .to_string(),
             Self::NulInNewText(_) => "replacement contains a NUL byte".to_string(),
             Self::FinalNewline(_) => "edit would change the final newline".to_string(),
+            Self::RepeatedDocument(_) => "it lists the same document twice".to_string(),
+            Self::ChangedSinceRequest(_) => "buffer changed".to_string(),
+            Self::OldServerVersion(_) => "the server edited an old version".to_string(),
+            Self::UnsavedChanges(_) => {
+                "unsaved changes are unknown to the language server".to_string()
+            }
+            Self::OutdatedServerText(_) => {
+                "the language server does not have the current content".to_string()
+            }
             Self::DocumentChanged(_) => "buffer changed after the edit was planned".to_string(),
             Self::OpenStateChanged(_) => {
                 "file was opened or closed after the edit was planned".to_string()
@@ -307,6 +336,8 @@ pub struct PlanRequest {
     pub(crate) root: PathBuf,
     pub(crate) files: Vec<PlanInput>,
     pub(crate) open: Vec<OpenDocument>,
+    /// 言語サーバーが返した置き換えの場合の前提（ADR-0056）。行末を超える列は行末にそろえる。
+    pub(crate) server: Option<ServerEdit>,
 }
 
 #[derive(Debug)]
@@ -416,11 +447,13 @@ impl MultiFileEditPlan {
     /// 1つ目の戻り値は、リンクを解決したルート。
     pub(crate) fn build(request: PlanRequest) -> (PathBuf, Result<Self, MultiFileEditError>) {
         let root = normalize_path(&request.root);
-        let plan =
-            Self::plan_files(&root, request.files, &request.open).map(|files| MultiFileEditPlan {
+        let server = request.server.as_ref();
+        let plan = Self::plan_files(&root, request.files, &request.open, server).map(|files| {
+            MultiFileEditPlan {
                 root: root.clone(),
                 files,
-            });
+            }
+        });
         (root, plan)
     }
 
@@ -428,6 +461,7 @@ impl MultiFileEditPlan {
         root: &Path,
         inputs: Vec<PlanInput>,
         open_documents: &[OpenDocument],
+        server: Option<&ServerEdit>,
     ) -> Result<Vec<PlannedFile>, MultiFileEditError> {
         if inputs.len() > MULTI_FILE_EDIT_FILE_LIMIT {
             return Err(MultiFileEditError::TooManyFiles);
@@ -457,6 +491,9 @@ impl MultiFileEditPlan {
             if !path.starts_with(root) {
                 return Err(MultiFileEditError::OutsideProject(path));
             }
+            if let Some(server) = server {
+                server.check_resolution(&input.path, &path)?;
+            }
             let index = *indices.entry(path.clone()).or_insert_with(|| {
                 groups.push((path.clone(), Vec::new()));
                 groups.len() - 1
@@ -474,13 +511,24 @@ impl MultiFileEditPlan {
         let mut files = Vec::with_capacity(groups.len());
         let mut total = 0;
         for (path, inputs) in groups {
+            // サーバーの2件の置き換えは、両方が適用前の本文を指すとは限らないため、まとめない。
+            if server.is_some() && inputs.len() > 1 {
+                return Err(MultiFileEditError::RepeatedDocument(path));
+            }
             let document = open
                 .get(&FileIdentity::of(&path))
                 .or_else(|| open.get(&FileIdentity::Path(path.clone())))
                 .copied();
             let planned = match document {
-                Some(document) => plan_open(root, path, document, inputs, &mut total)?,
-                None => plan_unopened(path, inputs, &mut total)?,
+                Some(document) => {
+                    if let Some(server) = server {
+                        for input in &inputs {
+                            server.check_open(document.id, &input.path, &path)?;
+                        }
+                    }
+                    plan_open(root, path, document, inputs, server.is_some(), &mut total)?
+                }
+                None => plan_unopened(path, inputs, server, &mut total)?,
             };
             files.extend(planned);
         }
@@ -504,9 +552,15 @@ impl MultiFileEditPlan {
     }
 
     /// [`Self::verify`] に加えて、開いていないファイルとして計画した対象を `open` の文書が
-    /// 別の表記で開いていないことを確かめる。`open` は、開いている文書の解決した表記。
-    pub(crate) fn verify_with_open(&self, open: &[PathBuf]) -> Result<(), MultiFileEditError> {
+    /// 別の表記で開いていないことと、`requester` のファイルが変わっていないことを確かめる。
+    /// `open` は、開いている文書の解決した表記。
+    pub(crate) fn verify_with_open(
+        &self,
+        open: &[PathBuf],
+        requester: Option<&FileMeta>,
+    ) -> Result<(), MultiFileEditError> {
         self.verify()?;
+        ensure_requester_unchanged(requester)?;
         let open: HashSet<FileIdentity> = open.iter().map(|path| FileIdentity::of(path)).collect();
         for file in &self.files {
             if matches!(file.target, PlannedTarget::Unopened { .. })
@@ -518,15 +572,23 @@ impl MultiFileEditPlan {
         Ok(())
     }
 
-    /// [`Self::verify`] の後に、開いていないファイルの置き換え後の内容を一時ファイルへ書き出す。
-    /// 失敗した場合は書き出した一時ファイルを削除し、削除できなかったものを2つ目に返す。
-    pub(crate) fn stage(&self) -> (Result<StagedEdit, MultiFileEditError>, Vec<FailedFile>) {
-        if let Err(error) = self.verify() {
+    /// [`Self::verify`] と `requester` の確認の後に、開いていないファイルの置き換え後の内容を
+    /// 一時ファイルへ書き出す。失敗した場合は書き出した一時ファイルを削除し、削除できなかった
+    /// ものを2つ目に返す。
+    pub(crate) fn stage(
+        &self,
+        requester: Option<&FileMeta>,
+    ) -> (Result<StagedEdit, MultiFileEditError>, Vec<FailedFile>) {
+        if let Err(error) = self
+            .verify()
+            .and_then(|()| ensure_requester_unchanged(requester))
+        {
             return (Err(error), Vec::new());
         }
         let mut staged = StagedEdit {
             root: self.root.clone(),
             files: Vec::new(),
+            requester: None,
         };
         for file in &self.files {
             let PlannedTarget::Unopened {
@@ -555,6 +617,8 @@ pub struct StagedEdit {
     /// リンクを解決したプロジェクトルート。
     root: PathBuf,
     files: Vec<StagedFile>,
+    /// 置き換える直前に確かめる、言語サーバーの置き換えの要求元。
+    requester: Option<Box<FileMeta>>,
 }
 
 #[derive(Debug)]
@@ -598,12 +662,26 @@ impl StagedEdit {
         Ok(())
     }
 
+    /// [`Self::commit`] の直前に `requester` のファイルを確かめる。
+    pub(crate) fn require(&mut self, requester: Option<Box<FileMeta>>) {
+        self.requester = requester;
+    }
+
     /// 順に置き換える。失敗した時点で止め、残りは置き換えない。置き換える直前にも対象を
-    /// 確かめ、ほかのプロセスの変更は上書きしない。
+    /// 確かめ、ほかのプロセスの変更は上書きしない。要求元が変わっている場合は、どれも
+    /// 置き換えない。
     pub(crate) fn commit(self) -> MultiFileEditReport {
         let mut report = MultiFileEditReport::default();
         let mut files = self.files.into_iter();
-        for mut file in files.by_ref() {
+        if let Err(error) = ensure_requester_unchanged(self.requester.as_deref()) {
+            report.failed = error.path().map(|path| FailedFile {
+                path: path.to_path_buf(),
+                message: error.reason(),
+            });
+        }
+        while report.failed.is_none()
+            && let Some(mut file) = files.next()
+        {
             let result = ensure_unchanged(&self.root, &file.target, &file.stamp, &file.fingerprint)
                 .map_err(|err| err.reason())
                 .and_then(|()| file.temp.rename_to(&file.target));
@@ -840,11 +918,39 @@ fn ensure_open_file_unchanged(path: &Path, file: &FileMeta) -> Result<(), MultiF
     if metadata.len() != file.fingerprint.byte_len {
         return Err(changed());
     }
-    let bytes = read_limited(path)?;
+    let bytes = read_limited(path, metadata.len())?;
     if FileFingerprint::from_bytes(&bytes, None).content_hash == file.fingerprint.content_hash {
         Ok(())
     } else {
         Err(changed())
+    }
+}
+
+/// 要求元のファイルが、文書が最後に読み込んだか保存した内容のままであることを確かめる。判定の
+/// 基準は外部変更の確認（ADR-0007）と同じで、本文の未保存の編集は問わない。言語サーバーの
+/// 置き換えは、対象に含まない要求元の内容からも決まる。
+fn ensure_requester_unchanged(requester: Option<&FileMeta>) -> Result<(), MultiFileEditError> {
+    let Some(file) = requester else {
+        return Ok(());
+    };
+    let path = &file.canonical_path;
+    let changed = || MultiFileEditError::ExternalChange(path.clone());
+    if normalize_path(&file.path) != *path {
+        return Err(changed());
+    }
+    // 大きなファイルに置き換わっていても読み込まないように、大きさを先に確かめる。
+    if fs::metadata(path).is_ok_and(|metadata| metadata.len() != file.fingerprint.byte_len) {
+        return Err(changed());
+    }
+    match check_external_change(path, &file.fingerprint) {
+        Ok(ExternalChange::Unchanged | ExternalChange::MetadataOnly(_)) => Ok(()),
+        // まだ保存していない新しいファイルは、ないままでよい。
+        Ok(ExternalChange::Missing) if !file.existed_on_disk => Ok(()),
+        Ok(ExternalChange::Missing | ExternalChange::ContentChanged(_)) => Err(changed()),
+        Err(err) => Err(MultiFileEditError::Unreadable {
+            path: path.clone(),
+            message: err.to_string(),
+        }),
     }
 }
 
@@ -883,7 +989,7 @@ fn ensure_unchanged(
     if FileStamp::of(&metadata) != *stamp || metadata.len() != expected.byte_len {
         return Err(changed());
     }
-    let bytes = read_limited(path)?;
+    let bytes = read_limited(path, metadata.len())?;
     let current = FileFingerprint::from_bytes(&bytes, None);
     if current.byte_len == expected.byte_len && current.content_hash == expected.content_hash {
         Ok(())
@@ -892,9 +998,13 @@ fn ensure_unchanged(
     }
 }
 
-/// 上限を超えて読み込まないように、`path` を読み込む。
-fn read_limited(path: &Path) -> Result<Vec<u8>, MultiFileEditError> {
+/// 上限を超えて読み込まないように、`path` を読み込む。`length` は取得済みの大きさで、上限を
+/// 超えていれば開かない。
+fn read_limited(path: &Path, length: u64) -> Result<Vec<u8>, MultiFileEditError> {
     let limit = MULTI_FILE_EDIT_FILE_SIZE_LIMIT;
+    if length > limit as u64 {
+        return Err(MultiFileEditError::FileTooLarge(path.to_path_buf()));
+    }
     let mut bytes = Vec::new();
     File::open(path)
         .and_then(|file| file.take(limit as u64 + 1).read_to_end(&mut bytes))
@@ -908,22 +1018,28 @@ fn read_limited(path: &Path) -> Result<Vec<u8>, MultiFileEditError> {
 fn plan_unopened(
     path: PathBuf,
     inputs: Vec<PlanInput>,
+    server: Option<&ServerEdit>,
     total: &mut usize,
 ) -> Result<Option<PlannedFile>, MultiFileEditError> {
     let metadata = fs::symlink_metadata(&path).map_err(|err| unreadable(&path, &err))?;
     ensure_replaceable(&path, &metadata)?;
     let stamp = FileStamp::of(&metadata);
-    let bytes = read_limited(&path)?;
+    let bytes = read_limited(&path, metadata.len())?;
     if bytes.contains(&0) {
         return Err(MultiFileEditError::Binary(path));
     }
     let fingerprint = FileFingerprint::from_bytes(&bytes, stamp.modified);
+    if let Some(server) = server {
+        for input in &inputs {
+            server.check_unopened(&input.path, &path, &stamp, &fingerprint)?;
+        }
+    }
     let Ok(text) = String::from_utf8(bytes) else {
         return Err(MultiFileEditError::InvalidUtf8(path));
     };
 
     let (format, _) = FileFormat::detect(&text);
-    let edits = resolve_edits(&path, &text, format.line_ending, inputs)?;
+    let edits = resolve_edits(&path, &text, format.line_ending, inputs, server.is_some())?;
     let content = edited_content(&path, &text, &edits, total)?;
     if content == text {
         return Ok(None);
@@ -946,6 +1062,7 @@ fn plan_open(
     specified: PathBuf,
     document: &OpenDocument,
     inputs: Vec<PlanInput>,
+    clamp_columns: bool,
     total: &mut usize,
 ) -> Result<Option<PlannedFile>, MultiFileEditError> {
     let path = document.file.canonical_path.clone();
@@ -965,7 +1082,7 @@ fn plan_open(
     let format = document.file.format;
     text.push_str(format.final_line_break(snapshot.is_empty()));
 
-    let edits = resolve_edits(&path, &text, format.line_ending, inputs)?;
+    let edits = resolve_edits(&path, &text, format.line_ending, inputs, clamp_columns)?;
     let content = edited_content(&path, &text, &edits, total)?;
     if content == text {
         return Ok(None);
@@ -1011,12 +1128,13 @@ fn edited_content(
 }
 
 /// 入力を、検証を終えた開始順のバイト位置の置き換えにする。改行はファイルの改行コードに
-/// そろえる。
+/// そろえる。`clamp_columns` の場合は、行末を超えるUTF-16の列を行末にそろえる。
 fn resolve_edits(
     path: &Path,
     text: &str,
     line_ending: LineEnding,
     inputs: Vec<PlanInput>,
+    clamp_columns: bool,
 ) -> Result<Vec<TextEdit>, MultiFileEditError> {
     let invalid = |error| MultiFileEditError::InvalidRange {
         path: path.to_path_buf(),
@@ -1032,12 +1150,7 @@ fn resolve_edits(
                 let lines = lines.get_or_insert_with(|| Lines::new(text));
                 edits
                     .into_iter()
-                    .map(|edit| {
-                        let range = lines
-                            .offset(edit.range.start)
-                            .and_then(|start| Ok(start..lines.offset(edit.range.end)?));
-                        (range, edit.new_text)
-                    })
+                    .map(|edit| (lines.range(edit.range, clamp_columns), edit.new_text))
                     .collect()
             }
             SourceEdits::Bytes(edits) => edits
@@ -1142,7 +1255,22 @@ impl<'a> Lines<'a> {
         }
     }
 
-    fn offset(&self, position: Utf16Position) -> Result<usize, RangeError> {
+    /// `clamp_columns` の場合は、行末を超える列を行末にそろえる（LSP 3.17の `Position`）。
+    fn range(
+        &self,
+        range: Range<Utf16Position>,
+        clamp_columns: bool,
+    ) -> Result<Range<usize>, RangeError> {
+        let offsets =
+            self.offset(range.start, clamp_columns)?..self.offset(range.end, clamp_columns)?;
+        // 行末にそろえると逆向きの範囲が空の範囲になることがあるため、受け取った位置で比べる。
+        if (range.start.line, range.start.character) > (range.end.line, range.end.character) {
+            return Err(RangeError::Reversed);
+        }
+        Ok(offsets)
+    }
+
+    fn offset(&self, position: Utf16Position, clamp_column: bool) -> Result<usize, RangeError> {
         let start = *self
             .starts
             .get(position.line)
@@ -1157,7 +1285,13 @@ impl<'a> Lines<'a> {
         let mut chars = line.chars();
         let (mut column, mut offset) = (0, start);
         while column < position.character {
-            let ch = chars.next().ok_or(RangeError::OutOfRange)?;
+            let Some(ch) = chars.next() else {
+                return if clamp_column {
+                    Ok(offset)
+                } else {
+                    Err(RangeError::OutOfRange)
+                };
+            };
             column += ch.len_utf16();
             offset += ch.len_utf8();
         }

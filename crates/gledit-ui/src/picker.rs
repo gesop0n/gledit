@@ -1,6 +1,7 @@
 //! ファイル名検索、タブ一覧、プロジェクトGrep、位置の候補、診断の一覧、ドキュメント内シンボルの
-//! 一覧、ワークスペースシンボルの検索のオーバーレイの描画（ADR-0010、ADR-0011、ADR-0019、
-//! ADR-0024、ADR-0030、ADR-0034、ADR-0040、ADR-0041、ADR-0045、ADR-0053）。
+//! 一覧、ワークスペースシンボルの検索、コードアクションの一覧のオーバーレイの描画（ADR-0010、
+//! ADR-0011、ADR-0019、ADR-0024、ADR-0030、ADR-0034、ADR-0040、ADR-0041、ADR-0045、ADR-0053、
+//! ADR-0056）。
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -119,9 +120,10 @@ impl GleditAppView {
             Overlay::FilePicker
             | Overlay::BufferPicker
             | Overlay::GrepPicker
-            | Overlay::DocumentSymbolPicker => {}
-            // ピッカーではないため、`picker` が `None` を返して上で打ち切る。
-            Overlay::ReplacePreview => {}
+            | Overlay::DocumentSymbolPicker
+            | Overlay::CodeActionPicker => {}
+            // 置換プレビューと確認画面はピッカーではないため、`picker` が `None` を返して上で打ち切る。
+            Overlay::ReplacePreview | Overlay::EditPreview => {}
         }
         Some(PickerContent {
             overlay,
@@ -132,13 +134,18 @@ impl GleditAppView {
     }
 
     /// 本文の領域に収まる候補の行数。`has_notice` は、候補の下にメッセージの行も描く場合。
-    fn picker_row_capacity(&self, has_notice: bool) -> usize {
+    pub(crate) fn picker_row_capacity(&self, has_notice: bool) -> usize {
+        self.overlay_row_capacity(PANEL_TOP_PX, has_notice)
+    }
+
+    /// 上端を `top` に置くパネルの候補の行数。
+    pub(crate) fn overlay_row_capacity(&self, top: f32, has_notice: bool) -> usize {
         let Some(bounds) = self.layout.last_viewport_bounds else {
             return MAX_ROWS;
         };
         let height: f32 = bounds.size.height.into();
         let notice = if has_notice { ROW_HEIGHT_PX } else { 0.0 };
-        let rows = (height - PANEL_TOP_PX - PANEL_CHROME_PX - notice) / ROW_HEIGHT_PX;
+        let rows = (height - top - PANEL_CHROME_PX - notice) / ROW_HEIGHT_PX;
         (rows.max(1.0) as usize).min(MAX_ROWS)
     }
 }
@@ -254,13 +261,13 @@ impl Fade {
 
 /// ピッカーの配色。上書きのない色のうち、ピッカーの背景では読みにくいものを補正する。
 /// プリセットの定義を変えずに、ピッカーだけで明暗差を保つ。
-struct PickerTheme {
+pub(crate) struct PickerTheme {
     theme: Theme,
     adjusted: BTreeMap<ThemeColor, Rgba>,
 }
 
 impl PickerTheme {
-    fn new(theme: Theme, overrides: &BTreeMap<ThemeColor, u32>) -> Self {
+    pub(crate) fn new(theme: Theme, overrides: &BTreeMap<ThemeColor, u32>) -> Self {
         let black = rgba(0x000000ff);
         let panel = black
             .blend(theme.color(ThemeColor::Background))
@@ -296,7 +303,7 @@ impl PickerTheme {
         Self { theme, adjusted }
     }
 
-    fn color(&self, color: ThemeColor) -> Rgba {
+    pub(crate) fn color(&self, color: ThemeColor) -> Rgba {
         self.adjusted
             .get(&color)
             .copied()
@@ -420,8 +427,10 @@ fn header(overlay: Overlay, state: &PickerState, theme: &PickerTheme) -> Div {
         Overlay::DiagnosticsPicker => "Diagnostics (Open Buffers)",
         Overlay::DocumentSymbolPicker => "Document Symbols",
         Overlay::WorkspaceSymbolPicker => "Workspace Symbols",
-        // 置換のプレビューは `replace_preview` が描く。
+        Overlay::CodeActionPicker => "Code Actions",
+        // 置換のプレビューは `replace_preview`、確認画面は `multi_edit_preview` が描く。
         Overlay::ReplacePreview => "Replace",
+        Overlay::EditPreview => "Preview",
     };
     let loading = if state.loading { "Loading…  " } else { "" };
     let truncated = if state.truncated { "Truncated  " } else { "" };
@@ -448,7 +457,9 @@ fn header(overlay: Overlay, state: &PickerState, theme: &PickerTheme) -> Div {
         | Overlay::LocationPicker(_)
         | Overlay::DiagnosticsPicker
         | Overlay::DocumentSymbolPicker
-        | Overlay::ReplacePreview => {
+        | Overlay::ReplacePreview
+        | Overlay::CodeActionPicker
+        | Overlay::EditPreview => {
             format!("{}/{}", state.matched, state.total)
         }
     };
@@ -500,6 +511,8 @@ fn footer(overlay: Overlay, theme: &PickerTheme) -> Div {
         Overlay::DocumentSymbolPicker => "Document symbols",
         Overlay::WorkspaceSymbolPicker => "Workspace symbols",
         Overlay::ReplacePreview => "Project replace",
+        Overlay::CodeActionPicker => "Language server",
+        Overlay::EditPreview => "Preview",
     };
     // Grepピッカーだけが、置換へ移るキーを持つ。
     let hints = if overlay == Overlay::GrepPicker {
@@ -596,7 +609,7 @@ fn row_element(row: PickerRow, theme: &PickerTheme) -> impl IntoElement + use<> 
 }
 
 /// 診断の行の先頭に描く文字と、その色。
-fn severity_mark(severity: DiagnosticSeverity) -> (&'static str, ThemeColor) {
+pub(crate) fn severity_mark(severity: DiagnosticSeverity) -> (&'static str, ThemeColor) {
     match severity {
         DiagnosticSeverity::Error => ("E", ThemeColor::DiagnosticError),
         DiagnosticSeverity::Warning => ("W", ThemeColor::DiagnosticWarning),
@@ -606,7 +619,7 @@ fn severity_mark(severity: DiagnosticSeverity) -> (&'static str, ThemeColor) {
 }
 
 /// 幅 `window_width` のウィンドウで、候補の行に収まる表示列数。
-fn row_columns(window_width: f32, cell_width: f32) -> usize {
+pub(crate) fn row_columns(window_width: f32, cell_width: f32) -> usize {
     let panel = (window_width - 2.0 * OVERLAY_PADDING_PX).min(PANEL_WIDTH_PX);
     let text = panel - 2.0 * (HAIRLINE_PX + ROW_PADDING_PX);
     (text.max(0.0) / cell_width) as usize

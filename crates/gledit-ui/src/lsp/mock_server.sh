@@ -1,9 +1,11 @@
 # 結合テストとe2eで使うサーバー役。受け取った本文を引数のファイルへ1行ずつ記録し、
 # `initialize` と `shutdown` に応答する。文書の同期はインクリメンタル方式で、保存の通知には
 # 本文を含めるように指定する。`initialize` の後には、サーバーからのリクエストと通知を送る。
-# 定義、参照、型定義、実装、ホバー、ドキュメント内シンボル、ワークスペースシンボルの要求には、
-# 記録先の名前にそれぞれ `.definition`、`.references`、`.typeDefinition`、`.implementation`、
-# `.hover`、`.documentSymbol`、`.workspaceSymbol` を付けたファイルの内容を結果にして応答する。
+# 定義、参照、型定義、実装、ホバー、ドキュメント内シンボル、ワークスペースシンボル、
+# リネーム、コードアクションの要求には、記録先の名前にそれぞれ `.definition`、`.references`、
+# `.typeDefinition`、`.implementation`、`.hover`、`.documentSymbol`、`.workspaceSymbol`、
+# `.prepareRename`、`.rename`、`.codeAction`、`.codeActionResolve` を付けたファイルの内容を
+# 結果にして応答する。
 # ファイルがなければ結果は `null` にし、内容が `silent` なら応答しない。
 # 記録先の名前に `.completion` を付けたファイルがあれば、`.` を起動文字にして補完と候補の解決への
 # 対応を示し、その内容と `.completionResolve` の内容で応答する。`.completionHold` を付けた
@@ -43,6 +45,8 @@ while :; do
         completion='{"triggerCharacters":["."],"resolveProvider":true}'
         providers="$providers,\"completionProvider\":$completion"
       fi
+      providers="$providers,\"renameProvider\":{\"prepareProvider\":true}"
+      providers="$providers,\"codeActionProvider\":{\"resolveProvider\":true}"
       capabilities="{\"textDocumentSync\":$sync,$providers}"
       send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"capabilities\":$capabilities}}"
       send '{"jsonrpc":"2.0","id":"cfg","method":"workspace/configuration","params":{"items":[{},{}]}}'
@@ -71,6 +75,10 @@ while :; do
       answer completion
       ;;
     *'"method":"completionItem/resolve"'*) answer completionResolve ;;
+    *'"method":"textDocument/prepareRename"'*) answer prepareRename ;;
+    *'"method":"textDocument/rename"'*) answer rename ;;
+    *'"method":"textDocument/codeAction"'*) answer codeAction ;;
+    *'"method":"codeAction/resolve"'*) answer codeActionResolve ;;
     *'"method":"shutdown"'*) send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}" ;;
     *'"method":"exit"'*) exit 0 ;;
   esac

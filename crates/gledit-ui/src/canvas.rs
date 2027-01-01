@@ -17,7 +17,7 @@ use gpui::{
 use crate::GleditAppView;
 use crate::layout::{
     DELETED_MARKER_WIDTH_PX, DIFF_STRIP_WIDTH_PX, EditorLayout, GUTTER_PADDING_RIGHT_PX, PaneArea,
-    RenderedLine, TEXT_PADDING_LEFT_PX, gutter_width,
+    RenderedLine, TEXT_PADDING_LEFT_PX, gutter_width, headers_bottom,
 };
 use crate::pane_layout::{PaneFrame, below_header, pane_frames};
 use crate::popup::PopupPrepaint;
@@ -264,12 +264,14 @@ impl Element for EditorCanvasElement {
         }
         // ポップアップがタブ一覧やバッジに重ならないように、上端に接するペインの帯のうち、
         // 最も低い下端より下に置く（ADR-0032、ADR-0055）。
-        let popup_top = panes
-            .iter()
-            .filter(|pane| pane.area.bounds.top() == bounds.top())
-            .map(|pane| pane.area.viewport.top())
-            .fold(bounds.top(), Pixels::max);
+        let popup_top = headers_bottom(panes.iter().map(|pane| &pane.area), bounds.top());
         self.view.update(cx, |view, cx| {
+            // 確認画面は直前の描画の帯の高さで位置を決めるため、高さが変わったら描き直す。
+            if view.workspace.edit_review().is_some()
+                && view.layout.headers_height() != popup_top - bounds.top()
+            {
+                window.request_animation_frame();
+            }
             // この要素の後に配置する表示も、同じ下端より下に置く。
             view.layout.headers_height = popup_top - bounds.top();
             for pane in &mut panes {

@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
-use gledit_core::{DisplayLine, EditorConfig, Focus, PaneId, ViewId, Workspace};
+use gledit_core::{DisplayLine, EditorConfig, Focus, Overlay, PaneId, ViewId, Workspace};
 use gpui::{Bounds, Font, Pixels, Point, ShapedLine, SharedString, point, px};
 
 use crate::pane_layout::pane_at;
@@ -154,6 +154,16 @@ impl Default for EditorLayout {
     }
 }
 
+/// `top` から始まるペインの領域で、上端に接するペインの帯のうち、最も低い下端。帯がタブ一覧や
+/// 信号ボタンを避ける高さで変わるため、上に重ねる表示はこれより下に置く（ADR-0032、ADR-0055）。
+pub fn headers_bottom<'a>(panes: impl IntoIterator<Item = &'a PaneArea>, top: Pixels) -> Pixels {
+    panes
+        .into_iter()
+        .filter(|pane| pane.bounds.top() == top)
+        .map(|pane| pane.viewport.top())
+        .fold(top, Pixels::max)
+}
+
 pub struct RenderedLine {
     pub line_index: usize,
     /// 表示列0の左上。横スクロールした分だけ、本文の左端より左になる。
@@ -183,6 +193,13 @@ pub fn font(family: impl Into<SharedString>) -> Font {
 impl EditorLayout {
     pub fn line_height(&self) -> Pixels {
         px(self.line_height_px)
+    }
+
+    /// 直近に描画した、上端に接するペインの帯の高さのうち、最も大きい値。
+    pub fn headers_height(&self) -> Pixels {
+        self.editor_area.map_or(px(0.0), |area| {
+            headers_bottom(&self.panes, area.top()) - area.top()
+        })
     }
 
     /// フォントと寸法を置き換える。変わった場合は、ためていた1行、1列に満たないスクロール量を
@@ -320,6 +337,7 @@ impl EditorLayout {
         let (end_line, end_column) = workspace.ime_line_column(range_utf16.end);
 
         let input_line = match workspace.active_focus() {
+            Focus::Overlay(Overlay::EditPreview) => None,
             Focus::Overlay(_) => Some(&self.picker_query),
             Focus::CommandLine => Some(&self.command_line),
             Focus::ConfirmSubstitute | Focus::Pane(_) => None,

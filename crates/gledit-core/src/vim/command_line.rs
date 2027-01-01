@@ -16,6 +16,8 @@ pub enum CommandLineKind {
     Rename,
     /// プロジェクトGrepから移った、プロジェクト横断置換の置換後の文字列（ADR-0058）。
     ProjectReplacement,
+    /// 言語サーバーでリネームするシンボルの新しい名前（ADR-0056）。
+    RenameSymbol,
 }
 
 impl VimState {
@@ -58,6 +60,7 @@ impl VimState {
                     CommandLineKind::ProjectReplacement => {
                         EditorCommand::ConfirmProjectReplacement(raw)
                     }
+                    CommandLineKind::RenameSymbol => EditorCommand::ConfirmRenameSymbol(raw),
                 })
             }
             KeyCode::Char(_) if !key.modifiers.ctrl && !key.modifiers.meta => {

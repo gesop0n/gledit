@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use serde_json::Value;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::diagnostics_picker::{DiagnosticsStamp, ListedDiagnostic};
@@ -19,7 +20,7 @@ use crate::file_walk::FileListing;
 use crate::fuzzy::{Candidates, FuzzyMatcher};
 use crate::grep::{GREP_HIT_LIMIT, GrepHit, GrepOverlay, GrepResult};
 use crate::jump::TargetPosition;
-use crate::lsp::{DiagnosticSeverity, LocationTarget};
+use crate::lsp::{CodeAction, DiagnosticSeverity, LocationTarget};
 use crate::regex_engine;
 use crate::search::CaseSensitivity;
 use crate::vim::{KeyCode, KeyEvent, VimOutcome};
@@ -100,6 +101,7 @@ enum Target {
         /// 行の末尾にある `パス:行番号` の文字（`char`）数。
         location_chars: usize,
     },
+    CodeAction(Arc<Value>),
 }
 
 /// 実行中のファイル列挙。破棄すると走査を打ち切らせる。
@@ -181,7 +183,7 @@ pub(super) struct Picker {
     searched: Vec<(DocumentId, DocumentRevision)>,
     /// 診断の一覧を最後に作った時点の状態。
     pub(super) diagnostics_stamp: Option<DiagnosticsStamp>,
-    /// シンボルの一覧の位置が指す文書と、その本文のバージョン。
+    /// シンボルの一覧とコードアクションの一覧が指す文書と、その本文のバージョン。
     symbols_of: Option<(DocumentId, DocumentRevision)>,
     deferred: Deferred,
     truncated: bool,
@@ -274,9 +276,9 @@ impl Picker {
     fn refilter_now(&mut self) {
         self.matches = match self.kind {
             // 重要度の順と、文書に現れる順を保つ。
-            Overlay::DiagnosticsPicker | Overlay::DocumentSymbolPicker => {
-                self.matcher.filter(&self.query, self.candidates.iter())
-            }
+            Overlay::DiagnosticsPicker
+            | Overlay::DocumentSymbolPicker
+            | Overlay::CodeActionPicker => self.matcher.filter(&self.query, self.candidates.iter()),
             _ => self.matcher.rank(&self.query, self.candidates.iter()),
         };
         self.selected = 0;
@@ -397,6 +399,7 @@ impl Workspace {
             .as_ref()
             .map(|picker| picker.kind)
             .or_else(|| self.replace_preview().map(|_| Overlay::ReplacePreview))
+            .or_else(|| self.edit_review().map(|_| Overlay::EditPreview))
     }
 
     /// 結果が届いたら候補を確定する状態か。
@@ -435,6 +438,7 @@ impl Workspace {
         // 直前の入力先の未確定文字列と、入力途中のキー列は持ち越さない（ADR-0010）。
         self.active_view_mut().clear_composition();
         self.cancel_command_line();
+        self.close_edit_review();
         self.vim.on_focus_lost();
         self.git.drop_pending();
         self.file_tree.drop_pending();
@@ -445,10 +449,13 @@ impl Workspace {
             Overlay::BufferPicker => self.refresh_buffer_picker(),
             // 検索語を入力するまで検索しない。
             Overlay::GrepPicker => {}
-            // 候補は [`Self::open_location_picker`] と [`Self::open_symbol_picker`] が設定する。
-            Overlay::LocationPicker(_) | Overlay::DocumentSymbolPicker => {}
-            // 置換のプレビューはピッカーではなく、この関数では開かない。
-            Overlay::ReplacePreview => {}
+            // 候補は [`Self::open_location_picker`]、[`Self::open_symbol_picker`]、
+            // [`Self::open_code_action_picker`] が設定する。
+            Overlay::LocationPicker(_)
+            | Overlay::DocumentSymbolPicker
+            | Overlay::CodeActionPicker => {}
+            // 置換プレビューと確認画面はピッカーではないため、この関数では開かない。
+            Overlay::ReplacePreview | Overlay::EditPreview => {}
             Overlay::WorkspaceSymbolPicker => self.schedule_symbol_search(),
             Overlay::DiagnosticsPicker => self.refresh_diagnostics_picker(),
         }
@@ -493,6 +500,26 @@ impl Workspace {
         if let Some(picker) = &mut self.picker {
             picker.symbols_of = Some((document, revision));
             picker.truncated = truncated;
+            picker.set_items(items);
+            picker.refilter_now();
+        }
+    }
+
+    /// アクティブな文書のコードアクションの一覧を開く。
+    pub(super) fn open_code_action_picker(&mut self, actions: Vec<CodeAction>) {
+        let document = self.view().document_id();
+        let revision = self.document().revision();
+        self.open_picker(Overlay::CodeActionPicker);
+        let items = actions
+            .into_iter()
+            .map(|action| {
+                let label = format!("{:<8}  {}", action.kind, action.title);
+                (label, Target::CodeAction(Arc::new(action.value)))
+            })
+            .collect();
+        if let Some(picker) = &mut self.picker {
+            // 候補の編集は一覧を作った時点の本文を指すため、本文が変わると閉じる。
+            picker.symbols_of = Some((document, revision));
             picker.set_items(items);
             picker.refilter_now();
         }
@@ -707,6 +734,7 @@ impl Workspace {
                 | Overlay::LocationPicker(_)
                 | Overlay::DiagnosticsPicker
                 | Overlay::DocumentSymbolPicker
+                | Overlay::CodeActionPicker
         ) || picker.query.trim().is_empty()
             || picker.candidates.is_empty()
         {
@@ -977,9 +1005,12 @@ impl Workspace {
         {
             return;
         }
-        // ワークスペースシンボルは、定義ジャンプと同じく保存の失敗の表示を残して移る。
-        if !matches!(target, Target::WorkspaceSymbol { .. }) {
-            self.clear_status();
+        match &target {
+            // ワークスペースシンボルは、定義ジャンプと同じく保存の失敗の表示を残して移る。
+            Target::WorkspaceSymbol { .. } => {}
+            // コードアクションは、ほかの言語サーバーの操作と同じく保存の失敗の表示を残す。
+            Target::CodeAction(_) if self.showing_save_error => {}
+            _ => self.clear_status(),
         }
         // 選んだタブやファイルを表示するため、Gitビューからは本文へ戻る。
         self.pane_focus = PaneFocus::Editor;
@@ -1005,6 +1036,7 @@ impl Workspace {
             Target::Diagnostic(diagnostic) => self.jump_to_listed_diagnostic(&diagnostic),
             Target::Symbol { document, at } => self.jump_to_offset(document, at),
             Target::WorkspaceSymbol { target, .. } => self.jump_to_location(target),
+            Target::CodeAction(action) => self.run_code_action(&action),
         }
     }
 
@@ -1056,7 +1088,10 @@ impl Workspace {
                         .views
                         .get(view)
                         .map(|view| &self.documents[&view.document_id()]),
-                    Target::File(_) | Target::Location(_) | Target::Symbol { .. } => None,
+                    Target::File(_)
+                    | Target::Location(_)
+                    | Target::Symbol { .. }
+                    | Target::CodeAction(_) => None,
                     Target::Diagnostic(listed) => {
                         diagnostic = Some(listed.row);
                         None

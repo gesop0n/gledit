@@ -173,6 +173,9 @@ impl Editor<'_> {
             | EditorCommand::OpenDiagnosticsPicker
             | EditorCommand::OpenSymbolPicker
             | EditorCommand::OpenWorkspaceSymbolPicker
+            | EditorCommand::RenameSymbol
+            | EditorCommand::ConfirmRenameSymbol(_)
+            | EditorCommand::CodeAction
             | EditorCommand::JumpBack
             | EditorCommand::JumpForward
             | EditorCommand::MoveToPane(_)

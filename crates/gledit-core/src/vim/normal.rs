@@ -12,6 +12,8 @@ impl VimState {
         match self.pending.prefix {
             Some(PendingPrefix::Leader) => return self.handle_leader_key(key),
             Some(PendingPrefix::LeaderHunk) => return self.handle_leader_hunk_key(key),
+            Some(PendingPrefix::LeaderRename) => return self.handle_leader_rename_key(key),
+            Some(PendingPrefix::LeaderCode) => return self.handle_leader_code_key(key),
             Some(PendingPrefix::Window) => return self.handle_window_key(key),
             Some(PendingPrefix::ReplaceChar) => return self.handle_replace_char_key(key),
             _ => {}

@@ -19,7 +19,7 @@ impl Workspace {
         &mut self,
         kind: LspRequestKind,
         arguments: Map<String, Value>,
-    ) {
+    ) -> Option<ReadyServer> {
         let scope = self.request_scope(kind);
         let slot = scope.slot();
         // 前の要求の応答は使わない。
@@ -33,7 +33,10 @@ impl Workspace {
         let document = self.view().document_id();
         let (server, uri) = match self.lsp_request_server(kind) {
             Ok(target) => target,
-            Err(reason) => return self.report_lsp_request(reason),
+            Err(reason) => {
+                self.report_lsp_request(reason);
+                return None;
+            }
         };
         if !self.is_current_scope(&scope) {
             if matches!(scope, RequestScope::Edit(_)) && self.documents[&document].is_saving() {
@@ -42,15 +45,21 @@ impl Workspace {
                     kind.label()
                 ));
             }
-            return;
+            return None;
         }
 
-        // 応答が指す位置と、エディタの本文をそろえる。ワークスペースシンボルの位置は表示していない
-        // 文書も指すため、同じサーバーで開いている文書をすべてそろえる。
-        if kind == LspRequestKind::WorkspaceSymbol {
+        // 応答が指す位置と、エディタの本文をそろえる。ワークスペースシンボルの位置と、編集の要求の
+        // 置き換えは表示していない文書も指すため、同じサーバーで開いている文書をすべてそろえる。
+        if kind == LspRequestKind::WorkspaceSymbol || matches!(scope, RequestScope::Edit(_)) {
             self.flush_server_lsp_changes(server.id);
         } else {
             self.flush_lsp_changes(document);
+        }
+        if matches!(scope, RequestScope::Edit(_))
+            && let Some(reason) = self.unsynced_origin(server.id, server.generation, document)
+        {
+            self.report_lsp_request(format!("LSP: {} is not available: {reason}", kind.label()));
+            return None;
         }
         let request = self.alloc_request_id();
         let mut params = self.lsp_request_params(kind, &uri, scope.position());
@@ -77,6 +86,7 @@ impl Workspace {
         );
         self.effects
             .push(WorkspaceEffect::ScheduleLspRequestTimeout { request, slot });
+        Some(server)
     }
 
     /// `kind` を要求するサーバーと、アクティブな文書のURI。要求できない場合は、表示する理由を
@@ -106,8 +116,11 @@ impl Workspace {
                 .map_or("", |picker| picker.query.as_str());
             return json!({"query": query});
         }
-        // 候補の解決は、`arguments` で渡す候補そのものがパラメータになる。
-        if kind == LspRequestKind::CompletionResolve {
+        // 候補・コードアクションの解決は、`arguments` で渡す項目そのものがパラメータになる。
+        if matches!(
+            kind,
+            LspRequestKind::CompletionResolve | LspRequestKind::CodeActionResolve
+        ) {
             return json!({});
         }
         let mut params = json!({"textDocument": {"uri": uri}});

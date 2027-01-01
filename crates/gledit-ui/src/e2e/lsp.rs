@@ -1,10 +1,11 @@
 use std::ops::Range;
 use std::time::Duration;
 
-use gledit_core::{LocationPickerKind, Overlay, PaneId, ThemeColor, Workspace, file_uri};
+use gledit_core::{LocationPickerKind, Overlay, PaneId, ThemeColor, VimMode, Workspace, file_uri};
 use gpui::{AppContext as _, Bounds, Modifiers, Pixels, Rgba, px};
 
 use super::harness::{E2eHarness, load_mock_go_server, temp_dir, write_mock_server};
+use crate::pane_layout::TAB_BAR_HEIGHT_PX;
 use crate::theme::tokens::TITLEBAR_HEIGHT_PX;
 
 pub(super) const SCENARIOS: &[(&str, fn())] = &[
@@ -21,6 +22,10 @@ pub(super) const SCENARIOS: &[(&str, fn())] = &[
     ("e2e_lsp_hover", e2e_lsp_hover),
     ("e2e_lsp_document_symbols", e2e_lsp_document_symbols),
     ("e2e_lsp_workspace_symbols", e2e_lsp_workspace_symbols),
+    (
+        "e2e_lsp_rename_and_code_action",
+        e2e_lsp_rename_and_code_action,
+    ),
 ];
 
 /// 実際のプロセスを起動して、イベントの反映と終了時の停止を通す。
@@ -977,6 +982,217 @@ fn e2e_lsp_workspace_symbols() {
     harness.press_key("o", None, Modifiers::control());
     assert!(harness.text().contains("func main()"));
     assert_eq!(harness.cursor(), (0, 0));
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// `<Space>rn` と `<Space>ca` の入力欄、一覧、確認画面の描画と適用（ADR-0056）。
+fn e2e_lsp_rename_and_code_action() {
+    let temp = temp_dir("rename_code_action");
+    let temp = temp.canonicalize().expect("canonical temp project");
+    let main = temp.join("main.go");
+    let helper = temp.join("helper.go");
+    let mock = write_mock_server(&temp);
+    let log = temp.join("received.log");
+    let edit = |line: usize, start: usize, end: usize, new_text: &str| {
+        format!(
+            r#"{{"range":{{"start":{{"line":{line},"character":{start}}},"end":{{"line":{line},"character":{end}}}}},"newText":"{new_text}"}}"#
+        )
+    };
+    let main_text = "package main\n\nfunc main() { helper() }\n";
+    let helper_text = "package main\n\nfunc helper() {}\n";
+    let write_sources = || {
+        std::fs::write(&main, main_text).expect("write main.go");
+        std::fs::write(&helper, helper_text).expect("write helper.go");
+    };
+    write_sources();
+    let rename = format!(
+        r#"{{"changes":{{"{}":[{}],"{}":[{}]}}}}"#,
+        file_uri(&main),
+        edit(2, 14, 20, "assist"),
+        file_uri(&helper),
+        edit(2, 5, 11, "assist"),
+    );
+    // 開いていない `helper.go` も置き換えて、一覧の前の状態の記録を通す。
+    let quickfix = format!(
+        r#"[{{"title":"Add a greeting","kind":"quickfix","edit":{{"changes":{{"{}":[{}],"{}":[{}]}}}}}},{{"title":"Extract function","kind":"refactor.extract"}}]"#,
+        file_uri(&main),
+        edit(2, 14, 14, "greet(); "),
+        file_uri(&helper),
+        edit(1, 0, 0, "// greet\\n"),
+    );
+    let placeholder = r#"{"range":{"start":{"line":2,"character":14},"end":{"line":2,"character":20}},"placeholder":"helper"}"#;
+    for (name, result) in [
+        ("prepareRename", placeholder),
+        ("rename", rename.as_str()),
+        ("codeAction", quickfix.as_str()),
+    ] {
+        std::fs::write(temp.join(format!("received.log.{name}")), result)
+            .expect("write a response");
+    }
+
+    let launch = |theme: &str, width: f32| {
+        let mut workspace = Workspace::new_in_directory(&temp);
+        workspace.load_startup_config(Ok(Some(format!(
+            "[theme]\npreset = \"{theme}\"\n\
+             [languages.go]\nlsp = {{ program = 'sh', args = ['{}', '{}'] }}\n",
+            mock.display(),
+            log.display()
+        ))));
+        workspace.open_path(&main, None, None);
+        E2eHarness::launch(workspace, true, width, 300.0, None)
+    };
+    let wait_until = |harness: &mut E2eHarness, done: &dyn Fn(&E2eHarness) -> bool| {
+        for _ in 0..1000 {
+            if done(harness) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            harness.cx.advance_clock(crate::LSP_EVENT_YIELD);
+            harness.settle();
+        }
+        panic!("the language server did not answer: {}", harness.status());
+    };
+    let overlay = |harness: &E2eHarness| {
+        harness
+            .cx
+            .read_entity(&harness.view, |view, _| view.workspace.overlay())
+    };
+    let mode = |harness: &E2eHarness| {
+        harness
+            .cx
+            .read_entity(&harness.view, |view, _| view.workspace.vim().mode())
+    };
+    // `helper` の呼び出しで `<Space>rn` を入力して、名前の入力欄が開くまで待つ。
+    let open_rename_input = |harness: &mut E2eHarness| {
+        wait_until(harness, &|harness| harness.status() == "sh: mock warning");
+        harness.type_text("2jfh");
+        harness.press_key("space", Some(" "), Modifiers::none());
+        harness.type_text("rn");
+        wait_until(harness, &|harness| mode(harness) == VimMode::Command);
+    };
+    let confirm_new_name = |harness: &mut E2eHarness| {
+        for _ in 0.."helper".len() {
+            harness.press_key("backspace", None, Modifiers::none());
+        }
+        harness.type_text("assist");
+        harness.press_key("enter", None, Modifiers::none());
+        wait_until(harness, &|harness| {
+            overlay(harness) == Some(Overlay::EditPreview)
+        });
+    };
+
+    let mut harness = launch("catppuccin-mocha", 640.0);
+    // サーバーの出力は別のスレッドから届くため、実時間で待つ。
+    harness.cx.allow_parking();
+    open_rename_input(&mut harness);
+    harness.capture("87_lsp_rename_code_action_input");
+    confirm_new_name(&mut harness);
+    let image = harness.capture("87_lsp_rename_code_action_preview");
+    let theme = harness.theme();
+    let exactly = |x, y, color| harness.is_exactly(&image, x, y, theme.color(color));
+    // パネルは x=16..624。見出し帯は y=33..61、ファイルの1行目は y=65..87。
+    assert!(exactly(400.0, 36.0, ThemeColor::PopupHeaderBackground));
+    assert!(exactly(17.5, 76.0, ThemeColor::PaneAccent));
+    assert!(exactly(17.5, 98.0, ThemeColor::PopupBackground));
+    assert!(harness.text().contains("helper()"));
+
+    // 確認画面を開いている間のキーは、本文を変えない。
+    harness.type_text("ix");
+    assert_eq!(overlay(&harness), Some(Overlay::EditPreview));
+    harness.type_text("y");
+    wait_until(&mut harness, &|harness| {
+        harness.status() == "Edited 2 files (1 saved, 1 unsaved)"
+    });
+    assert_eq!(overlay(&harness), None);
+    assert!(harness.text().contains("assist()"));
+    assert_eq!(
+        std::fs::read_to_string(&helper).expect("read helper.go"),
+        "package main\n\nfunc assist() {}\n"
+    );
+    harness.capture("87_lsp_rename_code_action_applied");
+
+    // 未保存の `main.go` を戻してから、コードアクションを適用する。
+    harness.type_text("u");
+    assert!(harness.text().contains("helper()"));
+    harness.press_key("space", Some(" "), Modifiers::none());
+    harness.type_text("ca");
+    wait_until(&mut harness, &|harness| {
+        overlay(harness) == Some(Overlay::CodeActionPicker)
+    });
+    harness.capture("87_lsp_rename_code_action_list");
+    harness.press_key("enter", None, Modifiers::none());
+    wait_until(&mut harness, &|harness| {
+        overlay(harness) == Some(Overlay::EditPreview)
+    });
+    harness.capture("87_lsp_rename_code_action_quickfix_preview");
+    harness.press_key("enter", None, Modifiers::none());
+    wait_until(&mut harness, &|harness| {
+        harness.status() == "Edited 2 files (1 saved, 1 unsaved)"
+            && harness.text().contains("greet(); helper()")
+    });
+    assert_eq!(overlay(&harness), None);
+    assert_eq!(
+        std::fs::read_to_string(&helper).expect("read helper.go"),
+        "package main\n// greet\n\nfunc assist() {}\n"
+    );
+    drop(harness);
+
+    // Latteの狭いウィンドウでも、件数と保存先が読める。
+    write_sources();
+    let mut narrow = launch("catppuccin-latte", 360.0);
+    narrow.cx.allow_parking();
+    open_rename_input(&mut narrow);
+    confirm_new_name(&mut narrow);
+    let image = narrow.capture("87_lsp_rename_code_action_preview_narrow_latte");
+    let theme = narrow.theme();
+    assert!(narrow.is_exactly(
+        &image,
+        200.0,
+        36.0,
+        theme.color(ThemeColor::PopupHeaderBackground)
+    ));
+    narrow.press_key("escape", None, Modifiers::none());
+    assert_eq!(overlay(&narrow), None);
+    assert_eq!(
+        std::fs::read_to_string(&helper).expect("read helper.go"),
+        helper_text
+    );
+    drop(narrow);
+
+    // 左のペインの帯が、削除されたタブのバッジを避けて信号ボタンの下へ下がる分割。
+    let deleted = ["notes.txt", "todo.txt", "memo.txt"].map(|name| temp.join(name));
+    for path in &deleted {
+        std::fs::write(path, "note\n").expect("write a file");
+    }
+    let mut split = launch("catppuccin-mocha", 360.0);
+    split.cx.allow_parking();
+    wait_until(&mut split, &|harness| {
+        harness.status() == "sh: mock warning"
+    });
+    // 分割で増えるペインが左になる。
+    split.window_command("v");
+    for path in deleted.iter().chain([&main]) {
+        split.command(&format!("e {}", path.display()));
+    }
+    for path in &deleted {
+        std::fs::remove_file(path).expect("delete a file");
+    }
+    split.refocus();
+    split.type_text("2jfh");
+    split.press_key("space", Some(" "), Modifiers::none());
+    split.type_text("rn");
+    wait_until(&mut split, &|harness| mode(harness) == VimMode::Command);
+    confirm_new_name(&mut split);
+    let image = split.capture("87_lsp_rename_code_action_preview_split");
+    let headers = split.cx.read_entity(&split.view, |view, _| {
+        f32::from(view.layout.headers_height())
+    });
+    assert_eq!(headers, TITLEBAR_HEIGHT_PX + TAB_BAR_HEIGHT_PX);
+    // 見出し帯は y=57..85。下がった帯には重ならない。
+    let header_background = split.theme().color(ThemeColor::PopupHeaderBackground);
+    assert!(split.is_exactly(&image, 200.0, 60.0, header_background));
+    assert!(!split.is_exactly(&image, 200.0, 40.0, header_background));
 
     let _ = std::fs::remove_dir_all(&temp);
 }

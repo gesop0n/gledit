@@ -312,12 +312,27 @@ fn a_started_server_is_initialized_and_becomes_ready() {
         params["capabilities"]["textDocument"]["hover"]["contentFormat"],
         json!(["plaintext", "markdown"])
     );
-    let completion = &params["capabilities"]["textDocument"]["completion"]["completionItem"];
+    let text_document = &params["capabilities"]["textDocument"];
+    let completion = &text_document["completion"]["completionItem"];
     assert_eq!(completion["snippetSupport"], json!(false));
     assert_eq!(completion["insertReplaceSupport"], json!(true));
     assert_eq!(
         completion["resolveSupport"]["properties"],
         json!(["detail", "documentation", "additionalTextEdits"])
+    );
+    assert_eq!(text_document["rename"]["prepareSupport"], json!(true));
+    assert_eq!(
+        text_document["codeAction"]["resolveSupport"]["properties"],
+        json!(["edit"])
+    );
+    assert!(
+        text_document["codeAction"]["codeActionLiteralSupport"]["codeActionKind"]["valueSet"]
+            .as_array()
+            .is_some_and(|kinds| kinds.contains(&json!("quickfix")))
+    );
+    assert_eq!(
+        params["capabilities"]["workspace"]["workspaceEdit"]["documentChanges"],
+        json!(true)
     );
 
     let id = request_id(&commands, "initialize");
