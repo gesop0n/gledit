@@ -1,5 +1,6 @@
 //! Preparing a logical line for rendering.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -106,6 +107,74 @@ impl DisplayLine {
         self.cells
             .get(index)
             .map_or_else(|| self.width(), |cell| cell.column)
+    }
+}
+
+/// 読み取り専用ポップアップの最大幅（表示列数。ADR-0032）。
+const POPUP_COLUMNS: usize = 72;
+/// 読み取り専用ポップアップの最大行数。省略した行数の案内も含む（ADR-0032）。
+pub(crate) const POPUP_LINES: usize = 16;
+
+/// 読み取り専用ポップアップに表示する行。先頭の [`POPUP_LINES`] 行だけを保持し、後の行は文字列を
+/// 作らずに数える。削除した行は、圧縮したJSONのように1行がきわめて長い場合がある。
+#[derive(Debug, Default)]
+pub(crate) struct PopupRows {
+    kept: Vec<String>,
+    count: usize,
+}
+
+impl PopupRows {
+    /// `line` を [`POPUP_COLUMNS`] 表示列以下に折り返して追加する。タブ以外の制御文字は置き換え、
+    /// タブは `line` の先頭を基準に展開する。`prefix` は最初の行の先頭に付ける。
+    pub(crate) fn push(&mut self, prefix: &str, line: &str, tab_width: usize) {
+        let replaced = |ch: char| ch.is_control() && ch != '\t';
+        let line = if line.contains(replaced) {
+            Cow::Owned(line.replace(replaced, "\u{fffd}"))
+        } else {
+            Cow::Borrowed(line)
+        };
+        let mut row = self.open_row(prefix);
+        let mut columns = display_width(prefix, 1);
+        for (grapheme, _, width) in grapheme_columns(&line, tab_width) {
+            // タブは空白にするため、行の境目で分けられる。
+            let (cell, cell_width, cells) = if grapheme == "\t" {
+                (" ", 1, width)
+            } else {
+                (grapheme, width, 1)
+            };
+            for _ in 0..cells {
+                if columns > 0 && columns + cell_width > POPUP_COLUMNS {
+                    self.close_row(row);
+                    row = self.open_row("");
+                    columns = 0;
+                }
+                if let Some(row) = &mut row {
+                    row.push_str(cell);
+                }
+                columns += cell_width;
+            }
+        }
+        self.close_row(row);
+    }
+
+    /// 追加した行の総数。保持していない行も含む。
+    pub(crate) fn count(&self) -> usize {
+        self.count
+    }
+
+    /// 保持している先頭の行。
+    pub(crate) fn into_kept(self) -> Vec<String> {
+        self.kept
+    }
+
+    /// 次の行を保持する場合は、`prefix` で始まる文字列を返す。
+    fn open_row(&self, prefix: &str) -> Option<String> {
+        (self.kept.len() < POPUP_LINES).then(|| prefix.to_string())
+    }
+
+    fn close_row(&mut self, row: Option<String>) {
+        self.count += 1;
+        self.kept.extend(row);
     }
 }
 

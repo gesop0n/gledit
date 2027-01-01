@@ -2,41 +2,37 @@
 
 use serde_json::Value;
 
-use crate::display::DisplayLine;
-
-const MAX_COLUMNS: usize = 72;
+use crate::display::PopupRows;
 
 /// `contents` の `MarkupContent`、`MarkedString`、`MarkedString[]` を行にする。`null` など、
 /// 表示する文字がない応答では空になる。
 ///
-/// コードフェンスの行を除き、タブを `tab_width` の位置まで展開して、[`MAX_COLUMNS`] 表示列以下に
-/// 折り返す。前後の空行は除き、続く空行は1行にまとめる。配列の要素の間は1行空ける。
-pub(crate) fn parse_hover(result: &Value, tab_width: usize) -> Vec<String> {
+/// コードフェンスの行を除き、[`PopupRows::push`] でタブの展開と折り返しをする。前後の空行は除き、
+/// 続く空行は1行にまとめる。配列の要素の間は1行空ける。
+pub(crate) fn parse_hover(result: &Value, tab_width: usize) -> PopupRows {
     let parts = match result.get("contents") {
         Some(Value::Array(parts)) => parts.as_slice(),
         Some(part) => std::slice::from_ref(part),
         None => &[],
     };
-    let mut lines = Vec::new();
+    let mut rows = PopupRows::default();
     for text in parts.iter().filter_map(text_of) {
-        push_blank(&mut lines);
+        // 要素の間と空行は、後に内容の行が続く場合だけ、1行の空行にする。
+        let mut blank = true;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         for line in text.split('\n').filter(|line| !is_code_fence(line)) {
             let line = line.trim_end();
             if line.is_empty() {
-                push_blank(&mut lines);
-            } else {
-                // 描画できない制御文字は置き換える。
-                let line = line.replace(|ch: char| ch.is_control() && ch != '\t', "\u{fffd}");
-                let display = DisplayLine::expand(&line, tab_width);
-                lines.extend(display.wrap(MAX_COLUMNS).into_iter().map(str::to_string));
+                blank = true;
+                continue;
             }
+            if std::mem::take(&mut blank) && rows.count() > 0 {
+                rows.push("", "", tab_width);
+            }
+            rows.push("", line, tab_width);
         }
     }
-    if lines.last().is_some_and(String::is_empty) {
-        lines.pop();
-    }
-    lines
+    rows
 }
 
 /// `MarkedString` の文字列か、`MarkupContent` と `{ language, value }` の `value`。
@@ -50,10 +46,4 @@ fn is_code_fence(line: &str) -> bool {
     line.strip_prefix("```")
         .is_some_and(|rest| !rest.trim_start_matches('`').contains('`'))
         || line.starts_with("~~~")
-}
-
-fn push_blank(lines: &mut Vec<String>) {
-    if lines.last().is_some_and(|last| !last.is_empty()) {
-        lines.push(String::new());
-    }
 }

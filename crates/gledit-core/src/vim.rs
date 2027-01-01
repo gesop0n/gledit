@@ -524,6 +524,12 @@ pub enum EditorCommand {
     GoToDiagnostic {
         forward: bool,
     },
+    /// `]c`（`forward`）と `[c`。次か前のハンクへ移る（ADR-0037）。
+    GoToHunk {
+        forward: bool,
+    },
+    /// `<Space>hp`。カーソル行のハンクの変更前の内容をポップアップに表示する（ADR-0037）。
+    PreviewHunk,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -553,6 +559,8 @@ enum PendingPrefix {
     AroundObject,
     /// `<Space>` の後の、ワークスペース操作を選ぶキー待ち。
     Leader,
+    /// `<Space>h` の後の、ハンクの操作を選ぶキー待ち。
+    LeaderHunk,
     /// `"` の後の、レジスタ名の待ち。
     Register,
     /// `Ctrl+w` の後の、ペイン操作を選ぶキー待ち。
@@ -1026,9 +1034,21 @@ impl VimState {
             KeyCode::Char('/') => EditorCommand::OpenGrepPicker,
             KeyCode::Char('d') => EditorCommand::OpenDiagnosticsPicker,
             KeyCode::Char(' ') => EditorCommand::AlternateTab,
+            KeyCode::Char('h') => {
+                self.pending.prefix = Some(PendingPrefix::LeaderHunk);
+                return VimOutcome::Pending;
+            }
             _ => return VimOutcome::Ignored,
         };
         VimOutcome::Command(command)
+    }
+
+    fn handle_leader_hunk_key(&mut self, key: KeyEvent) -> VimOutcome {
+        self.pending.clear();
+        if key.modifiers.ctrl || key.modifiers.meta || key.code != KeyCode::Char('p') {
+            return VimOutcome::Ignored;
+        }
+        VimOutcome::Command(EditorCommand::PreviewHunk)
     }
 
     fn handle_window_key(&mut self, key: KeyEvent) -> VimOutcome {
@@ -1061,6 +1081,7 @@ impl VimState {
     fn handle_normal_key(&mut self, key: KeyEvent) -> VimOutcome {
         match self.pending.prefix {
             Some(PendingPrefix::Leader) => return self.handle_leader_key(key),
+            Some(PendingPrefix::LeaderHunk) => return self.handle_leader_hunk_key(key),
             Some(PendingPrefix::Window) => return self.handle_window_key(key),
             _ => {}
         }
@@ -1332,9 +1353,13 @@ impl VimState {
                         _ => EditorCommand::GoToImplementation,
                     })
                 }
-                PendingPrefix::Bracket { forward } if ch == 'd' && !visual => {
+                PendingPrefix::Bracket { forward } if matches!(ch, 'c' | 'd') && !visual => {
                     self.pending.clear();
-                    VimOutcome::Command(EditorCommand::GoToDiagnostic { forward })
+                    VimOutcome::Command(if ch == 'c' {
+                        EditorCommand::GoToHunk { forward }
+                    } else {
+                        EditorCommand::GoToDiagnostic { forward }
+                    })
                 }
                 PendingPrefix::G
                     if matches!(ch, 't' | 'T') && !visual && self.pending.operator.is_none() =>

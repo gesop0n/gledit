@@ -161,6 +161,8 @@ impl Editor<'_> {
             | EditorCommand::GoToImplementation
             | EditorCommand::Hover
             | EditorCommand::GoToDiagnostic { .. }
+            | EditorCommand::GoToHunk { .. }
+            | EditorCommand::PreviewHunk
             | EditorCommand::EnterSearch { .. }
             | EditorCommand::ConfirmSearch { .. }
             | EditorCommand::SearchNext { .. }

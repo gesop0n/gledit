@@ -1,5 +1,5 @@
-//! リポジトリの状態の保持、Gitの変更一覧と差分ビューの操作、`git` を使う要求と結果の反映
-//! （ADR-0016、ADR-0031）。
+//! リポジトリの状態の保持、Gitの変更一覧と差分ビューの操作、本文のハンクの移動とプレビュー、
+//! `git` を使う要求と結果の反映（ADR-0016、ADR-0031、ADR-0037）。
 //!
 //! `git` の実行は、[`WorkspaceEffect`] で呼び出し側に任せる（ADR-0009）。
 
@@ -7,12 +7,15 @@ use std::path::{Path, PathBuf};
 
 use super::{DiskState, Overlay, PaneFocus, Workspace};
 use crate::DocumentId;
-use crate::display::display_width;
+use crate::display::{PopupRows, display_width};
+use crate::editor::clamp_normal_cursor;
 use crate::effect::{RequestId, WorkspaceEffect};
 use crate::git::{
-    DiffRow, DiffRowKind, DocumentDiff, FileDiff, GitDiffKind, GitStatus, GitStatusEntry,
+    DiffRow, DiffRowKind, DocumentDiff, DocumentHunk, FileDiff, GitDiffKind, GitStatus,
+    GitStatusEntry, HunkKind, HunkTarget,
 };
 use crate::jump::TargetPosition;
+use crate::selection::Selection;
 use crate::vim::{KeyCode, KeyEvent, VimOutcome};
 
 /// 差分ビューの大きさを呼び出し側が渡す前に使う、表示行数と表示列数。
@@ -93,6 +96,16 @@ impl DiffPane {
 /// 差分の対象を区別する値。同じパスでも、未追跡かどうかで内容が異なる。
 fn diff_key(entry: &GitStatusEntry) -> (PathBuf, bool) {
     (entry.path.clone(), entry.is_untracked())
+}
+
+/// ハンクの種類と、`HEAD` と保存済みの内容の行数。
+fn change_summary(hunk: &DocumentHunk) -> String {
+    let kind = match hunk.kind {
+        HunkKind::Added => "Added",
+        HunkKind::Modified => "Modified",
+        HunkKind::Deleted => "Deleted",
+    };
+    format!("{kind} -{} +{}", hunk.old_len, hunk.new_len)
 }
 
 /// Gitビューの表示に使う状態。
@@ -328,6 +341,9 @@ impl Workspace {
             }
             DiskState::Conflict | DiskState::Deleted => {}
         }
+        if document == self.view().document_id() {
+            self.dismiss_hunk_preview();
+        }
     }
 
     pub(super) fn on_git_status_loaded(
@@ -387,6 +403,117 @@ impl Workspace {
                     self.status_message = Some(message);
                 }
             }
+        }
+    }
+
+    /// 本文のハンクの `]c`（`forward`）と `[c`。停止行を順に移り、端まで進んだら反対の端へ
+    /// 折り返す（ADR-0037）。同じ停止行に並ぶハンクは、1回の移動でまとめて扱う。
+    pub(super) fn jump_to_hunk(&mut self, forward: bool) {
+        self.interrupt_pending_open();
+        let current = self.cursor_line();
+        let stops = self.hunk_stop_lines();
+        let count = stops.len();
+        if count == 0 {
+            return self.report_hunk(Some("No git changes".to_string()));
+        }
+        let (target, wrapped) = if forward {
+            match stops.get(stops.partition_point(|&line| line <= current)) {
+                Some(&line) => (line, false),
+                None => (stops[0], true),
+            }
+        } else {
+            match stops.partition_point(|&line| line < current).checked_sub(1) {
+                Some(index) => (stops[index], false),
+                None => (stops[count - 1], true),
+            }
+        };
+        let first = stops.partition_point(|&line| line < target) + 1;
+        let last = stops.partition_point(|&line| line <= target);
+        let mut message = if first == last {
+            format!("Hunk {first}/{count}")
+        } else {
+            format!("Hunk {first}-{last}/{count}")
+        };
+        if wrapped {
+            message.push_str(" (wrapped)");
+        }
+
+        let buffer = self.document().buffer();
+        let at = clamp_normal_cursor(buffer, buffer.first_non_blank(target));
+        self.record_jump_by(|ws| {
+            let view = ws.active_view_mut();
+            view.set_selection(Selection::cursor(at));
+            view.set_goal_column(None);
+            view.seen_cursor = None;
+        });
+        self.report_hunk(Some(message));
+    }
+
+    /// `<Space>hp`。カーソル行のハンクの変更前の内容をポップアップに表示する（ADR-0037）。同じ行を
+    /// 対象にするハンクが複数ある場合は、順に並べる。
+    pub(super) fn preview_hunk(&mut self) {
+        let current = self.cursor_line();
+        let tab_width = self.tab_width();
+        let stops = self.hunk_stop_lines();
+        let document = self.document();
+        let saved = if document.is_dirty() {
+            "saved; unsaved edits"
+        } else {
+            "saved"
+        };
+        let mut rows = PopupRows::default();
+        for (index, (hunk, stop)) in document.hunks().iter().zip(&stops).enumerate() {
+            let inside = matches!(
+                hunk.target,
+                HunkTarget::Lines { start, count } if (start..start + count).contains(&current)
+            );
+            if *stop != current && !inside {
+                continue;
+            }
+            let heading = format!(
+                "Hunk {}/{} ({}) [{saved}]",
+                index + 1,
+                stops.len(),
+                change_summary(hunk),
+            );
+            rows.push("", &heading, tab_width);
+            if hunk.removed_lines.is_empty() {
+                rows.push("", "(Added lines; no previous content in HEAD)", tab_width);
+            }
+            for removed in &hunk.removed_lines {
+                rows.push("- ", removed, tab_width);
+            }
+        }
+        if rows.count() == 0 {
+            return self.report_hunk(Some("No git hunk at cursor".to_string()));
+        }
+        self.report_hunk(None);
+        self.show_hunk_preview(rows);
+    }
+
+    fn cursor_line(&self) -> usize {
+        let head = self.view().selection().head;
+        self.document().buffer().byte_to_point(head).line
+    }
+
+    /// アクティブな文書のハンクごとの停止行。追加・変更ハンクは先頭の行。ハンクと同じく行の順に
+    /// 並ぶ。
+    fn hunk_stop_lines(&self) -> Vec<usize> {
+        let document = self.document();
+        // 外部で行が増えたファイルの差分を再読み込みの前に受け取ると、本文より後ろの行を指す。
+        let last = document.buffer().line_count() - 1;
+        document
+            .hunks()
+            .iter()
+            .map(|hunk| hunk.target.line().min(last))
+            .collect()
+    }
+
+    /// ハンクの操作の結果を表示する。表示中の保存の失敗は上書きしない。
+    fn report_hunk(&mut self, message: Option<String>) {
+        if !self.showing_save_error {
+            self.clear_status();
+            self.status_message = message;
         }
     }
 

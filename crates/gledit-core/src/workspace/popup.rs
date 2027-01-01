@@ -7,6 +7,7 @@ use serde_json::Value;
 use super::Workspace;
 use super::lsp_request::Origin;
 use crate::ByteOffset;
+use crate::display::{POPUP_LINES, PopupRows};
 use crate::lsp::{LspServerId, ServerGeneration, parse_hover};
 
 /// ポップアップに表示する内容の種類。
@@ -14,6 +15,8 @@ use crate::lsp::{LspServerId, ServerGeneration, parse_hover};
 pub enum PopupKind {
     /// `K` で要求した型と説明。
     Hover,
+    /// `<Space>hp` で表示する、カーソル行のハンクの変更前の内容（ADR-0037）。
+    GitHunk,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,17 +32,19 @@ pub struct ReadOnlyPopup {
 
 impl ReadOnlyPopup {
     /// 表示する行数の上限。省略した行数の案内も含む。
-    pub const MAX_LINES: usize = 16;
+    pub const MAX_LINES: usize = POPUP_LINES;
 
     /// 表示しない行が `hidden` 行ある場合に、最終行にする案内。
     pub fn omission_note(hidden: usize) -> String {
         format!("… ({hidden} more lines)")
     }
 
-    fn new(kind: PopupKind, anchor: ByteOffset, mut lines: Vec<String>) -> Self {
+    fn new(kind: PopupKind, anchor: ByteOffset, rows: PopupRows) -> Self {
+        let count = rows.count();
+        let mut lines = rows.into_kept();
         let mut truncated_lines = 0;
-        if lines.len() > Self::MAX_LINES {
-            truncated_lines = lines.len() - (Self::MAX_LINES - 1);
+        if count > Self::MAX_LINES {
+            truncated_lines = count - (Self::MAX_LINES - 1);
             lines.truncate(Self::MAX_LINES - 1);
             lines.push(Self::omission_note(truncated_lines));
         }
@@ -90,19 +95,34 @@ impl Workspace {
         }
     }
 
+    pub(super) fn show_hunk_preview(&mut self, rows: PopupRows) {
+        let origin = self.origin();
+        self.popup = Some(PopupState {
+            popup: ReadOnlyPopup::new(PopupKind::GitHunk, origin.head, rows),
+            origin,
+            server: None,
+        });
+    }
+
+    /// ハンクプレビューを表示していれば閉じる。行差分を取得し直すと、内容が古くなる。
+    pub(super) fn dismiss_hunk_preview(&mut self) {
+        self.popup
+            .take_if(|state| state.popup.kind == PopupKind::GitHunk);
+    }
+
     pub(super) fn show_hover(
         &mut self,
         result: &Value,
         server: LspServerId,
         generation: ServerGeneration,
     ) {
-        let lines = parse_hover(result, self.tab_width());
-        if lines.is_empty() {
+        let rows = parse_hover(result, self.tab_width());
+        if rows.count() == 0 {
             return self.report_lsp_request("No hover information".to_string());
         }
         let origin = self.origin();
         self.popup = Some(PopupState {
-            popup: ReadOnlyPopup::new(PopupKind::Hover, origin.head, lines),
+            popup: ReadOnlyPopup::new(PopupKind::Hover, origin.head, rows),
             origin,
             server: Some((server, generation)),
         });

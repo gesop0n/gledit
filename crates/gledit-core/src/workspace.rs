@@ -63,6 +63,8 @@ mod grep_tests;
 #[cfg(test)]
 mod hover_tests;
 #[cfg(test)]
+mod hunk_navigation_tests;
+#[cfg(test)]
 mod indent_tests;
 #[cfg(test)]
 mod jump_tests;
@@ -779,8 +781,13 @@ impl Workspace {
     }
 
     fn execute_command(&mut self, cmd: EditorCommand) {
-        // 診断の一覧は、開かない場合に保存の失敗の表示を残すため、開くときに消す。
-        if cmd != EditorCommand::OpenDiagnosticsPicker {
+        // 診断の一覧とハンクの操作は、保存の失敗の表示を残す場合があるため、各処理で消す。
+        if !matches!(
+            cmd,
+            EditorCommand::OpenDiagnosticsPicker
+                | EditorCommand::GoToHunk { .. }
+                | EditorCommand::PreviewHunk
+        ) {
             self.clear_status();
         }
         // 結果を待っている移動は、後の操作を追い越さないように取り消す。
@@ -825,6 +832,8 @@ impl Workspace {
             }
             EditorCommand::Hover => self.request_at_cursor(LspRequestKind::Hover),
             EditorCommand::GoToDiagnostic { forward } => self.jump_to_diagnostic(forward),
+            EditorCommand::GoToHunk { forward } => self.jump_to_hunk(forward),
+            EditorCommand::PreviewHunk => self.preview_hunk(),
             EditorCommand::ExecuteExCommand(ex) => {
                 self.command_composition = None;
                 self.execute_ex_command(ex);
