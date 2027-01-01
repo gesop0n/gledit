@@ -17,7 +17,7 @@ use crate::render::Decorations;
 use crate::selection::Selection;
 use crate::substitute::{
     SUBSTITUTE_MATCH_LIMIT, SubstituteCommand, SubstituteError, SubstituteMatchResult,
-    SubstituteSpec,
+    SubstituteRange, SubstituteSpec,
 };
 use crate::vim::{KeyCode, KeyEvent, VimMode, VimOutcome};
 use crate::{DocumentId, DocumentRevision, EditorView, ViewId};
@@ -37,6 +37,17 @@ pub struct SubstitutePrompt<'a> {
 pub(super) struct SubstituteState {
     pending: Option<PendingSubstitute>,
     confirmation: Option<Confirmation>,
+    /// 入力中のコマンドラインで `'<,'>` が指す行。Visualの `:` で開いた場合にだけある。
+    visual_lines: Option<VisualLines>,
+}
+
+/// Visualで `:` を押した時点の選択範囲を含む行（ADR-0046）。
+#[derive(Debug)]
+struct VisualLines {
+    view: ViewId,
+    document: DocumentId,
+    revision: DocumentRevision,
+    lines: Range<usize>,
 }
 
 /// 結果を待っている照合。破棄すると走査を打ち切らせる。
@@ -71,14 +82,51 @@ struct Confirmation {
 }
 
 impl Workspace {
-    /// `:s` / `:%s`。前の照合は打ち切る。
-    pub(super) fn run_substitute(&mut self, parsed: Result<SubstituteCommand, SubstituteError>) {
+    /// Visualの `:`。選択範囲を含む行を、開いたコマンドラインの `'<,'>` の対象にして、選択を
+    /// 解除する。
+    pub(super) fn retain_visual_lines(&mut self) {
+        let selection = self.view().selection();
+        let buffer = self.document().buffer();
+        let line_of = |at| buffer.byte_to_point(at).line;
+        let lines = line_of(selection.start())..line_of(selection.end()) + 1;
+        self.substitute.visual_lines = Some(VisualLines {
+            view: self.active_view_id(),
+            document: self.view().document_id(),
+            revision: self.document().revision(),
+            lines,
+        });
+        self.editor().exit_visual();
+    }
+
+    /// コマンドラインを確定するときに、`'<,'>` が指す行を取り出す。`:` を押した後に表示する
+    /// ビューか本文が変わっていれば `None`。
+    pub(super) fn take_visual_lines(&mut self) -> Option<Range<usize>> {
+        let retained = self.substitute.visual_lines.take()?;
+        (retained.view == self.active_view_id()
+            && retained.document == self.view().document_id()
+            && retained.revision == self.document().revision())
+        .then_some(retained.lines)
+    }
+
+    pub(super) fn discard_visual_lines(&mut self) {
+        self.substitute.visual_lines = None;
+    }
+
+    /// `:s` / `:%s` / `:'<,'>s`。前の照合は打ち切る。`visual_lines` は `'<,'>` が指す行。
+    pub(super) fn run_substitute(
+        &mut self,
+        parsed: Result<SubstituteCommand, SubstituteError>,
+        visual_lines: Option<Range<usize>>,
+    ) {
         self.substitute = SubstituteState::default();
         let buffer = self.document().buffer();
         let current_line = buffer.byte_to_point(self.view().selection().head).line;
         let line_count = buffer.line_count();
         let resolved = parsed.and_then(|command| {
-            let lines = command.range.resolve(current_line, line_count)?;
+            let lines = match (command.range, visual_lines) {
+                (SubstituteRange::VisualSelection, Some(lines)) => lines,
+                (range, _) => range.resolve(current_line, line_count)?,
+            };
             Ok((command.spec, lines))
         });
         let (spec, lines) = match resolved {
@@ -306,12 +354,15 @@ impl Workspace {
         self.cancel_substitute_confirmation();
     }
 
-    /// `document` の照合と確認を中止する。外部の変更や削除に気付いた場合は、本文が変わる前でも、
-    /// 通知を確認の表示で隠さず、置き換えもしない。
+    /// `document` の照合と確認を中止し、`'<,'>` の対象から外す。外部の変更や削除に気付いた
+    /// 場合は、本文が変わる前でも、通知を確認の表示で隠さず、置き換えもしない。
     pub(super) fn cancel_substitute_for(&mut self, document: DocumentId) {
         self.substitute
             .pending
             .take_if(|pending| pending.document == document);
+        self.substitute
+            .visual_lines
+            .take_if(|retained| retained.document == document);
         let confirming = self.substitute.confirmation.as_ref();
         if confirming.is_some_and(|confirmation| confirmation.document == document) {
             self.cancel_substitute_confirmation();

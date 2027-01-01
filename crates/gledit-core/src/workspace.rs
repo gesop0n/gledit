@@ -104,6 +104,7 @@ mod syntax_tests;
 mod tab_tests;
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -774,6 +775,7 @@ impl Workspace {
         self.pending_goto = None;
         let has_comp = self.composition().is_some();
         let in_command_line = self.vim.mode() == VimMode::Command;
+        let in_visual = matches!(self.vim.mode(), VimMode::Visual { .. });
         // 入力途中のキー列を取り消すEscでは、検索の強調を残す。
         let idle_escape = key.code == KeyCode::Escape
             && self.vim.mode() == VimMode::Normal
@@ -790,6 +792,10 @@ impl Workspace {
         let canceled = interrupts_quit && self.cancel_waiting_quit();
         if let VimOutcome::Command(cmd) = &outcome {
             self.execute_command(cmd.clone());
+        }
+        // VisualからCommandモードへ移るキーは `:` だけ。
+        if in_visual && self.vim.mode() == VimMode::Command {
+            self.retain_visual_lines();
         }
         if matches!(self.vim.mode(), VimMode::Insert | VimMode::Visual { .. }) {
             self.interrupt_pending_open();
@@ -885,6 +891,7 @@ impl Workspace {
             }
             EditorCommand::ExitCommand => {
                 self.command_composition = None;
+                self.discard_visual_lines();
                 self.cancel_search_input();
             }
             EditorCommand::EnterSearch { direction, count } => {
@@ -928,7 +935,8 @@ impl Workspace {
             EditorCommand::AlignCursorLine(alignment) => self.align_cursor_line(alignment),
             EditorCommand::ExecuteExCommand(ex) => {
                 self.command_composition = None;
-                self.execute_ex_command(ex);
+                let visual_lines = self.take_visual_lines();
+                self.execute_ex_command(ex, visual_lines);
             }
             EditorCommand::AlternateTab => self.switch_to_previous_tab(),
             EditorCommand::OpenFilePicker => self.open_picker(Overlay::FilePicker),
@@ -971,7 +979,8 @@ impl Workspace {
         }
     }
 
-    fn execute_ex_command(&mut self, ex: ExCommand) {
+    /// `visual_lines` は、`'<,'>` が指す行。
+    fn execute_ex_command(&mut self, ex: ExCommand, visual_lines: Option<Range<usize>>) {
         match ex {
             ExCommand::Write { force, path } => {
                 self.write_active(path.as_deref(), force);
@@ -997,7 +1006,7 @@ impl Workspace {
             ExCommand::Format => self.format_document(),
             ExCommand::ReloadConfig => self.reload_config(),
             ExCommand::LspRestart => self.restart_language_server(),
-            ExCommand::Substitute(parsed) => self.run_substitute(parsed),
+            ExCommand::Substitute(parsed) => self.run_substitute(parsed, visual_lines),
             ExCommand::Unknown(cmd) => {
                 self.status_message = Some(format!("Unknown command: :{cmd}"));
             }
@@ -1132,6 +1141,7 @@ impl Workspace {
     /// コマンドラインを閉じる。検索欄では、入力中の検索を取り消して開始前の位置へ戻る。
     fn cancel_command_line(&mut self) {
         self.command_composition = None;
+        self.discard_visual_lines();
         self.take_search_jump();
         self.cancel_search_input();
         self.vim.cancel_command_line();

@@ -1,7 +1,7 @@
 use crate::pane::{PaneDirection, SplitAxis};
 use crate::search::SearchDirection;
 use crate::selection::SelectionGranularity;
-use crate::substitute::{SubstituteCommand, SubstituteError, parse_substitute};
+use crate::substitute::{SubstituteCommand, SubstituteError, VISUAL_RANGE, parse_substitute};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct KeyModifiers {
@@ -1052,6 +1052,11 @@ impl VimState {
                     granularity: SelectionGranularity::Line,
                 };
                 VimOutcome::Command(EditorCommand::EnterVisual(SelectionGranularity::Line))
+            }
+            ':' => {
+                self.enter_command_line(CommandLineKind::Ex);
+                self.command_buffer.push_str(VISUAL_RANGE);
+                VimOutcome::Command(EditorCommand::EnterCommand)
             }
             'd' | 'x' => self.finish_visual_operator(Operator::Delete),
             'c' => self.finish_visual_operator(Operator::Change),

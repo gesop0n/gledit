@@ -11,6 +11,9 @@ use crate::search::{CANCEL_CHECK_LINES, CaseSensitivity, Matcher, line_content};
 /// 1回の置換で扱う一致の上限。
 pub const SUBSTITUTE_MATCH_LIMIT: usize = 100_000;
 
+/// Visualの選択範囲を指す範囲指定。Visualで `:` を押すと、コマンドラインに最初から入る。
+pub(crate) const VISUAL_RANGE: &str = "'<,'>";
+
 /// 範囲に書く1行分のアドレス。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineAddress {
@@ -29,6 +32,8 @@ pub enum SubstituteRange {
     CurrentLine,
     /// `%`。
     WholeDocument,
+    /// `'<,'>`。対象の行はVisualの選択範囲で決まる。
+    VisualSelection,
     /// `開始,終了`、または単一の行アドレス。単一の場合は `start` と `end` が同じ。
     Lines {
         start: LineAddress,
@@ -96,7 +101,8 @@ impl std::error::Error for SubstituteError {}
 
 impl SubstituteRange {
     /// 対象の行を、0始まりの行番号の範囲（終端は含まない）にする。`current_line` はカーソルの行
-    /// （0始まり）、`line_count` は文書の行数。
+    /// （0始まり）、`line_count` は文書の行数。[`Self::VisualSelection`] の行はこの2つから
+    /// 決まらないため、[`SubstituteError::InvalidRange`] になる。
     pub fn resolve(
         &self,
         current_line: usize,
@@ -106,6 +112,9 @@ impl SubstituteRange {
         let (start, end) = match *self {
             Self::CurrentLine => (current, current),
             Self::WholeDocument => (1, line_count),
+            Self::VisualSelection => {
+                return Err(SubstituteError::InvalidRange(VISUAL_RANGE.to_string()));
+            }
             Self::Lines { start, end } => {
                 let number = |address| match address {
                     LineAddress::Current => current,
@@ -131,6 +140,7 @@ impl SubstituteRange {
         match text {
             "" | "." => Some(Self::CurrentLine),
             "%" => Some(Self::WholeDocument),
+            VISUAL_RANGE => Some(Self::VisualSelection),
             _ => {
                 let (start, end) = text.split_once(',').unwrap_or((text, text));
                 Some(Self::Lines {
@@ -363,6 +373,7 @@ mod tests {
             ("$s/a/b", lines(Last, Last)),
             ("10,20s/a/b", lines(Number(10), Number(20))),
             (".,$s/a/b", lines(Current, Last)),
+            ("'<,'>s/a/b/g", SubstituteRange::VisualSelection),
         ] {
             assert_eq!(parse(command).range, range, "{command:?}");
         }
@@ -388,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn a_range_outside_the_document_or_reversed_does_not_resolve() {
+    fn a_range_outside_the_document_reversed_or_without_a_selection_does_not_resolve() {
         let out_of_range = |line| SubstituteError::LineOutOfRange {
             line,
             line_count: 10,
@@ -405,6 +416,10 @@ mod tests {
             (
                 "$,.s/a/b",
                 SubstituteError::ReversedRange { start: 10, end: 3 },
+            ),
+            (
+                "'<,'>s/a/b",
+                SubstituteError::InvalidRange("'<,'>".to_string()),
             ),
         ] {
             assert_eq!(
@@ -510,6 +525,11 @@ mod tests {
             ("+5s/a/b", invalid("+5")),
             (".,.+3s/a/b", invalid(".,.+3")),
             ("99999999999999999999s/a/b", invalid("99999999999999999999")),
+            ("'<s/a/b", invalid("'<")),
+            ("'>s/a/b", invalid("'>")),
+            ("'>,'<s/a/b", invalid("'>,'<")),
+            ("'<,$s/a/b", invalid("'<,$")),
+            ("1,'>s/a/b", invalid("1,'>")),
         ] {
             assert_eq!(parse_substitute(command), Some(Err(error)), "{command:?}");
         }

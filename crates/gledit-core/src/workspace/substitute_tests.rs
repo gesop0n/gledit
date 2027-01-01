@@ -15,11 +15,13 @@ use super::search_tests::{active, cursor, matches};
 use super::{Focus, PaneFocus, SubstitutePrompt, Workspace};
 use crate::substitute::SUBSTITUTE_MATCH_LIMIT;
 use crate::{
-    BackgroundKind, ByteOffset, JsonRpcMessage, KeyEvent, KeyModifiers, TextStyleKind, TokenKind,
-    ViewId, VimOutcome, WorkspaceEffect,
+    BackgroundKind, ByteOffset, JsonRpcMessage, KeyCode, KeyEvent, KeyModifiers, TextStyleKind,
+    TokenKind, ViewId, VimMode, VimOutcome, WorkspaceEffect,
 };
 
 const EDITOR: Focus = Focus::Pane(PaneFocus::Editor);
+const UP: KeyEvent = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+const DOWN: KeyEvent = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
 
 fn session(text: &str) -> Workspace {
     Workspace::from_text(text)
@@ -312,7 +314,7 @@ fn confirming_shows_the_candidate_and_takes_only_the_answer_keys() {
     press(&mut ws, "ix:j\n");
     ws.commit_text_input("z");
     let command_y = KeyEvent::new(
-        crate::KeyCode::Char('y'),
+        KeyCode::Char('y'),
         KeyModifiers {
             meta: true,
             ..KeyModifiers::default()
@@ -739,7 +741,7 @@ fn starting_to_confirm_brings_a_candidate_scrolled_out_of_view_back() {
 
 #[test]
 fn a_substitution_run_after_a_save_failed_leaves_the_failure_on_screen() {
-    for command in [":s//x", ":0s/a/b", ":s/z/y", ":s/a/b"] {
+    for command in [":s//x", ":0s/a/b", ":s/z/y", ":s/a/b", ":'<,'>s/a/b"] {
         let mut ws = session("a");
         type_keys(&mut ws, command);
         // 無名バッファは保存できない。
@@ -812,4 +814,199 @@ fn a_refused_quit_keeps_its_warning_over_the_substitution() {
         );
         assert_eq!(text(&ws), "a a", "{command:?}");
     }
+}
+
+const FOUR_LINES: &str = "old\nold old\nold\nold";
+
+#[test]
+fn colon_in_visual_mode_substitutes_only_the_lines_of_the_selection() {
+    const MIDDLE: &str = "old\nnew new\nnew\nold";
+    for (select, after) in [
+        ("jvj", MIDDLE),
+        ("jjvk", MIDDLE),
+        ("jVj", MIDDLE),
+        ("jjVk", MIDDLE),
+        ("jv", "old\nnew new\nold\nold"),
+    ] {
+        let mut ws = session(FOUR_LINES);
+
+        press(&mut ws, &format!("{select}:"));
+        assert_eq!(ws.command_line_text(), "'<,'>", "{select}");
+        assert_eq!(ws.active_focus(), Focus::CommandLine, "{select}");
+        press(&mut ws, "s/old/new/g\n");
+
+        assert_eq!(text(&ws), after, "{select}");
+        assert_eq!(ws.vim().mode(), VimMode::Normal, "{select}");
+        press(&mut ws, "u");
+        assert_eq!(text(&ws), FOUR_LINES, "{select}");
+        assert!(!ws.document().is_dirty(), "{select}");
+    }
+}
+
+#[test]
+fn a_confirmed_substitution_on_the_selected_lines_is_restored_by_one_undo() {
+    let mut ws = session(FOUR_LINES);
+
+    press(&mut ws, "jVj:s/old/new/gc\n");
+    assert_eq!(ws.substitute_prompt().map(|prompt| prompt.total), Some(3));
+    press(&mut ws, "yny");
+
+    assert_eq!(text(&ws), "old\nnew old\nnew\nold");
+    press(&mut ws, "u");
+    assert_eq!(text(&ws), FOUR_LINES);
+    assert!(!ws.document().is_dirty());
+}
+
+const NO_SELECTION: &str = "Invalid range: '<,'>";
+const ERASE_RANGE: &str = "\x08\x08\x08\x08\x08";
+
+#[track_caller]
+fn assert_the_selection_is_forgotten(ws: &mut Workspace) {
+    assert_eq!(ws.vim().mode(), VimMode::Normal);
+    let before = text(ws);
+
+    press(ws, ":'<,'>s/old/new/g\n");
+
+    assert_eq!(status(ws), NO_SELECTION);
+    assert_eq!(text(ws), before);
+}
+
+#[test]
+fn the_selection_lasts_only_as_long_as_the_command_line_opened_on_it() {
+    let emptied = format!("V:{ERASE_RANGE}\x08");
+    let another_command = format!("V:{ERASE_RANGE}noh\n");
+    for keys in ["", "V:\x1b", &emptied, &another_command, "V:s/absent/new\n"] {
+        let mut ws = session("old");
+        press(&mut ws, keys);
+
+        assert_the_selection_is_forgotten(&mut ws);
+    }
+}
+
+#[test]
+fn a_substitution_recalled_without_a_selection_replaces_nothing() {
+    let mut ws = session("old");
+    press(&mut ws, "V:s/old/new\nu:");
+
+    ws.handle_key(UP);
+    assert_eq!(ws.command_line_text(), "'<,'>s/old/new");
+    press(&mut ws, "\n");
+
+    assert_eq!(status(&ws), NO_SELECTION);
+    assert_eq!(text(&ws), "old");
+}
+
+#[test]
+fn a_substitution_recalled_on_a_new_selection_applies_to_it() {
+    let mut ws = session("old\nold\nold");
+    press(&mut ws, "V:s/old/new\njV:");
+
+    ws.handle_key(UP);
+    press(&mut ws, "\n");
+
+    assert_eq!(text(&ws), "new\nnew\nold");
+}
+
+#[test]
+fn history_on_a_command_line_opened_from_visual_mode_starts_from_its_own_draft() {
+    let mut ws = session("old");
+    press(&mut ws, ":noh\n:dr");
+    ws.handle_key(UP);
+    press(&mut ws, "\x1bV:");
+
+    for (key, line) in [(DOWN, "'<,'>"), (UP, "noh"), (DOWN, "'<,'>")] {
+        ws.handle_key(key);
+        assert_eq!(ws.command_line_text(), line);
+    }
+}
+
+#[test]
+fn leaving_the_view_or_the_directory_forgets_the_selection() {
+    let dir = TempDir::new();
+    for interrupt in ["tab", "pane", "directory", "quit"] {
+        let mut ws = session("old");
+        match interrupt {
+            "pane" => press(&mut ws, ":vsplit\n"),
+            // 未保存の編集があると、終了を拒否する。
+            "quit" => press(&mut ws, "A old\x1b"),
+            _ => {}
+        }
+        press(&mut ws, "V:");
+        let origin = ws.active_view_id();
+
+        match interrupt {
+            "tab" => {
+                ws.add_view(ws.view().document_id()).expect("a new tab");
+                ws.activate_view(origin);
+            }
+            "pane" => {
+                let other = ws
+                    .pane_tree()
+                    .panes()
+                    .into_iter()
+                    .filter(|&pane| pane != ws.active_pane())
+                    .find_map(|pane| ws.pane_active_view(pane))
+                    .expect("the other pane");
+                ws.activate_view(other);
+                ws.activate_view(origin);
+            }
+            "directory" => {
+                let _ = ws.switch_working_directory(dir.0.clone());
+            }
+            _ => assert!(!ws.request_quit()),
+        }
+
+        assert_the_selection_is_forgotten(&mut ws);
+    }
+}
+
+#[test]
+fn a_change_on_disk_while_the_command_is_typed_forgets_the_selection() {
+    let dir = TempDir::new();
+    for (edit, delete) in [("", false), ("A old\x1b", false), ("A old\x1b", true)] {
+        let path = dir.file("a.txt", "old\nold");
+        let mut ws = open(&path, None, None);
+        press(&mut ws, edit);
+        press(&mut ws, "V:");
+
+        if delete {
+            fs::remove_file(&path).unwrap();
+        } else {
+            fs::write(&path, "old\nold\nold").unwrap();
+        }
+        ws.check_external_changes();
+        run_effects(&mut ws);
+        let before = text(&ws);
+        press(&mut ws, "s/old/new/g\n");
+
+        assert_eq!(status(&ws), NO_SELECTION, "{edit:?} {delete}");
+        assert_eq!(text(&ws), before, "{edit:?} {delete}");
+    }
+}
+
+#[test]
+fn an_edit_applied_while_the_command_is_typed_forgets_the_selection() {
+    let mut ws = session("a\na");
+    let search = request_matches(&mut ws, ":%s/a/old/g\n");
+    let events = perform(search);
+    type_keys(&mut ws, "V:");
+
+    deliver(&mut ws, events);
+    press(&mut ws, "s/old/new\n");
+
+    assert_eq!(status(&ws), NO_SELECTION);
+    assert_eq!(text(&ws), "old\nold");
+}
+
+#[test]
+fn erasing_the_selected_range_leaves_an_ordinary_ex_command() {
+    let dir = TempDir::new();
+    let path = dir.file("a.txt", "old\nold");
+    let mut ws = open(&path, None, None);
+
+    press(&mut ws, &format!("V:{ERASE_RANGE}%s/old/new\n"));
+    assert_eq!(text(&ws), "new\nnew");
+
+    press(&mut ws, &format!("V:{ERASE_RANGE}w\n"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new\nnew");
 }
