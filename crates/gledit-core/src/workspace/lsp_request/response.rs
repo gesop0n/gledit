@@ -1,0 +1,71 @@
+use serde_json::Value;
+
+use super::PendingLspRequest;
+use crate::effect::RequestId;
+use crate::lsp::{JsonRpcError, LspRequestKind, LspServerId, ServerGeneration, single_line};
+use crate::workspace::{LocationPickerKind, Workspace};
+
+impl Workspace {
+    pub(in crate::workspace) fn on_lsp_response(
+        &mut self,
+        server: LspServerId,
+        generation: ServerGeneration,
+        request: RequestId,
+        result: Result<Value, JsonRpcError>,
+    ) {
+        let Some(kind) = self.take_lsp_request(|pending| {
+            pending.request == request
+                && pending.server == server
+                && pending.generation == generation
+        }) else {
+            return;
+        };
+        match result {
+            Ok(result) => self.apply_lsp_result(kind, server, generation, &result),
+            Err(error) => self.report_lsp_request(format!(
+                "LSP: {} failed: {}",
+                kind.label(),
+                single_line(&error.message)
+            )),
+        }
+    }
+
+    pub(in crate::workspace) fn on_lsp_request_timed_out(&mut self, request: RequestId) {
+        if let Some(kind) = self.take_lsp_request(|pending| pending.request == request) {
+            self.report_lsp_request(format!("LSP: {} timed out", kind.label()));
+        }
+    }
+
+    /// 有効な待機中の要求が `matches` を満たせば、待つのをやめて種別を返す。
+    fn take_lsp_request(
+        &mut self,
+        matches: impl FnOnce(&PendingLspRequest) -> bool,
+    ) -> Option<LspRequestKind> {
+        self.cancel_stale_lsp_request();
+        let kind = self
+            .lsp_request
+            .as_ref()
+            .filter(|pending| matches(pending))?
+            .kind;
+        self.cancel_lsp_request();
+        Some(kind)
+    }
+
+    fn apply_lsp_result(
+        &mut self,
+        kind: LspRequestKind,
+        server: LspServerId,
+        generation: ServerGeneration,
+        result: &Value,
+    ) {
+        let list = match kind {
+            LspRequestKind::Definition => LocationPickerKind::Definitions,
+            LspRequestKind::References => LocationPickerKind::References,
+            LspRequestKind::TypeDefinition => LocationPickerKind::TypeDefinitions,
+            LspRequestKind::Implementation => LocationPickerKind::Implementations,
+            LspRequestKind::Hover => return self.show_hover(result, server, generation),
+            LspRequestKind::DocumentSymbol => return self.show_document_symbols(result),
+        };
+        self.apply_locations(kind, list, result);
+    }
+}
