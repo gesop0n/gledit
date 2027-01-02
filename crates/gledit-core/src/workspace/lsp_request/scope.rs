@@ -64,6 +64,12 @@ pub(in crate::workspace) struct Origin {
     pub(in crate::workspace) head: ByteOffset,
 }
 
+impl Origin {
+    pub(in crate::workspace) fn document(self) -> DocumentId {
+        self.shown.document
+    }
+}
+
 /// ある時点にアクティブペインが表示していた文書と、その本文のバージョン。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ShownDocument {
@@ -143,20 +149,15 @@ impl Workspace {
         }
     }
 
-    /// 要求した後にスコープの条件を満たさなくなった場合と、サーバーが入れ替わった場合は、要求を
-    /// 取り消す。
+    /// 要求した後にスコープの条件を満たさなくなった場合と、文書を担当するサーバーが変わった場合は、
+    /// 要求を取り消す。
     pub(in crate::workspace) fn cancel_stale_lsp_requests(&mut self) {
         let slots: Vec<LspRequestSlot> = self.lsp_requests.keys().copied().collect();
         for slot in slots {
             let pending = &self.lsp_requests[&slot];
             if !self.is_current_scope(&pending.scope) {
                 self.cancel_lsp_slot(slot);
-            } else if self
-                .lsp
-                .manager
-                .sync_options(pending.server, pending.generation)
-                .is_none()
-            {
+            } else if !self.is_serving(pending.document, pending.server, pending.generation) {
                 self.cancel_lsp_slot(slot);
                 // サーバーの失敗を知らせるメッセージがあれば残す。
                 self.status_message

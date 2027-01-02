@@ -34,6 +34,10 @@ impl Workspace {
                 self.on_lsp_event(event);
                 return;
             }
+            WorkspaceEvent::CommandEnvironmentReady { source } => {
+                self.on_command_environment_ready(source);
+                return;
+            }
             WorkspaceEvent::LspSyncDue { request, document } => {
                 self.on_lsp_sync_due(request, document);
                 return;

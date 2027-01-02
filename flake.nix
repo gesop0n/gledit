@@ -18,22 +18,25 @@
         inherit (pkgs) lib;
 
         gle = pkgs.callPackage ./package.nix {};
-        gleApp = {
+        gleWithLsp = pkgs.callPackage ./package-with-lsp.nix {inherit gle;};
+        appFor = package: {
           type = "app";
-          program = lib.getExe gle;
+          program = lib.getExe package;
           meta = {
-            inherit (gle.meta) description;
+            inherit (package.meta) description;
           };
         };
       in {
         packages = {
           inherit gle;
+          gle-with-lsp = gleWithLsp;
           default = gle;
         };
 
         apps = {
-          gle = gleApp;
-          default = gleApp;
+          gle = appFor gle;
+          gle-with-lsp = appFor gleWithLsp;
+          default = appFor gle;
         };
 
         devShells.default = pkgs.mkShell {
@@ -52,6 +55,7 @@
     // {
       overlays.default = final: _prev: {
         gle = self.packages.${final.stdenv.hostPlatform.system}.gle;
+        gle-with-lsp = self.packages.${final.stdenv.hostPlatform.system}.gle-with-lsp;
       };
     };
 }

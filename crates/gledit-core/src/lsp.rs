@@ -12,6 +12,7 @@ mod code_action;
 mod completion;
 mod diagnostics;
 mod hover;
+mod launch;
 mod location;
 mod rpc;
 mod symbols;
@@ -35,6 +36,7 @@ pub(crate) use diagnostics::SourcePosition;
 pub use diagnostics::{DiagnosticSeverity, DocumentDiagnostic, DocumentDiagnostics};
 pub(crate) use diagnostics::{PublishedDiagnostics, parse_publish_diagnostics};
 pub(crate) use hover::parse_hover;
+pub use launch::{EnvironmentSource, ServerLaunch};
 pub(crate) use location::{LocationTarget, Locations, parse_locations};
 pub use rpc::{FrameDecoder, JsonRpcError, JsonRpcId, JsonRpcMessage, encode_frame};
 pub(crate) use symbols::{
@@ -110,11 +112,24 @@ pub enum LspCommand {
         server: LspServerId,
         generation: ServerGeneration,
     },
+    /// プロセスを起動するルートの環境を評価し直し、起動した時点と変わっていれば
+    /// [`LspEvent::EnvironmentChanged`] を返す（ADR-0063）。
+    CheckEnvironment {
+        server: LspServerId,
+        generation: ServerGeneration,
+    },
 }
 
 /// サーバーのプロセスで起きたこと。
 #[derive(Debug, Clone, PartialEq)]
 pub enum LspEvent {
+    /// 起動するプロセスの実行ファイルと環境。[`Self::Started`] か [`Self::StartFailed`] より前に
+    /// 知らせる（ADR-0061）。
+    Launching {
+        server: LspServerId,
+        generation: ServerGeneration,
+        launch: ServerLaunch,
+    },
     Started {
         server: LspServerId,
         generation: ServerGeneration,
@@ -144,12 +159,20 @@ pub enum LspEvent {
         /// ステータスバーに表示する説明。
         error: String,
     },
+    /// [`LspCommand::CheckEnvironment`] の結果、プロセスの環境が古くなっていた。
+    EnvironmentChanged {
+        server: LspServerId,
+        generation: ServerGeneration,
+    },
 }
 
 impl LspEvent {
     fn source(&self) -> (LspServerId, ServerGeneration) {
         match *self {
             Self::Started { server, generation }
+            | Self::Launching {
+                server, generation, ..
+            }
             | Self::Message {
                 server, generation, ..
             }
@@ -161,7 +184,8 @@ impl LspEvent {
             }
             | Self::StartFailed {
                 server, generation, ..
-            } => (server, generation),
+            }
+            | Self::EnvironmentChanged { server, generation } => (server, generation),
         }
     }
 }
@@ -173,6 +197,17 @@ pub(crate) enum Cancellation {
     Local,
     /// サーバーへ `$/cancelRequest` を送る。
     Notify,
+}
+
+/// 設定の反映で、言語サーバーを起動する環境がどう変わるか。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EnvironmentUpdate {
+    /// `direnv` を使わないまま。
+    Unchanged,
+    /// `direnv` を使うかどうかが変わった。
+    Toggled,
+    /// `direnv` を使い続けるため、評価し直した結果が変わり得る。
+    Reevaluate,
 }
 
 /// 状態機械がWorkspaceへ知らせること。
@@ -225,6 +260,27 @@ struct Server {
     capabilities: ServerCapabilities,
     /// 起動できなかったか、繰り返し終了した場合に表示した説明。
     failure: Option<String>,
+    /// `:lsp-info` に表示する、直近の失敗の理由。自動の再起動では消さない。
+    last_failure: Option<String>,
+    /// 今のプロセスの起動に使った実行ファイルと環境。
+    launch: Option<ServerLaunch>,
+    /// 今のプロセスから診断が届いた。
+    published_diagnostics: bool,
+}
+
+/// `:lsp-info` が表示する、サーバーの状態。
+pub(crate) struct ServerReport<'a> {
+    pub(crate) state: LspServerState,
+    /// `initialize` に失敗して、終了を待っている。
+    pub(crate) failing: bool,
+    pub(crate) program: &'a str,
+    pub(crate) args: &'a [String],
+    pub(crate) launch: Option<&'a ServerLaunch>,
+    pub(crate) last_failure: Option<&'a str>,
+    pub(crate) capabilities: &'a ServerCapabilities,
+    pub(crate) published_diagnostics: bool,
+    /// 準備を終えたサーバーのプロセス。
+    pub(crate) ready: Option<(LspServerId, ServerGeneration)>,
 }
 
 /// 準備を終えたサーバー。
@@ -256,6 +312,22 @@ impl LspManager {
             .values()
             .find(|server| server.key == *key)
             .map(|server| server.state)
+    }
+
+    pub(crate) fn report(&self, key: &LspServerKey) -> Option<ServerReport<'_>> {
+        let server = self.servers.values().find(|server| server.key == *key)?;
+        Some(ServerReport {
+            state: server.state,
+            failing: server.fails_after_exit,
+            program: &server.spec.program,
+            args: &server.spec.args,
+            launch: server.launch.as_ref(),
+            last_failure: server.last_failure.as_deref(),
+            capabilities: &server.capabilities,
+            published_diagnostics: server.published_diagnostics,
+            ready: (server.state == LspServerState::Ready)
+                .then_some((server.id, server.generation)),
+        })
     }
 
     /// 準備を終えた `key` のサーバー。
@@ -399,6 +471,9 @@ impl LspManager {
                         fails_after_exit: false,
                         capabilities: ServerCapabilities::default(),
                         failure: None,
+                        last_failure: None,
+                        launch: None,
+                        published_diagnostics: false,
                     };
                     server.start(&mut self.next_generation, &mut self.commands);
                     self.servers.insert(id, server);
@@ -408,15 +483,32 @@ impl LspManager {
     }
 
     /// 設定の反映で起動コマンドが変わったサーバーは、起動の失敗による抑止を解除し、起動中なら
-    /// 停止して新しいコマンドで起動し直す。無効にした言語のサーバーは、次の [`Self::sync`] で
-    /// 停止する。
-    pub(crate) fn reconfigure(&mut self, config: &Config) {
+    /// 停止して新しいコマンドで起動し直す。`direnv` の有無が変わった場合は、すべてのサーバーを
+    /// 同じように扱う。`direnv` を使い続ける場合は、起動に失敗したサーバーを再試行し、プロセスが
+    /// あるサーバーには環境が変わったかを確認させる。無効にした言語のサーバーは、次の
+    /// [`Self::sync`] で停止する。
+    pub(crate) fn reconfigure(&mut self, config: &Config, environment: EnvironmentUpdate) {
         for server in self.servers.values_mut() {
             let spec = config.lsp_for_language(&server.key.language);
-            if spec.as_ref() == Some(&server.spec) {
+            let restart =
+                spec.as_ref() != Some(&server.spec) || environment == EnvironmentUpdate::Toggled;
+            let failed = server.fails_after_exit || server.state == LspServerState::Failed;
+            let reevaluate = environment == EnvironmentUpdate::Reevaluate;
+            if !restart && !(reevaluate && failed) {
+                let running = matches!(
+                    server.state,
+                    LspServerState::Starting | LspServerState::Initializing | LspServerState::Ready
+                );
+                if reevaluate && running {
+                    self.commands.push(LspCommand::CheckEnvironment {
+                        server: server.id,
+                        generation: server.generation,
+                    });
+                }
                 continue;
             }
             server.restarts.clear();
+            server.last_failure = None;
             server.fails_after_exit = false;
             if server.state == LspServerState::Failed {
                 server.state = LspServerState::Stopped;
@@ -436,6 +528,7 @@ impl LspManager {
             .values_mut()
             .find(|server| server.key == *key)?;
         server.restarts.clear();
+        server.last_failure = None;
         server.fails_after_exit = false;
         match server.state {
             LspServerState::Failed | LspServerState::Stopped => {
@@ -467,6 +560,13 @@ impl LspManager {
         let next_generation = &mut self.next_generation;
         let commands = &mut self.commands;
         match event {
+            LspEvent::Launching { launch, .. } => {
+                server.launch = Some(launch);
+                None
+            }
+            LspEvent::EnvironmentChanged { .. } => {
+                server.environment_changed(next_generation, commands)
+            }
             LspEvent::Started { .. } => {
                 if server.state == LspServerState::Starting {
                     let params = initialize_params(&server.key.root);
@@ -514,6 +614,8 @@ impl Server {
         self.awaiting = None;
         self.pending.clear();
         self.failure = None;
+        self.launch = None;
+        self.published_diagnostics = false;
         commands.push(LspCommand::StartServer {
             server: self.id,
             generation: self.generation,
@@ -595,6 +697,39 @@ impl Server {
         }
     }
 
+    /// 起動した環境が古くなったプロセスを、新しい環境で起動し直す。環境の確認を終える前に
+    /// 起動か初期化に失敗した場合も、再試行する。
+    fn environment_changed(
+        &mut self,
+        next_generation: &mut u64,
+        commands: &mut Vec<LspCommand>,
+    ) -> Option<LspNotice> {
+        // 初期化に失敗したサーバーは、終了を待つ間も失敗として扱う。
+        let failed = self.state == LspServerState::Failed || self.fails_after_exit;
+        match self.state {
+            LspServerState::Stopped => return None,
+            // 停止の途中のサーバーは、起動し直すときに新しい環境を評価する。
+            LspServerState::Stopping if !failed => return None,
+            _ => {}
+        }
+        self.restarts.clear();
+        self.last_failure = None;
+        self.fails_after_exit = false;
+        if self.state == LspServerState::Failed {
+            self.state = LspServerState::Stopped;
+            if !self.referenced {
+                return None;
+            }
+            self.start(next_generation, commands);
+        } else {
+            self.stop(commands);
+        }
+        Some(LspNotice::Status(format!(
+            "LSP: restarting {} in the new environment",
+            self.spec.program
+        )))
+    }
+
     fn crashed(
         &mut self,
         code: Option<i32>,
@@ -604,12 +739,16 @@ impl Server {
     ) -> Option<LspNotice> {
         self.restarts
             .retain(|&restart| at.saturating_duration_since(restart) < RESTART_WINDOW);
+        let status = code.map_or_else(|| "a signal".to_string(), |code| format!("code {code}"));
         if self.restarts.len() < RESTART_LIMIT {
             self.restarts.push(at);
+            self.last_failure = Some(format!(
+                "{} exited with {status} and was restarted",
+                self.spec.program
+            ));
             self.start(next_generation, commands);
             return None;
         }
-        let status = code.map_or_else(|| "a signal".to_string(), |code| format!("code {code}"));
         let reason = format!(
             "{} exited repeatedly, last with {status}",
             self.spec.program
@@ -643,6 +782,7 @@ impl Server {
     fn record_failure(&mut self, reason: &str) -> LspNotice {
         let message = format!("LSP: {reason} (:lsp-restart to retry)");
         self.failure = Some(message.clone());
+        self.last_failure = Some(reason.to_string());
         LspNotice::Status(message)
     }
 
@@ -711,11 +851,14 @@ impl Server {
                         LspNotice::Status(format!("{}: {text}", self.spec.program))
                     })
                 }
-                "textDocument/publishDiagnostics" => params.map(|params| LspNotice::Diagnostics {
-                    server: self.id,
-                    generation: self.generation,
-                    params,
-                }),
+                "textDocument/publishDiagnostics" => {
+                    self.published_diagnostics = true;
+                    params.map(|params| LspNotice::Diagnostics {
+                        server: self.id,
+                        generation: self.generation,
+                        params,
+                    })
+                }
                 _ => None,
             },
         }

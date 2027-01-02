@@ -1,6 +1,6 @@
 //! `:fmt` の要求と、整形結果の反映（ADR-0014、ADR-0009）。
 
-use super::{ActiveSave, Workspace, format_diff};
+use super::{ActiveSave, Workspace, absolute, format_diff};
 use crate::buffer::TextSnapshot;
 use crate::editor::{clamp_normal_cursor, with_line_breaks};
 use crate::effect::{RequestId, WorkspaceEffect};
@@ -32,6 +32,7 @@ impl Workspace {
             ));
             return;
         };
+        let path = absolute(&file.path);
         let request = self.alloc_request_id();
         let entry = self.entry_mut(document);
         entry.format = Some(request);
@@ -43,6 +44,7 @@ impl Workspace {
             revision,
             snapshot,
             formatter,
+            path,
             for_save: false,
         });
     }

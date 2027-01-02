@@ -711,3 +711,16 @@ fn history_persistence_can_be_disabled() {
         ]
     );
 }
+
+#[test]
+fn direnv_is_off_until_the_env_table_turns_it_on() {
+    assert!(!valid("").env.direnv);
+    assert!(valid("[env]\ndirenv = true\n").env.direnv);
+
+    let (config, warnings) = loaded("[env]\ndirenv = \"yes\"\nshell = \"zsh\"\n");
+    assert!(!config.env.direnv);
+    assert_eq!(
+        warnings,
+        ["env.direnv must be true or false", "unknown key env.shell",]
+    );
+}

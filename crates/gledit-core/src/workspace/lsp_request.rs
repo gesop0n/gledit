@@ -12,6 +12,7 @@ pub(super) use scope::Origin;
 use scope::RequestScope;
 
 use super::Workspace;
+use crate::DocumentId;
 use crate::effect::{LspRequestSlot, RequestId};
 use crate::lsp::{LspRequestKind, LspServerId, ServerGeneration};
 
@@ -21,6 +22,8 @@ pub(super) struct PendingLspRequest {
     request: RequestId,
     server: LspServerId,
     generation: ServerGeneration,
+    /// 要求した時点のアクティブな文書。この文書を担当するサーバーが変わると、応答を使わない。
+    document: DocumentId,
     kind: LspRequestKind,
     scope: RequestScope,
 }

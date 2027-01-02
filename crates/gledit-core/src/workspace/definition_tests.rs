@@ -12,8 +12,8 @@ use super::picker_tests::{labels, selected_label, write};
 use super::{LocationPickerKind, Overlay, Workspace};
 use crate::lsp::LspRequestKind;
 use crate::{
-    JsonRpcError, JsonRpcId, JsonRpcMessage, KeyCode, KeyEvent, LspCommand, LspEvent, TaskSlot,
-    VimMode, WorkspaceEffect, WorkspaceEvent, file_uri,
+    JsonRpcError, JsonRpcId, JsonRpcMessage, KeyCode, KeyEvent, LspCommand, LspEvent, ProjectCache,
+    TaskSlot, VimMode, WorkspaceEffect, WorkspaceEvent, file_uri,
 };
 
 /// 3行目の `helper` の呼び出しから、5行目の定義へ移る。どちらの行も、UTF-16の列とバイト位置が
@@ -39,12 +39,23 @@ pub(super) struct Session {
     /// 待ち時間が過ぎていない [`WorkspaceEffect::ScheduleWorkspaceSymbolSearch`]。
     pub(super) symbol_searches: Vec<WorkspaceEffect>,
     /// `true` の間は、LSPプロジェクトルートの解決を終えない。
-    hold_root: bool,
+    pub(super) hold_root: bool,
+    /// LSPプロジェクトルートの解決結果。`None` は [`Session::root`]。
+    pub(super) lsp_root: Option<PathBuf>,
+    /// このディレクトリの下の文書は、[`Session::lsp_root`] の代わりに、組の2つ目をルートにする。
+    pub(super) lsp_root_overrides: Vec<(PathBuf, PathBuf)>,
+    /// 受け取った [`WorkspaceEffect::InvalidateProjectCache`]。
+    pub(super) invalidations: Vec<ProjectCache>,
 }
 
 impl Session {
     /// `files` を作り、最初のファイルを開く。サーバーは起動を指示されたままになる。
     pub(super) fn open(files: &[(&str, &str)]) -> Self {
+        Self::open_under(files, None)
+    }
+
+    /// [`Self::open`] と同じだが、LSPプロジェクトルートを `root` の下の `lsp_root` にする。
+    pub(super) fn open_under(files: &[(&str, &str)], lsp_root: Option<&str>) -> Self {
         let dir = TempDir::new();
         let root = dir.0.canonicalize().expect("canonical root");
         for (name, content) in files {
@@ -53,6 +64,9 @@ impl Session {
         let mut session = Self {
             ws: Workspace::new_in_directory(&root),
             dir,
+            lsp_root: lsp_root.map(|path| root.join(path)),
+            lsp_root_overrides: Vec::new(),
+            invalidations: Vec::new(),
             root,
             server: None,
             sent: Vec::new(),
@@ -99,13 +113,24 @@ impl Session {
                         self.sent.push(command);
                     }
                     WorkspaceEffect::ResolveLspRoot {
-                        request, document, ..
+                        request,
+                        document,
+                        path,
+                        ..
                     } => {
                         if !self.hold_root {
+                            let root = self
+                                .lsp_root_overrides
+                                .iter()
+                                .find(|(directory, _)| path.starts_with(directory))
+                                .map(|(_, root)| root)
+                                .or(self.lsp_root.as_ref())
+                                .unwrap_or(&self.root)
+                                .clone();
                             self.ws.handle_event(WorkspaceEvent::LspRootResolved {
                                 request,
                                 document,
-                                root: self.root.clone(),
+                                root,
                             });
                         }
                     }
@@ -114,6 +139,9 @@ impl Session {
                     }
                     effect @ WorkspaceEffect::ScheduleWorkspaceSymbolSearch { .. } => {
                         self.symbol_searches.push(effect);
+                    }
+                    WorkspaceEffect::InvalidateProjectCache(cache) => {
+                        self.invalidations.push(cache);
                     }
                     // 変更は、要求の直前に送ることを確かめるため、待ち時間を過ぎさせない。
                     WorkspaceEffect::ScheduleLspSync { .. } => {}

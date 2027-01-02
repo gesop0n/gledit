@@ -17,6 +17,8 @@ pub enum PopupKind {
     Hover,
     /// `<Space>hp` で表示する、カーソル行のハンクの変更前の内容（ADR-0037）。
     GitHunk,
+    /// `:lsp-info` で表示する、言語サーバーの状態（ADR-0061）。
+    LspInfo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,7 +93,7 @@ impl Workspace {
             !self.is_idle()
                 || self.origin() != state.origin
                 || state.server.is_some_and(|(server, generation)| {
-                    self.lsp.manager.sync_options(server, generation).is_none()
+                    !self.is_serving(state.origin.document(), server, generation)
                 })
         });
         if stale {
@@ -112,6 +114,20 @@ impl Workspace {
     pub(super) fn dismiss_hunk_preview(&mut self) {
         self.popup
             .take_if(|state| state.popup.kind == PopupKind::GitHunk);
+    }
+
+    /// `server` は、表示する状態の元になった、準備を終えたサーバー。停止か再起動をすると閉じる。
+    pub(super) fn show_lsp_info_popup(
+        &mut self,
+        rows: PopupRows,
+        server: Option<(LspServerId, ServerGeneration)>,
+    ) {
+        let origin = self.origin();
+        self.popup = Some(PopupState {
+            popup: ReadOnlyPopup::new(PopupKind::LspInfo, origin.head, rows),
+            origin,
+            server,
+        });
     }
 
     pub(super) fn show_hover(

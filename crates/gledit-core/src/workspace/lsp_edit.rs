@@ -30,6 +30,7 @@ const SERVER_COMMAND_NOT_SUPPORTED: &str =
     "LSP: code actions that run a server command are not supported";
 const NO_EDIT_IN_CODE_ACTION: &str = "LSP: code action has no edit";
 const SERVER_RESTARTED: &str = "LSP: the language server restarted";
+const SERVER_CHANGED: &str = "LSP: the language server of this file changed";
 
 #[derive(Debug, Default)]
 pub(super) struct LspEditState {
@@ -183,7 +184,7 @@ impl Workspace {
         let stale = !self.shows(input.origin)
             || self.pane_focus != PaneFocus::Editor
             || self.active_entry().is_saving()
-            || !self.is_running(input.server, input.generation);
+            || !self.is_serving(input.origin.document(), input.server, input.generation);
         if stale {
             self.close_rename_input();
         }
@@ -198,11 +199,6 @@ impl Workspace {
     fn is_entering_symbol_name(&self) -> bool {
         self.vim.mode() == VimMode::Command
             && self.vim.command_line_kind() == CommandLineKind::RenameSymbol
-    }
-
-    /// `server` の `generation` のプロセスが、停止も再起動もしていないか。
-    fn is_running(&self, server: LspServerId, generation: ServerGeneration) -> bool {
-        self.lsp.manager.sync_options(server, generation).is_some()
     }
 
     /// 新しい名前の確定。空か、変更前と同じ名前の場合は何もしない。
@@ -416,7 +412,8 @@ impl Workspace {
         };
         // 記録を待つ間に、ほかの操作を始めていれば開かない。
         let current = self.lsp_edit.basis.as_ref().is_some_and(|basis| {
-            self.shows(basis.origin) && self.is_running(basis.server, basis.generation)
+            self.shows(basis.origin)
+                && self.is_serving(basis.origin.document(), basis.server, basis.generation)
         });
         if current && self.is_idle() && !self.active_entry().is_saving() {
             self.open_code_actions(listed.actions, snapshots);
@@ -445,13 +442,22 @@ impl Workspace {
         let Some(basis) = &self.lsp_edit.basis else {
             return;
         };
-        if !self.is_running(basis.server, basis.generation) {
+        if !self.is_serving(basis.origin.document(), basis.server, basis.generation) {
+            // プロセスが残っていれば、再起動ではなくルートの変更で担当が変わっている。
+            let message = match self
+                .lsp
+                .manager
+                .sync_options(basis.server, basis.generation)
+            {
+                Some(_) => SERVER_CHANGED,
+                None => SERVER_RESTARTED,
+            };
             self.lsp_edit.listing = None;
             if listed {
                 self.close_picker();
                 // サーバーの失敗を知らせるメッセージがあれば残す。
                 self.status_message
-                    .get_or_insert_with(|| SERVER_RESTARTED.to_string());
+                    .get_or_insert_with(|| message.to_string());
             }
         } else if !listed
             && (!self.shows(basis.origin)
@@ -552,8 +558,18 @@ impl Workspace {
         let Some(basis) = self.lsp_edit.basis.take() else {
             return;
         };
-        // 応答や選択を待つ間に、要求元がディスクと食い違うことがある。
         let document = self.view().document_id();
+        // 別のルートのサーバーが返した置き換えは、許可する範囲が今の文書と異なる。
+        if !self.is_serving(document, basis.server, basis.generation)
+            || self.is_resolving_root_again(document)
+        {
+            return self.report_lsp_request(format!(
+                "{} canceled, nothing changed: {}",
+                basis.title,
+                MultiFileEditError::ServerChanged(PathBuf::new()).reason()
+            ));
+        }
+        // 応答や選択を待つ間に、要求元がディスクと食い違うことがある。
         if let Some(reason) = self.unsynced_origin(basis.server, basis.generation, document) {
             return self.report_lsp_request(format!(
                 "{} canceled, nothing changed: {reason}",

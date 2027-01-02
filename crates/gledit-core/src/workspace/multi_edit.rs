@@ -444,6 +444,12 @@ impl Workspace {
             return Err(MultiFileEditError::FileOperationInProgress);
         }
         self.check_requester()?;
+        // ルートが変わり得る間は、置き換えを許可する範囲が定まらない。
+        if let Some(requester) = &self.multi_edit.requester
+            && self.is_resolving_root_again(requester.document)
+        {
+            return Err(MultiFileEditError::ServerChanged(requester.path.clone()));
+        }
         // 保存中の要求元は、ディスクの内容が定まらない。確認画面は、保存しても閉じない。
         if let Some(requester) = &self.multi_edit.requester
             && self
@@ -536,6 +542,9 @@ impl Workspace {
         }
         if entry.document.revision() != requester.revision {
             return Err(MultiFileEditError::DocumentChanged(path()));
+        }
+        if !self.is_serving(requester.document, requester.server, requester.generation) {
+            return Err(MultiFileEditError::ServerChanged(path()));
         }
         match self.server_copy(requester.server, requester.generation, requester.document) {
             ServerCopy::Unsaved => Err(MultiFileEditError::UnsavedChanges(path())),
@@ -767,6 +776,7 @@ impl Workspace {
         for path in &report.saved {
             self.refresh_tree_for_saved_file(path);
         }
+        self.invalidate_cache_for_changed_files(report.saved.iter().map(PathBuf::as_path));
         // 予約の解放で `:wqa` の終了を判定するため、失敗を先に反映する。
         self.finish_multi_file_edit(report, &root, quit_canceled);
         self.release_multi_file_reservations(reservations, true);

@@ -15,6 +15,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use gledit_core::{EnvironmentSource, ServerLaunch};
+
+/// Nixの選択式パッケージが、同梱した言語サーバーのディレクトリを知らせる変数（ADR-0061）。
+pub(crate) const BUNDLED_PATH_VAR: &str = "GLEDIT_BUNDLED_PATH";
 /// `bundle.rs` が、CLIの `gle` からバンドル内の実体を起動し直すときに設定する変数。
 pub(crate) const CLI_LAUNCH_VAR: &str = "GLEDIT_CLI_LAUNCH";
 /// ログインシェルの環境を待つ時間の上限。
@@ -45,21 +49,46 @@ const FALLBACK_DIRS: [&str; 5] = [
     "~/.nix-profile/bin",
     "/nix/var/nix/profiles/default/bin",
 ];
+/// 評価するたびに値が変わり得る、`direnv` の管理情報。
+const DIRENV_STATE_VARS: [&str; 2] = ["DIRENV_DIFF", "DIRENV_WATCHES"];
+/// Nixの開発環境が、一時ディレクトリを指すように設定する変数。
+const NIX_TEMP_VARS: [&str; 5] = ["NIX_BUILD_TOP", "TEMP", "TEMPDIR", "TMP", "TMPDIR"];
+/// `PATH` がない場合に、`execvp` がプログラムを探すディレクトリ。
+const DEFAULT_SEARCH_PATH: &str = "/usr/bin:/bin";
 /// 環境の取得に使ったシェル自体の状態を表すため、取り込まない変数。
 const SHELL_STATE_VARS: [&str; 4] = ["_", "OLDPWD", "PWD", "SHLVL"];
 
 pub(crate) type Vars = BTreeMap<OsString, OsString>;
 
-/// 外部コマンドに渡す環境。親プロセスの環境に上書きする変数だけを持つ。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// 外部コマンドに渡す環境。親プロセスの環境に上書きか削除をする変数を持つ。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CommandEnv {
-    overrides: Arc<Vars>,
+    /// 値が `None` の変数は削除する。
+    overrides: Arc<BTreeMap<OsString, Option<OsString>>>,
+    source: EnvironmentSource,
+    /// `direnv` の評価に失敗した理由。
+    failure: Option<Arc<str>>,
+    /// 同梱された言語サーバーのディレクトリ。
+    bundled: Arc<[PathBuf]>,
+}
+
+impl Default for CommandEnv {
+    fn default() -> Self {
+        Self::new(Vars::new())
+    }
 }
 
 impl CommandEnv {
     pub(crate) fn new(overrides: Vars) -> Self {
+        let overrides = overrides
+            .into_iter()
+            .map(|(name, value)| (name, Some(value)))
+            .collect();
         Self {
             overrides: Arc::new(overrides),
+            source: EnvironmentSource::Cli,
+            failure: None,
+            bundled: Arc::default(),
         }
     }
 
@@ -68,12 +97,107 @@ impl CommandEnv {
         Self::default()
     }
 
+    /// `parent` の環境をそのまま使う。
+    fn from_parent(parent: &Vars) -> Self {
+        Self {
+            bundled: bundled_dirs(parent).into(),
+            ..Self::inherit()
+        }
+    }
+
+    pub(crate) fn source(&self) -> EnvironmentSource {
+        self.source
+    }
+
+    /// `direnv export json` の差分を重ねた環境（ADR-0063）。値が `None` の変数は削除する。
+    pub(crate) fn with_direnv(
+        &self,
+        changes: impl IntoIterator<Item = (OsString, Option<OsString>)>,
+    ) -> Self {
+        let mut overrides = (*self.overrides).clone();
+        overrides.extend(changes);
+        if !self.bundled.is_empty()
+            && let Some(path) = overrides.get_mut(OsStr::new("PATH"))
+        {
+            // `PATH` を削除する差分でも、同梱の言語サーバーは起動できるようにする。
+            let dirs = path.as_deref().unwrap_or(OsStr::new(DEFAULT_SEARCH_PATH));
+            if let Some(ordered) = bundled_last(std::env::split_paths(dirs), &self.bundled) {
+                *path = Some(ordered);
+            }
+        }
+        Self {
+            overrides: Arc::new(overrides),
+            source: EnvironmentSource::Direnv,
+            failure: None,
+            bundled: self.bundled.clone(),
+        }
+    }
+
+    /// この環境で起動するために、`launched` で起動したプロセスを起動し直す必要があるか。
+    pub(crate) fn differs_from(&self, launched: &Self) -> bool {
+        let stable = |env: &Self| -> Vec<(OsString, Option<OsString>)> {
+            env.overrides
+                .iter()
+                .filter(|(name, value)| !changes_on_every_evaluation(name, value.as_deref()))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect()
+        };
+        self.source != launched.source
+            || self.failure != launched.failure
+            || stable(self) != stable(launched)
+    }
+
+    /// `direnv` を評価できなかったため、この環境をそのまま使う。
+    pub(crate) fn with_direnv_failure(&self, reason: &str) -> Self {
+        Self {
+            source: EnvironmentSource::DirenvFallback,
+            failure: Some(reason.into()),
+            ..self.clone()
+        }
+    }
+
     /// `command` に環境を設定する。`PATH` を設定した場合は、起動するプログラムもその `PATH`
     /// から探される。
     pub(crate) fn apply(&self, command: &mut Command) {
         command
             .env_remove(CLI_LAUNCH_VAR)
-            .envs(self.overrides.iter());
+            .env_remove(BUNDLED_PATH_VAR);
+        for (name, value) in self.overrides.iter() {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+    }
+
+    /// `root` で `program` を起動する内容。
+    pub(crate) fn server_launch(&self, program: &str, root: &Path) -> ServerLaunch {
+        let executable = self.find_executable(program, root);
+        let bundled = executable
+            .as_deref()
+            .and_then(Path::parent)
+            .is_some_and(|dir| self.bundled.iter().any(|bundled| bundled == dir));
+        ServerLaunch {
+            executable,
+            bundled,
+            environment: self.source,
+            environment_error: self.failure.as_deref().map(str::to_string),
+        }
+    }
+
+    /// `root` で `program` を起動したときに実行されるファイル。
+    fn find_executable(&self, program: &str, root: &Path) -> Option<PathBuf> {
+        if program.contains('/') {
+            return Some(root.join(program)).filter(|path| is_executable(path));
+        }
+        let path = match self.overrides.get(OsStr::new("PATH")) {
+            Some(value) => Some(value.clone().unwrap_or_else(|| DEFAULT_SEARCH_PATH.into())),
+            None => std::env::var_os("PATH"),
+        }?;
+        std::env::split_paths(&path)
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| root.join(dir).join(program))
+            .find(|candidate| is_executable(candidate))
     }
 }
 
@@ -127,7 +251,7 @@ fn lock(process: &Mutex<ShellProcess>) -> MutexGuard<'_, ShellProcess> {
 pub(crate) fn prepare() -> CommandEnvSource {
     let parent: Vars = std::env::vars_os().collect();
     if !cfg!(target_os = "macos") || launched_from_cli(&parent) {
-        return CommandEnvSource::Ready(CommandEnv::inherit());
+        return CommandEnvSource::Ready(CommandEnv::from_parent(&parent));
     }
     resolve_in_background(parent, SHELL_TIMEOUT)
 }
@@ -154,8 +278,45 @@ fn launched_from_cli(parent: &Vars) -> bool {
         || SHELL_LAUNCH_VARS.iter().any(|name| has(name)) && !has_minimal_path(parent)
 }
 
+/// 同梱された言語サーバーのディレクトリは、起動の経路に関係なく追加されるため、除いて調べる。
 fn has_minimal_path(parent: &Vars) -> bool {
-    path_dirs(parent).all(|dir| MINIMAL_PATH.iter().any(|minimal| dir == Path::new(minimal)))
+    let bundled = bundled_dirs(parent);
+    path_dirs(parent)
+        .filter(|dir| !bundled.contains(dir))
+        .all(|dir| MINIMAL_PATH.iter().any(|minimal| dir == Path::new(minimal)))
+}
+
+fn bundled_dirs(vars: &Vars) -> Vec<PathBuf> {
+    vars.get(OsStr::new(BUNDLED_PATH_VAR))
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect()
+}
+
+/// 利用者の環境を優先するため、同梱された言語サーバーのディレクトリを末尾に並べる（ADR-0061）。
+fn bundled_last(dirs: impl Iterator<Item = PathBuf>, bundled: &[PathBuf]) -> Option<OsString> {
+    join_unique(
+        dirs.filter(|dir| !bundled.contains(dir))
+            .chain(bundled.iter().cloned()),
+    )
+}
+
+/// 環境が変わっていなくても、評価するたびに値が変わる変数か。利用者が `.envrc` で指定した
+/// 一時ディレクトリの変更や削除は、環境の変化として扱う。
+fn changes_on_every_evaluation(name: &OsStr, value: Option<&OsStr>) -> bool {
+    if DIRENV_STATE_VARS.iter().any(|state| name == *state) {
+        return true;
+    }
+    // `nix print-dev-env` と `nix-shell` は、評価のたびに `nix-shell.XXXXXX` などの名前の
+    // ディレクトリを作る。
+    NIX_TEMP_VARS.iter().any(|temp| name == *temp)
+        && value.is_some_and(|value| {
+            Path::new(value).components().any(|component| {
+                let component = component.as_os_str().as_encoded_bytes();
+                component.starts_with(b"nix-shell.") || component.starts_with(b"nix-shell-")
+            })
+        })
 }
 
 /// `vars` の `PATH` のディレクトリ。空の要素はカレントディレクトリを指すため、除く。
@@ -315,8 +476,17 @@ fn kill(process: &Mutex<ShellProcess>) {
 
 /// 専用のプロセスグループで起動した `child` を、同じグループのプロセスごと強制終了して回収する。
 pub(crate) fn kill_group(mut child: Child) {
+    signal_group(&child);
+    // 上の実行に失敗しても、子プロセスは終了させる。
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// `child` のプロセスグループの全プロセスを強制終了する。`child` は回収しない。
+pub(crate) fn signal_group(child: &Child) {
     // 標準ライブラリにはプロセスグループへシグナルを送る手段がないため、`sh` の `kill` を使う。
-    // 回収する前の子プロセスのPIDは再利用されないため、別のグループには届かない。
+    // 回収する前の子プロセスのPIDと、プロセスが残るグループのIDは再利用されないため、別の
+    // グループには届かない。
     let _ = Command::new("/bin/sh")
         .args(["-c", "kill -9 \"-$1\"", "sh"])
         .arg(child.id().to_string())
@@ -324,9 +494,6 @@ pub(crate) fn kill_group(mut child: Child) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
-    // 上の実行に失敗しても、子プロセスは終了させる。
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 /// 環境の出力がそろった時点で `sender` へ送る。そろわずに終わる場合は `None` を送る。
@@ -393,7 +560,10 @@ fn os_string(bytes: &[u8]) -> OsString {
 /// ログインシェルの `PATH` を親の `PATH` より前に並べる。ほかの変数は、起動した時点の値を
 /// 上書きしないように、親にないものだけを取り込む。
 fn merge(parent: &Vars, shell: Vars) -> CommandEnv {
-    let path = join_unique(path_dirs(&shell).chain(path_dirs(parent)));
+    let path = bundled_last(
+        path_dirs(&shell).chain(path_dirs(parent)),
+        &bundled_dirs(parent),
+    );
     let mut overrides: Vars = shell
         .into_iter()
         .filter(|(name, _)| {
@@ -405,7 +575,11 @@ fn merge(parent: &Vars, shell: Vars) -> CommandEnv {
     if let Some(path) = path {
         overrides.insert("PATH".into(), path);
     }
-    CommandEnv::new(overrides)
+    CommandEnv {
+        source: EnvironmentSource::LoginShell,
+        bundled: bundled_dirs(parent).into(),
+        ..CommandEnv::new(overrides)
+    }
 }
 
 /// 親の `PATH` の後に、存在する標準のディレクトリを補う。
@@ -418,12 +592,17 @@ fn fallback(parent: &Vars) -> CommandEnv {
             None => Some(PathBuf::from(dir)),
         })
         .filter(|dir| dir.is_dir());
-    let path = join_unique(path_dirs(parent).chain(standard));
-    CommandEnv::new(
-        path.into_iter()
-            .map(|path| (OsString::from("PATH"), path))
-            .collect(),
-    )
+    let bundled = bundled_dirs(parent);
+    let path = bundled_last(path_dirs(parent).chain(standard), &bundled);
+    let overrides = path
+        .into_iter()
+        .map(|path| (OsString::from("PATH"), path))
+        .collect();
+    CommandEnv {
+        source: EnvironmentSource::LoginShellFallback,
+        bundled: bundled.into(),
+        ..CommandEnv::new(overrides)
+    }
 }
 
 /// 重複を除いて `PATH` の形式にする。ディレクトリがないか、区切り文字を含むものがあれば `None`。

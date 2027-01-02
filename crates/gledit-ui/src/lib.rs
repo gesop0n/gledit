@@ -25,6 +25,7 @@ mod open_request;
 mod pane_layout;
 mod picker;
 mod popup;
+mod project_env;
 mod replace_preview;
 mod scroll_thumb;
 mod status_bar;
@@ -34,6 +35,7 @@ mod tree_view;
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gledit_core::{
@@ -65,6 +67,7 @@ use crate::layout::{
 };
 use crate::open_request::OpenRequest;
 use crate::pane_layout::{below_header, pane_frames};
+use crate::project_env::ProjectResolver;
 use crate::tab_bar::BadgeWidths;
 use crate::theme::Theme;
 use crate::theme::tokens::{TITLEBAR_HEIGHT_PX, TRAFFIC_LIGHT_X_PX, TRAFFIC_LIGHT_Y_PX};
@@ -110,6 +113,8 @@ struct GleditAppView {
     /// 言語サーバーを起動しない場合は `None`。
     lsp: Option<LspConnection>,
     external: ExternalCommands,
+    /// `direnv` の環境とCargoのワークスペースの解決。
+    project: Arc<ProjectResolver>,
     /// 表示中の選択ダイアログと、選んだ対象の確認。
     open_dialog: Option<Task<()>>,
     /// 終了を要求し、言語サーバーの停止か履歴の保存を待っている。
@@ -170,6 +175,7 @@ impl GleditAppView {
         // 停止を待たずに終了する場合は、残っているプロセスを強制終了する。
         let quit_sub = cx.on_app_quit(|this, cx| {
             this.external.abandon();
+            this.project.kill_all();
             this.formatters.clear();
             if let Some(lsp) = &mut this.lsp {
                 lsp.host.kill_all();
@@ -193,6 +199,7 @@ impl GleditAppView {
             formatters: HashMap::new(),
             lsp,
             external,
+            project: Arc::default(),
             open_dialog: None,
             closing: false,
             history_saving: HistorySaving::default(),
@@ -206,6 +213,7 @@ impl GleditAppView {
         view.apply_appearance(window);
         // 起動前の内容を、起動後の削除より後のコピーとして扱わないように、ここで一度読む。
         view.sync_clipboard(cx);
+        view.report_command_environment();
         view.workspace.load_startup_git_status();
         view.workspace.load_history();
         // 起動引数で指定したファイルを読み込む。
@@ -300,6 +308,8 @@ impl GleditAppView {
             }
         }
         self.external.abandon();
+        // `direnv` の評価を待っているサーバーも、すぐに停止できるようにする。
+        self.project.kill_all();
         self.formatters.clear();
         self.workspace.save_history();
         self.dispatch_effects(window, cx);

@@ -111,7 +111,7 @@ impl DisplayLine {
 }
 
 /// 読み取り専用ポップアップの最大幅（表示列数。ADR-0032）。
-const POPUP_COLUMNS: usize = 72;
+pub(crate) const POPUP_COLUMNS: usize = 72;
 /// 読み取り専用ポップアップの最大行数。省略した行数の案内も含む（ADR-0032）。
 pub(crate) const POPUP_LINES: usize = 16;
 

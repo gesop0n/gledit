@@ -159,6 +159,7 @@ pub(super) fn summary(commands: &[LspCommand]) -> Vec<String> {
         .map(|command| match command {
             LspCommand::StartServer { program, .. } => format!("start {program}"),
             LspCommand::StopServer { .. } => "stop".to_string(),
+            LspCommand::CheckEnvironment { .. } => "check environment".to_string(),
             LspCommand::SendMessage { message, .. } => match message {
                 JsonRpcMessage::Request { method, .. }
                 | JsonRpcMessage::Notification { method, .. } => method.clone(),

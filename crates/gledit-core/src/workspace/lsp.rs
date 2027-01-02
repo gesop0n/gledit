@@ -6,6 +6,7 @@
 //! 同じになるように末尾の改行を含める。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -14,13 +15,13 @@ use super::diagnostics::SelectedDiagnostic;
 use super::files::ActiveSave;
 use super::{DocumentEntry, Workspace};
 use crate::config::LspSpec;
-use crate::effect::{RequestId, WorkspaceEffect};
+use crate::effect::{ProjectCache, RequestId, WorkspaceEffect};
 use crate::file_io::FileFormat;
 use crate::language::{LanguageId, language_key_for_path};
 use crate::lsp::{
-    Availability, LspCommand, LspEvent, LspManager, LspNotice, LspServerId, LspServerKey,
-    LspServerState, ReadyServer, ServerCapabilities, ServerGeneration, SyncKind, file_uri,
-    language_id,
+    Availability, EnvironmentSource, LspCommand, LspEvent, LspManager, LspNotice, LspServerId,
+    LspServerKey, LspServerState, ReadyServer, ServerCapabilities, ServerGeneration, SyncKind,
+    file_uri, language_id,
 };
 use crate::{ByteOffset, DocumentId, DocumentRevision, TextSnapshot};
 
@@ -35,6 +36,8 @@ pub(super) struct LspState {
     pub(super) diagnostics_revision: u64,
     /// `]d` / `[d` で選んだ診断（ADR-0025）。
     pub(super) selected_diagnostic: Option<SelectedDiagnostic>,
+    /// 呼び出し側が知らせた、外部コマンドの基本の環境の取得元。
+    environment: Option<EnvironmentSource>,
     /// アプリの終了で停止した後は、起動し直さない。
     shutting_down: bool,
 }
@@ -45,6 +48,8 @@ struct LspDocument {
     path: PathBuf,
     language: &'static str,
     root: Root,
+    /// キャッシュを破棄してルートを解決し直している要求。結果が届くまでは、今のルートを使う。
+    re_resolving: Option<RequestId>,
     /// 準備を終えたサーバーと同期している間だけ値を持つ。
     opened: Option<OpenedDocument>,
 }
@@ -103,6 +108,13 @@ impl LspDocument {
     }
 }
 
+/// `:lsp-info` に表示する、アクティブな文書の登録内容。
+pub(super) struct Registration<'a> {
+    /// 解決を待っている間は `None`。
+    pub(super) root: Option<&'a Path>,
+    pub(super) server: Option<LspServerKey>,
+}
+
 impl Workspace {
     /// `document` が使う言語サーバーの状態。サーバーを使わない文書と、ルートの解決を待っている
     /// 文書は `None`。
@@ -121,6 +133,79 @@ impl Workspace {
         self.lsp
             .manager
             .capabilities(&self.lsp.documents.get(&document)?.key()?)
+    }
+
+    /// 言語サーバーを使う文書の登録。言語サーバーを使わない文書は `None`。
+    pub(super) fn lsp_registration(&self, document: DocumentId) -> Option<Registration<'_>> {
+        let registered = self.lsp.documents.get(&document)?;
+        let root = match &registered.root {
+            Root::Resolving(_) => None,
+            Root::Resolved(root) => Some(root.as_path()),
+        };
+        Some(Registration {
+            root,
+            server: registered.key(),
+        })
+    }
+
+    pub(super) fn command_environment(&self) -> Option<EnvironmentSource> {
+        self.lsp.environment
+    }
+
+    pub(super) fn on_command_environment_ready(&mut self, source: EnvironmentSource) {
+        self.lsp.environment = Some(source);
+    }
+
+    /// 呼び出し側のキャッシュを破棄させてから、Rustの文書のルートを解決し直す（ADR-0062）。
+    pub(super) fn invalidate_project_cache(&mut self, cache: ProjectCache) {
+        self.effects
+            .push(WorkspaceEffect::InvalidateProjectCache(cache));
+        self.resolve_rust_roots_again();
+    }
+
+    /// `Cargo.toml` の内容が変わると、クレートが属するワークスペースが変わり得る。リンク経由で
+    /// 書き換えるファイルは、指定した表記とリンクを解決したパスの両方を渡す。
+    pub(super) fn invalidate_cache_for_changed_files<'a>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'a Path>,
+    ) {
+        if paths
+            .into_iter()
+            .any(|path| path.file_name() == Some(OsStr::new("Cargo.toml")))
+        {
+            self.invalidate_project_cache(ProjectCache::WorkspaceRoots);
+        }
+    }
+
+    fn resolve_rust_roots_again(&mut self) {
+        let mut documents: Vec<DocumentId> = self
+            .lsp
+            .documents
+            .iter()
+            .filter(|(_, registered)| registered.language == "rust")
+            .map(|(&document, _)| document)
+            .collect();
+        documents.sort_by_key(|document| document.0);
+        for document in documents {
+            let request = self.alloc_request_id();
+            let workspace_root = self.workspace_root();
+            let Some(registered) = self.lsp.documents.get_mut(&document) else {
+                continue;
+            };
+            match &mut registered.root {
+                Root::Resolving(current) => *current = request,
+                Root::Resolved(_) => registered.re_resolving = Some(request),
+            }
+            let path = registered.path.clone();
+            let language = LanguageId::new(registered.language);
+            self.effects.push(WorkspaceEffect::ResolveLspRoot {
+                request,
+                document,
+                language,
+                path,
+                workspace_root,
+            });
+        }
     }
 
     /// アプリを終了する前に呼び、すべての言語サーバーへ終了を指示する。以後は起動し直さない。
@@ -221,6 +306,7 @@ impl Workspace {
                     path: path.clone(),
                     language,
                     root: Root::Resolving(request),
+                    re_resolving: None,
                     opened: None,
                 },
             );
@@ -309,13 +395,27 @@ impl Workspace {
         let Some(registered) = self.lsp.documents.remove(&document) else {
             return;
         };
+        self.close_in_server(document, registered.opened);
+    }
+
+    /// ルートが変わった文書を今のサーバーで閉じる。次の同期で、新しいルートのサーバーに開く。
+    fn move_language_document(&mut self, document: DocumentId, root: PathBuf) {
+        let Some(registered) = self.lsp.documents.get_mut(&document) else {
+            return;
+        };
+        registered.root = Root::Resolved(root);
+        let opened = registered.opened.take();
+        self.close_in_server(document, opened);
+    }
+
+    fn close_in_server(&mut self, document: DocumentId, opened: Option<OpenedDocument>) {
         if let Some(entry) = self.documents.get_mut(&document) {
             entry.document.stop_change_tracking();
             if entry.document.clear_diagnostics() {
                 self.lsp.diagnostics_revision += 1;
             }
         }
-        let Some(opened) = registered.opened else {
+        let Some(opened) = opened else {
             return;
         };
         let sync = self
@@ -550,10 +650,21 @@ impl Workspace {
         document: DocumentId,
         root: PathBuf,
     ) {
-        if let Some(registered) = self.lsp.documents.get_mut(&document)
-            && matches!(registered.root, Root::Resolving(current) if current == request)
-        {
-            registered.root = Root::Resolved(root);
+        let Some(registered) = self.lsp.documents.get_mut(&document) else {
+            return;
+        };
+        match &registered.root {
+            Root::Resolving(current) if *current == request => {
+                registered.root = Root::Resolved(root);
+            }
+            Root::Resolved(current) if registered.re_resolving == Some(request) => {
+                let changed = *current != root;
+                registered.re_resolving = None;
+                if changed {
+                    self.move_language_document(document, root);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -602,6 +713,26 @@ impl Workspace {
         }
     }
 
+    /// `document` の要求と置き換えを、今も `server` の `generation` が担当しているか。サーバーは
+    /// LSPプロジェクトルートごとに別のため、再起動だけでなくルートの変更でも `false` になる。
+    pub(super) fn is_serving(
+        &self,
+        document: DocumentId,
+        server: LspServerId,
+        generation: ServerGeneration,
+    ) -> bool {
+        self.lsp_request_target(document)
+            .is_ok_and(|(current, _)| (current.id, current.generation) == (server, generation))
+    }
+
+    /// `document` のルートを解決し直している間は、置き換えを許可する範囲が定まらない。
+    pub(super) fn is_resolving_root_again(&self, document: DocumentId) -> bool {
+        self.lsp
+            .documents
+            .get(&document)
+            .is_some_and(|registered| registered.re_resolving.is_some())
+    }
+
     /// `server` の `generation` のプロセスへ `document` の本文を送っていれば、最後に送った
     /// バージョンと、それが現在の本文かどうか。変更を受け取らないサーバーは、編集した後の本文を
     /// 持たない。
@@ -647,6 +778,8 @@ impl Workspace {
     pub(super) fn restart_language_server(&mut self) {
         // 開いた直後の文書も対象にできるように、登録を最新にする。
         self.sync_language_servers();
+        // 起動し直すサーバーは、`direnv` の環境とルートを解決し直して使う。
+        self.invalidate_project_cache(ProjectCache::All);
         let document = self.view().document_id();
         let message = match self.lsp.documents.get(&document) {
             None => NO_LANGUAGE_SERVER.to_string(),

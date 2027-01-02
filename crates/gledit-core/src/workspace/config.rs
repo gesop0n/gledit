@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use super::{Workspace, indent_for};
 use crate::ViewId;
 use crate::config::{Config, ConfigLoadOutcome, parse_config};
-use crate::effect::{ConfigFileResult, RequestId, WorkspaceEffect};
+use crate::effect::{ConfigFileResult, ProjectCache, RequestId, WorkspaceEffect};
+use crate::lsp::EnvironmentUpdate;
 
 /// 反映中の設定と、読み込みの状態。
 #[derive(Debug, Default)]
@@ -98,6 +99,7 @@ impl Workspace {
             "Config reloaded"
         };
         self.apply_config_file(result, "keeping previous settings");
+        self.invalidate_project_cache(ProjectCache::All);
         if !self.showing_save_error {
             let notice = self.settings.notice.clone();
             self.status_message = Some(notice.unwrap_or_else(|| success.to_string()));
@@ -171,13 +173,22 @@ impl Workspace {
             || previous.file_tree != config.file_tree
             || previous.search != config.search;
         let show_ignored_changed = previous.file_tree.show_ignored != config.file_tree.show_ignored;
+        let environment = if previous.env != config.env {
+            EnvironmentUpdate::Toggled
+        } else if config.env.direnv {
+            EnvironmentUpdate::Reevaluate
+        } else {
+            EnvironmentUpdate::Unchanged
+        };
         self.settings.shown_cursors = shown;
         self.settings.config = config;
         self.settings.revision += 1;
         if exclusions_changed {
             self.apply_file_tree_exclusions(show_ignored_changed);
         }
-        self.lsp.manager.reconfigure(&self.settings.config);
+        self.lsp
+            .manager
+            .reconfigure(&self.settings.config, environment);
         if self.diff_tab_width() != diff_tab_width {
             self.clamp_diff_scroll_left();
         }

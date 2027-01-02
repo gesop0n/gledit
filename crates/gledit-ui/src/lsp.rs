@@ -10,11 +10,11 @@ mod tests;
 
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ use gledit_core::{
 };
 
 use crate::command_env::CommandEnv;
+use crate::project_env::ProjectResolver;
 
 /// 停止を指示してから、自分で終了するのを待つ時間。超えたプロセスは強制終了する。
 const STOP_GRACE: Duration = Duration::from_secs(2);
@@ -48,6 +49,7 @@ pub(crate) struct LspHost {
 
 /// 監視のスレッドとの接続。
 struct ServerProcess {
+    root: PathBuf,
     /// 破棄すると、書き終えた後に標準入力を閉じる。
     input: Option<SyncSender<Vec<u8>>>,
     stop: Sender<()>,
@@ -58,6 +60,8 @@ struct ServerProcess {
 #[derive(Default)]
 struct Shared {
     child: Mutex<Option<Child>>,
+    /// 監視のスレッドが決めた、起動するプロセスの環境。
+    env: OnceLock<CommandEnv>,
     /// パイプでやり取りできなくなった。
     disconnected: AtomicBool,
     /// 使う側がなくなったため、起動していれば強制終了する。
@@ -82,6 +86,8 @@ impl Shared {
 /// 監視のスレッドが起動するプロセス。
 struct Launch {
     env: CommandEnv,
+    /// `direnv` の環境を使う場合は、監視のスレッドでルートの環境を評価する。
+    direnv: Option<Arc<ProjectResolver>>,
     server: LspServerId,
     generation: ServerGeneration,
     program: String,
@@ -99,8 +105,14 @@ impl LspHost {
         }
     }
 
-    /// 指示を実行する。`env` は起動するプロセスの環境。
-    pub(crate) fn execute(&mut self, command: LspCommand, env: &CommandEnv) {
+    /// 指示を実行する。`env` は起動するプロセスの環境。`direnv` がある場合は、起動するルートの
+    /// 環境を重ねる。
+    pub(crate) fn execute(
+        &mut self,
+        command: LspCommand,
+        env: &CommandEnv,
+        direnv: Option<&Arc<ProjectResolver>>,
+    ) {
         match command {
             LspCommand::StartServer {
                 server,
@@ -111,6 +123,7 @@ impl LspHost {
             } => {
                 let launch = Launch {
                     env: env.clone(),
+                    direnv: direnv.cloned(),
                     server,
                     generation,
                     program,
@@ -142,6 +155,22 @@ impl LspHost {
                 if let Some(process) = self.servers.get(&(server, generation)) {
                     let _ = process.stop.send(());
                 }
+            }
+            LspCommand::CheckEnvironment { server, generation } => {
+                let (Some(process), Some(resolver)) =
+                    (self.servers.get(&(server, generation)), direnv)
+                else {
+                    return;
+                };
+                let (shared, root) = (process.shared.clone(), process.root.clone());
+                let (resolver, env, sink) = (resolver.clone(), env.clone(), self.sink.clone());
+                // `direnv` の評価と、起動するプロセスの環境が決まるのを待つ。
+                thread::spawn(move || {
+                    let current = resolver.environment(&env, &root, true);
+                    if current.differs_from(shared.env.wait()) {
+                        sink(LspEvent::EnvironmentChanged { server, generation });
+                    }
+                });
             }
         }
     }
@@ -179,8 +208,10 @@ fn start(launch: Launch, grace: Duration, sink: EventSink) -> ServerProcess {
     let (stop, stops) = mpsc::channel();
     let shared = Arc::new(Shared::default());
     let supervised = shared.clone();
+    let root = launch.root.clone();
     thread::spawn(move || supervise(launch, messages, &stops, &supervised, grace, sink));
     ServerProcess {
+        root,
         input: Some(input),
         stop,
         shared,
@@ -198,13 +229,42 @@ fn supervise(
 ) {
     let Launch {
         env,
+        direnv,
         server,
         generation,
         program,
         args,
         root,
     } = launch;
-    let mut command = Command::new(&program);
+    let env = match direnv {
+        Some(resolver) => resolver.environment(&env, &root, true),
+        None => env,
+    };
+    // `CheckEnvironment` が待つため、起動しない場合も設定する。
+    let env = shared.env.get_or_init(|| env);
+    // 環境を評価する間に停止を指示された場合は、起動しない。
+    if stops.try_recv().is_ok() || shared.abandoned.load(Ordering::SeqCst) {
+        sink(LspEvent::Exited {
+            server,
+            generation,
+            code: None,
+            at: Instant::now(),
+        });
+        return;
+    }
+    let details = env.server_launch(&program, &root);
+    // `PATH` から見つからないプログラムは、名前のまま起動して失敗の理由を得る。
+    let mut command = Command::new(
+        details
+            .executable
+            .as_deref()
+            .unwrap_or_else(|| Path::new(&program)),
+    );
+    sink(LspEvent::Launching {
+        server,
+        generation,
+        launch: details,
+    });
     env.apply(&mut command);
     command
         .args(&args)

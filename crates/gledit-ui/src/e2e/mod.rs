@@ -12,6 +12,7 @@ mod git;
 mod harness;
 mod history;
 mod lsp;
+mod lsp_info;
 mod open;
 mod panes;
 mod picker;
@@ -30,6 +31,7 @@ pub fn run_all() {
         editor::JUMP_SCENARIOS,
         panes::SCENARIOS,
         lsp::SCENARIOS,
+        lsp_info::SCENARIOS,
         completion::SCENARIOS,
         command_env::SCENARIOS,
         picker::GREP_SCENARIOS,

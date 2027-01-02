@@ -30,7 +30,7 @@ use crate::git::{
 use crate::grep::{GrepOverlay, GrepResult, grep_project};
 use crate::history_io::{HistoryError, load_history, save_history};
 use crate::language::{LanguageDefinition, LanguageId};
-use crate::lsp::{LspCommand, LspEvent};
+use crate::lsp::{EnvironmentSource, LspCommand, LspEvent};
 use crate::multi_edit::{
     FailedFile, FileSnapshots, MultiFileEditError, MultiFileEditPlan, MultiFileEditReport,
     PlanRequest, StagedEdit,
@@ -107,6 +107,15 @@ pub enum TaskSlot {
     WorkspaceSymbolSearch,
     /// ファイルツリーの1階層の読み込み。
     ReadDirectory(DirectoryId),
+}
+
+/// 呼び出し側が持つ、プロジェクトごとの解決結果のキャッシュ（ADR-0062、ADR-0063）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectCache {
+    /// `direnv` の環境と、Cargoのワークスペースルート。
+    All,
+    /// Cargoのワークスペースルート。
+    WorkspaceRoots,
 }
 
 #[derive(Debug)]
@@ -188,6 +197,10 @@ pub enum WorkspaceEffect {
         revision: DocumentRevision,
         snapshot: TextSnapshot,
         formatter: FormatterSpec,
+        /// 整形する本文の保存先の絶対パス。リンクは解決していない。リンク先は文書を開いた後にも
+        /// 変わるため、呼び出し側は実行する時点で解決してから、そのディレクトリの環境で
+        /// `formatter` を起動する（ADR-0063）。
+        path: PathBuf,
         /// 保存前の整形か（ADR-0049）。保存を完了させるため、後の要求で置き換えない。
         for_save: bool,
     },
@@ -270,8 +283,10 @@ pub enum WorkspaceEffect {
         changes: HistoryChanges,
         cancel: Arc<AtomicBool>,
     },
-    /// 絶対パス `path` のLSPプロジェクトルートを、[`ProjectScope::lsp_root`](crate::ProjectScope::lsp_root)
-    /// の規則で解決し、[`WorkspaceEvent::LspRootResolved`] で返す（ADR-0017、ADR-0020）。
+    /// 絶対パス `path` のLSPプロジェクトルートを解決し、[`WorkspaceEvent::LspRootResolved`] で
+    /// 返す（ADR-0017、ADR-0020）。`language` が `rust` なら `cargo locate-project --workspace`
+    /// の結果を使い（ADR-0062）、失敗した場合とほかの言語では
+    /// [`ProjectScope::lsp_root`](crate::ProjectScope::lsp_root) の規則で解決する。
     ResolveLspRoot {
         request: RequestId,
         document: DocumentId,
@@ -279,6 +294,8 @@ pub enum WorkspaceEffect {
         path: PathBuf,
         workspace_root: PathBuf,
     },
+    /// 呼び出し側が持つキャッシュを破棄する。呼び出し側はすぐに実行する。結果のイベントはない。
+    InvalidateProjectCache(ProjectCache),
     /// 常駐する言語サーバーのプロセスへの操作。呼び出し側は、受け取った順にすぐ実行し、
     /// 結果を [`WorkspaceEvent::Lsp`] で返す（ADR-0020）。
     Lsp(LspCommand),
@@ -428,6 +445,10 @@ pub enum WorkspaceEvent {
         root: PathBuf,
     },
     Lsp(LspEvent),
+    /// 外部コマンドの基本の環境が決まった。`:lsp-info` に表示する（ADR-0061）。
+    CommandEnvironmentReady {
+        source: EnvironmentSource,
+    },
     /// [`WorkspaceEffect::ScheduleLspSync`] の待ち時間が過ぎた。
     LspSyncDue {
         request: RequestId,
@@ -618,7 +639,7 @@ impl WorkspaceEffect {
             | Self::CommitMultiFileEdit { request, .. }
             | Self::VerifyMultiFileEdit { request, .. }
             | Self::DiscardStagedEdit { request, .. } => Some(*request),
-            Self::WriteClipboard(_) | Self::Lsp(_) => None,
+            Self::WriteClipboard(_) | Self::InvalidateProjectCache(_) | Self::Lsp(_) => None,
         }
     }
 
@@ -666,14 +687,15 @@ impl WorkspaceEffect {
             | Self::VerifyMultiFileEdit { .. }
             | Self::DiscardStagedEdit { .. }
             | Self::WriteClipboard(_)
+            | Self::InvalidateProjectCache(_)
             | Self::Lsp(_) => None,
         }
     }
 
     /// ファイルI/O、絞り込み、検索、置換の照合、構文解析を実行して結果を返す。時間がかかるため、UIスレッドの
     /// 外で呼ぶ。[`Self::WriteClipboard`]、[`Self::FormatDocument`]、[`Self::LoadConfig`]、
-    /// [`Self::ResolveLspRoot`]、[`Self::Lsp`]、`git` を実行する要求は呼び出し側が実行するため、
-    /// `None` を返す。打ち切られた構文解析も `None` を返す。
+    /// [`Self::ResolveLspRoot`]、[`Self::InvalidateProjectCache`]、[`Self::Lsp`]、`git` を実行する
+    /// 要求は呼び出し側が実行するため、`None` を返す。打ち切られた構文解析も `None` を返す。
     ///
     /// [`Self::ScheduleLspSync`]、[`Self::ScheduleLspRequestTimeout`]、
     /// [`Self::ScheduleWorkspaceSymbolSearch`] はここでは待たないため、呼び出し側が呼ぶ前に待つ。
@@ -682,6 +704,7 @@ impl WorkspaceEffect {
             Self::WriteClipboard(_)
             | Self::LoadConfig { .. }
             | Self::ResolveLspRoot { .. }
+            | Self::InvalidateProjectCache(_)
             | Self::Lsp(_)
             | Self::FormatDocument { .. }
             | Self::LoadGitStatus { .. }

@@ -359,8 +359,9 @@ fn verify_disk_state(path: &Path, expected: Option<&FileFingerprint>) -> Result<
 }
 
 /// 同じファイルを指すパスを同じ表記にそろえる。存在しないファイルは、存在する祖先ディレクトリを
-/// `canonicalize` して残りの名前を結合する。
-pub(crate) fn normalize_path(path: &Path) -> PathBuf {
+/// `canonicalize` して残りの名前を結合する。リンク先がまだないシンボリックリンクは、保存で
+/// 書き込むリンク先のパスにする。
+pub fn normalize_path(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     // リンク先がまだ存在しないシンボリックリンクも、保存で書き込む先と同じ表記にする。
     let target = resolve_target_path(&absolute).unwrap_or(absolute);

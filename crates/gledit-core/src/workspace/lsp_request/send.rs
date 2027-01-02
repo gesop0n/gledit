@@ -80,6 +80,7 @@ impl Workspace {
                 request,
                 server: server.id,
                 generation: server.generation,
+                document,
                 kind,
                 scope,
             },

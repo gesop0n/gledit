@@ -54,19 +54,19 @@ pub use command_history::{
 pub use composition::Composition;
 pub use config::{
     CommandOverride, Config, ConfigLoadOutcome, DEFAULT_FILES_EXCLUDE, DEFAULT_FONT_FAMILY,
-    EditorConfig, FileTreeConfig, FilesConfig, HistoryConfig, IndentKind, IndentOverride,
-    LanguageConfig, LspSpec, SearchConfig, ThemeColor, ThemeConfig, ThemePreset, config_path,
-    parse_config,
+    EditorConfig, EnvConfig, FileTreeConfig, FilesConfig, HistoryConfig, IndentKind,
+    IndentOverride, LanguageConfig, LspSpec, SearchConfig, ThemeColor, ThemeConfig, ThemePreset,
+    config_path, parse_config,
 };
 pub use display::{DisplayCell, DisplayLine, PopupLine, PopupLineKind, fit_end, fit_path};
 pub use effect::{
-    ConfigFileResult, DirectoryId, LoadResult, LspRequestSlot, RequestId, TaskSlot,
+    ConfigFileResult, DirectoryId, LoadResult, LspRequestSlot, ProjectCache, RequestId, TaskSlot,
     WorkspaceEffect, WorkspaceEvent,
 };
 pub use exclude::{DirectoryFilter, ExclusionSource, SearchExcludes};
 pub use file_io::{
     ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, FinalNewline, LineEnding,
-    check_external_change, load_utf8_file, save_file_atomic,
+    check_external_change, load_utf8_file, normalize_path, save_file_atomic,
 };
 pub use file_operation::{EntryKind, FileOperation, FileOperationResult, OpenPath, Renamed};
 pub use file_tree::{
@@ -93,9 +93,9 @@ pub use language::{
 };
 pub use lsp::{
     CodeActionOptions, CompletionOptions, DiagnosticSeverity, DocumentDiagnostic,
-    DocumentDiagnostics, FrameDecoder, JsonRpcError, JsonRpcId, JsonRpcMessage, LspCommand,
-    LspEvent, LspServerId, LspServerKey, LspServerState, RenameOptions, ServerCapabilities,
-    ServerGeneration, encode_frame, file_uri, path_from_file_uri,
+    DocumentDiagnostics, EnvironmentSource, FrameDecoder, JsonRpcError, JsonRpcId, JsonRpcMessage,
+    LspCommand, LspEvent, LspServerId, LspServerKey, LspServerState, RenameOptions,
+    ServerCapabilities, ServerGeneration, ServerLaunch, encode_frame, file_uri, path_from_file_uri,
 };
 pub use multi_edit::{
     FailedFile, FileEdits, FileSnapshots, MULTI_FILE_EDIT_COUNT_LIMIT, MULTI_FILE_EDIT_FILE_LIMIT,

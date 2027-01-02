@@ -43,6 +43,7 @@ pub struct Config {
     pub editor: EditorConfig,
     pub theme: ThemeConfig,
     pub history: HistoryConfig,
+    pub env: EnvConfig,
     /// 言語キーごとの上書き。
     pub languages: BTreeMap<String, LanguageConfig>,
     pub files: FilesConfig,
@@ -112,6 +113,14 @@ impl Default for HistoryConfig {
     fn default() -> Self {
         Self { enabled: true }
     }
+}
+
+/// `[env]`（ADR-0063）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EnvConfig {
+    /// `true` なら、`.envrc` のあるプロジェクトの言語サーバーとフォーマッタを `direnv` の環境で
+    /// 起動する。`.envrc` は、利用者が `direnv allow` したものだけを使う。
+    pub direnv: bool,
 }
 
 /// `[editor]`。
@@ -545,6 +554,8 @@ impl Validator {
         let theme = self.theme(theme);
         let history = self.table(&mut root, "", "history");
         let history = self.history(history);
+        let env = self.table(&mut root, "", "env");
+        let env = self.env(env);
         let languages = self.table(&mut root, "", "languages");
         let languages = self.languages(languages);
         let (files, unreadable) = self.excluding_section(&mut root, "files");
@@ -560,6 +571,7 @@ impl Validator {
             editor,
             theme,
             history,
+            env,
             languages,
             files,
             file_tree,
@@ -638,6 +650,15 @@ impl Validator {
             }
         }
         (exclude, invalid)
+    }
+
+    fn env(&mut self, mut table: toml::Table) -> EnvConfig {
+        const PATH: &str = "env";
+        let direnv = self.boolean(&mut table, PATH, "direnv");
+        self.unknown_keys(PATH, &table);
+        EnvConfig {
+            direnv: direnv.unwrap_or_default(),
+        }
     }
 
     fn history(&mut self, mut table: toml::Table) -> HistoryConfig {

@@ -196,7 +196,7 @@ impl Workspace {
             && self.composition().is_none()
             && self.origin() == state.origin
             && state.server.is_none_or(|(server, generation)| {
-                self.lsp.manager.sync_options(server, generation).is_some()
+                self.is_serving(state.origin.document(), server, generation)
             })
     }
 

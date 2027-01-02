@@ -69,6 +69,8 @@ pub enum ExCommand {
     Format,
     /// `:lsp-restart`。アクティブな文書の言語サーバーを起動し直す。
     LspRestart,
+    /// `:lsp-info`。アクティブな文書の言語サーバーの状態を表示する（ADR-0061）。
+    LspInfo,
     /// `:reload-config`。
     ReloadConfig,
     /// `:clear-history`。コマンドと検索の履歴を消去する（ADR-0050）。
@@ -132,6 +134,7 @@ pub(super) fn parse_ex_command(raw: &str) -> ExCommand {
         ("fmt" | "format", None) => ExCommand::Format,
         ("reload-config", None) => ExCommand::ReloadConfig,
         ("lsp-restart", None) => ExCommand::LspRestart,
+        ("lsp-info", None) => ExCommand::LspInfo,
         ("clear-history", None) => ExCommand::ClearHistory,
         (name, None) if name.len() >= 3 && "nohlsearch".starts_with(name) => ExCommand::NoHighlight,
         _ => ExCommand::Unknown(command.to_string()),

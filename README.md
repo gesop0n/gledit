@@ -27,6 +27,33 @@ nix build
 nix run -- README.md
 ```
 
+### 言語サーバーを同梱するパッケージ
+
+`gle-with-lsp` は `rust-analyzer`、`gopls`、`clangd`、`nil` を同梱する。
+
+```sh
+nix build .#gle-with-lsp
+./result/bin/gle README.md
+```
+
+同梱した言語サーバーは `PATH` の末尾に追加されるため、`nix develop`、`direnv`、`rustup`、Homebrewなどで用意した言語サーバーがあれば、そちらが使われる。
+RustとGoのツールチェーン（`cargo`、`rustc`、`go`）は同梱しないため、別に導入する。
+
+言語サーバーが起動しないときは、`:lsp-info` で実行ファイル、環境の取得元、失敗の理由を確認する。
+
+### direnvの環境を使う
+
+`config.toml` に次の指定を追加すると、`.envrc` があるプロジェクトでは `direnv` の環境で言語サーバーとフォーマッタを起動する。
+`direnv allow` は自動では実行されないため、先に端末で許可する。
+
+```toml
+[env]
+direnv = true
+```
+
+`.envrc` を許可または変更した後は、`:reload-config` を実行する。
+環境が評価し直され、起動に失敗した言語サーバーは再試行し、環境が変わった言語サーバーは再起動する。
+
 ## Home Managerでの導入
 
 `flake.nix` の `inputs` にこのリポジトリを追加し、`home.packages` へ渡す。
@@ -55,11 +82,20 @@ nix run -- README.md
 }
 ```
 
-`overlays.default` を使うと、`pkgs.gle` として参照できる。
+言語サーバーを同梱する場合は、`default` の代わりに `gle-with-lsp` を指定する。
+
+```nix
+# home.nix
+home.packages = [
+  inputs.gledit.packages.${pkgs.stdenv.hostPlatform.system}.gle-with-lsp
+];
+```
+
+`overlays.default` を使うと、`pkgs.gle` と `pkgs.gle-with-lsp` として参照できる。
 
 ```nix
 nixpkgs.overlays = [ inputs.gledit.overlays.default ];
-home.packages = [ pkgs.gle ];
+home.packages = [ pkgs.gle-with-lsp ];
 ```
 
 ## 開発環境

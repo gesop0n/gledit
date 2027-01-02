@@ -86,7 +86,7 @@ impl Client {
             for effect in effects {
                 match effect {
                     WorkspaceEffect::Lsp(command) => {
-                        self.host.execute(command, &CommandEnv::inherit())
+                        self.host.execute(command, &CommandEnv::inherit(), None)
                     }
                     // 変更の送信は待たずに実行する。待ち時間はe2eで通す。
                     effect @ (WorkspaceEffect::LoadFile { .. }
@@ -323,7 +323,7 @@ fn quitting_sends_exit_after_the_shutdown_response() {
     client.run_until(|ws, _| ws.status_message() == Some("sh: mock warning"));
 
     for command in client.ws.shutdown_language_servers() {
-        client.host.execute(command, &CommandEnv::inherit());
+        client.host.execute(command, &CommandEnv::inherit(), None);
     }
     client.run_until(|ws, _| !ws.has_running_language_servers());
 
@@ -349,7 +349,9 @@ fn start_script(
             root: root.to_path_buf(),
         },
         &CommandEnv::inherit(),
+        None,
     );
+    assert!(matches!(next(events), LspEvent::Launching { .. }));
     assert!(matches!(next(events), LspEvent::Started { .. }));
 }
 
@@ -369,6 +371,7 @@ fn send(host: &mut LspHost, (server, generation): (LspServerId, ServerGeneration
             },
         },
         &CommandEnv::inherit(),
+        None,
     );
 }
 
@@ -385,6 +388,7 @@ fn a_server_that_ignores_stop_is_killed_after_the_grace_period() {
             generation: HUNG.1,
         },
         &CommandEnv::inherit(),
+        None,
     );
 
     // シグナルで終了するため、終了コードはない。
@@ -430,6 +434,7 @@ fn a_broken_pipe_shortens_the_wait_for_a_server_that_was_told_to_stop() {
             generation: HUNG.1,
         },
         &CommandEnv::inherit(),
+        None,
     );
 
     assert!(matches!(next(&events), LspEvent::Exited { code: None, .. }));

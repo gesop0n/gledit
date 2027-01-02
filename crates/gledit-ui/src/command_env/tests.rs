@@ -417,9 +417,180 @@ fn formatter_git_and_language_server_are_found_on_the_command_path() {
         args: Vec::new(),
         root: dir.0.clone(),
     };
-    host.execute(start, &env);
+    host.execute(start, &env, None);
+    let event = events
+        .recv_timeout(PATIENT)
+        .expect("a language server event");
+    let LspEvent::Launching { launch, .. } = event else {
+        panic!("{event:?}");
+    };
+    assert_eq!(launch.executable, Some(dir.0.join("gledit-test-server")));
     let event = events
         .recv_timeout(PATIENT)
         .expect("a language server event");
     assert!(matches!(event, LspEvent::Started { .. }), "{event:?}");
+}
+
+/// 同梱された言語サーバーのディレクトリを知らせる、親の環境。
+fn bundled_parent(dir: &TempDir, shell: &Path, path: &str) -> Vars {
+    vars(&[
+        ("SHELL", shell.to_str().unwrap()),
+        ("HOME", dir.path()),
+        ("PATH", path),
+        (BUNDLED_PATH_VAR, &format!("{}/bundled", dir.path())),
+    ])
+}
+
+#[test]
+fn the_bundled_directory_does_not_make_a_gui_launch_look_like_a_cli_launch() {
+    let path = format!("{GUI_PATH}:/nix/store/x-servers");
+    let env = vars(&[
+        ("SHLVL", "1"),
+        ("PATH", &path),
+        (BUNDLED_PATH_VAR, "/nix/store/x-servers"),
+    ]);
+
+    assert!(!launched_from_cli(&env));
+}
+
+#[test]
+fn bundled_servers_stay_behind_the_directories_of_the_user() {
+    let dir = TempDir::new();
+    let bundled = format!("{}/bundled", dir.path());
+    // シェルの設定が、`PATH` の末尾にディレクトリを追加する場合。
+    let shell = dir.script(
+        "shell",
+        r#"PATH=$PATH:/shell/bin
+export PATH
+for script; do :; done
+eval "$script""#,
+    );
+    let broken = dir.script("broken", "exit 1");
+    let system = system_path();
+
+    for shell in [shell, broken] {
+        let path = format!("/parent/bin:{bundled}:{system}");
+        let env = resolve(
+            &bundled_parent(&dir, &shell, &path),
+            PATIENT,
+            &Mutex::default(),
+        );
+
+        let path = path_entries(&env);
+        assert_eq!(path.last(), Some(&bundled), "{shell:?}: {path:?}");
+        assert_eq!(path.iter().filter(|&entry| *entry == bundled).count(), 1);
+    }
+}
+
+#[test]
+fn a_launch_reports_whether_the_bundled_server_was_chosen() {
+    let dir = TempDir::new();
+    for name in ["bundled", "user"] {
+        fs::create_dir_all(dir.0.join(name)).unwrap();
+    }
+    dir.script("bundled/gledit-server", "exit 0");
+    let bundled = dir.0.join("bundled");
+    let user = dir.0.join("user");
+    let path = format!("{}:{}", user.display(), bundled.display());
+    let parent = bundled_parent(&dir, Path::new("/bin/sh"), &path);
+    let env = CommandEnv::from_parent(&parent).with_direnv([("PATH".into(), Some(path.into()))]);
+
+    let launch = env.server_launch("gledit-server", &dir.0);
+    assert_eq!(launch.executable, Some(bundled.join("gledit-server")));
+    assert!(launch.bundled);
+
+    dir.script("user/gledit-server", "exit 0");
+    let launch = env.server_launch("gledit-server", &dir.0);
+    assert_eq!(launch.executable, Some(user.join("gledit-server")));
+    assert!(!launch.bundled);
+
+    let missing = env.server_launch("gledit-missing-server", &dir.0);
+    assert_eq!(missing.executable, None);
+}
+
+#[test]
+fn a_direnv_that_removes_path_keeps_the_bundled_servers_reachable() {
+    let dir = TempDir::new();
+    fs::create_dir_all(dir.0.join("bundled")).unwrap();
+    dir.script("bundled/gledit-server", "exit 0");
+    let bundled = dir.0.join("bundled");
+    let parent = bundled_parent(&dir, Path::new("/bin/sh"), "/parent/bin");
+    let env = CommandEnv::from_parent(&parent).with_direnv([("PATH".into(), None)]);
+
+    assert_eq!(
+        path_entries(&env),
+        ["/usr/bin", "/bin", bundled.to_str().unwrap()]
+    );
+    let launch = env.server_launch("gledit-server", &dir.0);
+    assert_eq!(launch.executable, Some(bundled.join("gledit-server")));
+    assert!(launch.bundled);
+    let mut command = Command::new("gledit-server");
+    env.apply(&mut command);
+    assert!(command.status().expect("the bundled server").success());
+
+    // 同梱のサーバーがなければ `PATH` を削除し、起動するプロセスと同じ場所からプログラムを探す。
+    let env = CommandEnv::from_parent(&vars(&[("PATH", "/parent/bin")]))
+        .with_direnv([("PATH".into(), None)]);
+    let mut command = Command::new("sh");
+    env.apply(&mut command);
+    assert!(
+        command
+            .get_envs()
+            .any(|(name, value)| name == "PATH" && value.is_none())
+    );
+    let found = env.server_launch("sh", &dir.0).executable;
+    assert!(
+        matches!(&found, Some(path) if path.is_file()
+            && (path.starts_with("/usr/bin") || path.starts_with("/bin"))),
+        "{found:?}"
+    );
+}
+
+/// `direnv` の差分を重ねた環境。
+fn direnv_env(changes: &[(&str, Option<&str>)]) -> CommandEnv {
+    CommandEnv::new(vars(&[("PATH", "/usr/bin")])).with_direnv(
+        changes
+            .iter()
+            .map(|&(name, value)| (name.into(), value.map(Into::into))),
+    )
+}
+
+#[test]
+fn values_made_for_each_evaluation_do_not_count_as_a_changed_environment() {
+    let evaluated = |suffix: &str| {
+        let temp = format!("/private/tmp/nix-shell.{suffix}");
+        let legacy = format!("/tmp/nix-shell-{suffix}-0");
+        direnv_env(&[
+            ("DIRENV_DIFF", Some(suffix)),
+            ("DIRENV_WATCHES", Some(suffix)),
+            ("NIX_BUILD_TOP", Some(&temp)),
+            ("TMPDIR", Some(&temp)),
+            ("TMP", Some(&legacy)),
+            ("TEMP", Some(&format!("{temp}/nested"))),
+            ("TEMPDIR", Some(&temp)),
+        ])
+    };
+
+    assert!(!evaluated("second").differs_from(&evaluated("first")));
+}
+
+#[test]
+fn a_temporary_directory_chosen_in_the_envrc_counts_as_a_changed_environment() {
+    for name in ["TMPDIR", "TMP", "TEMP", "TEMPDIR", "NIX_BUILD_TOP"] {
+        let chosen = direnv_env(&[(name, Some("/work/tmp-a"))]);
+        let nix = direnv_env(&[(name, Some("/private/tmp/nix-shell.abc"))]);
+
+        let changes = [
+            direnv_env(&[(name, Some("/work/tmp-b"))]),
+            direnv_env(&[(name, None)]),
+            direnv_env(&[]),
+            nix.clone(),
+        ];
+        for changed in changes {
+            assert!(changed.differs_from(&chosen), "{name}: {changed:?}");
+            assert!(chosen.differs_from(&changed), "{name}: {changed:?}");
+        }
+        assert!(direnv_env(&[(name, None)]).differs_from(&nix), "{name}");
+        assert!(!chosen.differs_from(&chosen.clone()), "{name}");
+    }
 }

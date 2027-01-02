@@ -22,6 +22,7 @@ mod lifecycle;
 mod location;
 mod lsp;
 mod lsp_edit;
+mod lsp_info;
 mod lsp_request;
 mod motion;
 mod multi_edit;
@@ -99,6 +100,8 @@ mod lifecycle_tests;
 mod location_tests;
 #[cfg(test)]
 mod lsp_edit_tests;
+#[cfg(test)]
+mod lsp_info_tests;
 #[cfg(test)]
 mod lsp_scope_tests;
 #[cfg(test)]
@@ -1208,6 +1211,7 @@ impl Workspace {
             ExCommand::ReloadConfig => self.reload_config(),
             ExCommand::ClearHistory => self.clear_history(),
             ExCommand::LspRestart => self.restart_language_server(),
+            ExCommand::LspInfo => self.show_lsp_info(),
             ExCommand::Substitute(parsed) => self.run_substitute(parsed, visual_lines),
             ExCommand::Replace(parsed) => self.run_project_replace(parsed),
             ExCommand::Unknown(cmd) => {

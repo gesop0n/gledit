@@ -351,6 +351,7 @@ impl Workspace {
         entry.format = None;
         let revision = entry.document.revision();
         let snapshot = entry.document.snapshot();
+        let formatted_path = absolute(&path);
         entry.save = Some(ActiveSave::Formatting(FormattingSave {
             request,
             path,
@@ -367,6 +368,7 @@ impl Workspace {
             revision,
             snapshot,
             formatter,
+            path: formatted_path,
             for_save: true,
         });
     }
@@ -649,8 +651,9 @@ impl Workspace {
         } = finished;
         self.saves_in_flight.remove(&request);
         let saved = result.is_ok();
-        if saved {
+        if let Ok(file) = &result {
             self.refresh_tree_for_saved_file(&path);
+            self.invalidate_cache_for_changed_files([path.as_path(), &file.canonical_path]);
         }
         let save = self.take_writing_save(document, request);
         let written_by_open_document = save
@@ -985,6 +988,7 @@ impl Workspace {
         let mode = self.vim.mode();
         let active_view = self.active_view_id();
         let path = file.path.clone();
+        let canonical_path = file.canonical_path.clone();
 
         let entry = self
             .documents
@@ -1025,6 +1029,7 @@ impl Workspace {
         }
         // 解消した保存の中止の警告が残っていると、再読み込みの通知を表示できない。
         self.refresh_disk_status();
+        self.invalidate_cache_for_changed_files([path.as_path(), &canonical_path]);
         self.request_document_diff(document);
         self.refresh_git_view();
 

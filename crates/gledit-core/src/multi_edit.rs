@@ -141,6 +141,8 @@ pub enum MultiFileEditError {
     FileOperationInProgress,
     /// 適用する前に、フォルダを切り替えた。
     ProjectChanged,
+    /// 置き換えを返した言語サーバーが、要求元の文書の担当ではなくなった。
+    ServerChanged(PathBuf),
     TooManyFiles,
     TooManyEdits,
     /// ファイルか置き換え後の内容が大きすぎる。
@@ -176,6 +178,7 @@ impl MultiFileEditError {
             | Self::Saving(path)
             | Self::ExternalChange(path)
             | Self::Composing(path)
+            | Self::ServerChanged(path)
             | Self::FileTooLarge(path)
             | Self::TempFile { path, .. } => Some(path),
             Self::FileOperationInProgress
@@ -224,6 +227,7 @@ impl MultiFileEditError {
             Self::Composing(_) => "composing text".to_string(),
             Self::FileOperationInProgress => "file operation in progress".to_string(),
             Self::ProjectChanged => "the folder was switched".to_string(),
+            Self::ServerChanged(_) => "the language server of this file changed".to_string(),
             Self::TooManyFiles => "too many files".to_string(),
             Self::TooManyEdits => "too many edits".to_string(),
             Self::FileTooLarge(_) => "file is too large".to_string(),

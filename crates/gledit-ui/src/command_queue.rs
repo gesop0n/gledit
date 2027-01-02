@@ -15,6 +15,10 @@ pub(crate) fn runs_command(effect: &WorkspaceEffect) -> bool {
             | WorkspaceEffect::WriteGitIndex { .. }
             | WorkspaceEffect::LoadDocumentDiff { .. }
             | WorkspaceEffect::LoadHunkRevert { .. }
+    ) || matches!(
+        effect,
+        // Rustのルートは `cargo` で判定する。
+        WorkspaceEffect::ResolveLspRoot { language, .. } if language.as_str() == "rust"
     )
 }
 
@@ -92,7 +96,8 @@ fn lsp_target(effect: &WorkspaceEffect) -> Option<(LspServerId, ServerGeneration
         | LspCommand::SendMessage {
             server, generation, ..
         }
-        | LspCommand::StopServer { server, generation } => Some((*server, *generation)),
+        | LspCommand::StopServer { server, generation }
+        | LspCommand::CheckEnvironment { server, generation } => Some((*server, *generation)),
     }
 }
 

@@ -1,11 +1,12 @@
 //! Workspaceが要求する外部処理の実行と、非同期の結果の反映（ADR-0009）。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gledit_core::{
     LspCommand, LspEvent, Overlay, ProjectScope, RequestId, TaskSlot, Workspace, WorkspaceEffect,
-    WorkspaceEvent, formatter_input,
+    WorkspaceEvent, formatter_input, normalize_path,
 };
 use gpui::{ClipboardItem, Context, Task, Window};
 
@@ -14,6 +15,7 @@ use crate::command_queue::{CommandQueue, runs_command};
 use crate::formatter::{FormatterGuard, FormatterProcess};
 use crate::history_save::report_history_failure;
 use crate::lsp::LspHost;
+use crate::project_env::ProjectResolver;
 use crate::{GleditAppView, config_file, formatter, git};
 
 /// 言語サーバーから届き、まだ反映していないイベントの上限。超える間は読み取りのスレッドが
@@ -83,6 +85,10 @@ impl GleditAppView {
             WorkspaceEffect::WriteClipboard(text) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
+            // 後に続く解決の要求より先に、キャッシュを破棄する。
+            WorkspaceEffect::InvalidateProjectCache(cache) => {
+                self.project.invalidate(cache);
+            }
             effect if runs_command(&effect) && self.external.is_waiting() => {
                 return self.defer_command(effect);
             }
@@ -112,6 +118,7 @@ impl GleditAppView {
     /// 起動環境が決まったので、保留した要求を発行した順に実行する。
     fn start_queued_commands(&mut self, env: CommandEnv, window: &Window, cx: &mut Context<Self>) {
         let waiting = std::mem::replace(&mut self.external, ExternalCommands::Ready(env));
+        self.report_command_environment();
         if let ExternalCommands::Waiting { queue, .. } = waiting {
             for effect in queue.into_effects() {
                 self.dispatch_effect(effect, window, cx);
@@ -119,9 +126,20 @@ impl GleditAppView {
         }
     }
 
+    /// 起動環境が決まっていれば、その取得元をWorkspaceへ知らせる。
+    pub(crate) fn report_command_environment(&mut self) {
+        if let ExternalCommands::Ready(env) = &self.external {
+            let source = env.source();
+            self.workspace
+                .handle_event(WorkspaceEvent::CommandEnvironmentReady { source });
+        }
+    }
+
     pub(crate) fn execute_lsp(&mut self, command: LspCommand) {
+        let direnv = self.workspace.config().env.direnv;
         if let Some(lsp) = &mut self.lsp {
-            lsp.host.execute(command, &self.external.env());
+            let resolver = direnv.then_some(&self.project);
+            lsp.host.execute(command, &self.external.env(), resolver);
         }
     }
 
@@ -157,13 +175,17 @@ impl GleditAppView {
             _ => Default::default(),
         };
         let env = self.external.env();
+        let project = Project {
+            resolver: self.project.clone(),
+            direnv: self.workspace.config().env.direnv,
+        };
         let executor = cx.background_executor().clone();
         // 待っている間に次の要求が来ると、タスクごと破棄されて実行されない。
         let work = cx.background_executor().spawn(async move {
             if let Some(delay) = delay {
                 executor.timer(delay).await;
             }
-            run_cancellable_effect(effect, &env, &formatter)
+            run_cancellable_effect(effect, &env, &project, &formatter)
         });
         let task = cx.spawn_in(window, async move |this, cx| {
             let Some(event) = work.await else {
@@ -454,10 +476,39 @@ pub(crate) fn event_batch(
     std::iter::once(first).chain(rest).collect()
 }
 
+/// プロジェクトごとに解決する内容。
+#[derive(Clone, Default)]
+pub(crate) struct Project {
+    pub(crate) resolver: Arc<ProjectResolver>,
+    /// `[env].direnv` の指定。
+    pub(crate) direnv: bool,
+}
+
+impl Project {
+    /// `path` へ保存する本文に使う環境。リンク先が別のプロジェクトにある場合は、リンク先の
+    /// 環境にする。
+    fn environment(&self, base: &CommandEnv, path: &Path) -> CommandEnv {
+        // 保存で書き込むファイルがあるプロジェクトを選ぶため、保存と同じ規則でリンクを解決する。
+        let path = normalize_path(path);
+        let directory = path.parent().unwrap_or(&path);
+        self.resolver.environment(base, directory, self.direnv)
+    }
+}
+
 /// テストが、UIと同じ外部処理を打ち切らずに実行する。
 #[cfg(test)]
 pub(crate) fn run_effect(effect: WorkspaceEffect, env: &CommandEnv) -> Option<WorkspaceEvent> {
-    run_cancellable_effect(effect, env, &FormatterProcess::default())
+    run_project_effect(effect, env, &Project::default())
+}
+
+/// [`run_effect`] と同じだが、プロジェクトごとの解決に `project` を使う。
+#[cfg(test)]
+pub(crate) fn run_project_effect(
+    effect: WorkspaceEffect,
+    env: &CommandEnv,
+    project: &Project,
+) -> Option<WorkspaceEvent> {
+    run_cancellable_effect(effect, env, project, &FormatterProcess::default())
 }
 
 /// 外部処理を実行する。子プロセスを起動する整形と `git`、設定ファイルの読み込み、LSP
@@ -466,6 +517,7 @@ pub(crate) fn run_effect(effect: WorkspaceEffect, env: &CommandEnv) -> Option<Wo
 fn run_cancellable_effect(
     effect: WorkspaceEffect,
     env: &CommandEnv,
+    project: &Project,
     formatter: &FormatterProcess,
 ) -> Option<WorkspaceEvent> {
     match effect {
@@ -475,12 +527,18 @@ fn run_cancellable_effect(
             revision,
             snapshot,
             formatter: spec,
+            path,
             ..
         } => Some(WorkspaceEvent::DocumentFormatted {
             request,
             document,
             revision,
-            result: formatter::run(env, &spec, &formatter_input(&snapshot), formatter),
+            result: formatter::run(
+                &project.environment(env, &path),
+                &spec,
+                &formatter_input(&snapshot),
+                formatter,
+            ),
         }),
         WorkspaceEffect::LoadGitStatus {
             request,
@@ -548,15 +606,26 @@ fn run_cancellable_effect(
         } => {
             // ルートはサーバーを分ける単位のため、同じディレクトリは同じ表記にそろえる。
             let canonical = |path: PathBuf| std::fs::canonicalize(&path).unwrap_or(path);
-            let scope = ProjectScope {
-                workspace_root: canonical(workspace_root),
-                git_root: None,
-            };
-            let root = scope.lsp_root(&path, Some(&language), |marker| marker.exists());
+            let cargo_root = (language.as_str() == "rust")
+                .then(|| path.parent())
+                .flatten()
+                .and_then(|directory| {
+                    let directory = canonical(directory.to_path_buf());
+                    let resolution = project.resolver.begin();
+                    let env = resolution.environment(env, &directory, project.direnv);
+                    resolution.workspace_root(&env, &directory)
+                });
+            let root = cargo_root.unwrap_or_else(|| {
+                let scope = ProjectScope {
+                    workspace_root: canonical(workspace_root),
+                    git_root: None,
+                };
+                canonical(scope.lsp_root(&path, Some(&language), |marker| marker.exists()))
+            });
             Some(WorkspaceEvent::LspRootResolved {
                 request,
                 document,
-                root: canonical(root),
+                root,
             })
         }
         effect => effect.run(),

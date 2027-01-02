@@ -21,7 +21,7 @@ fn configured(config: &str) -> Workspace {
 }
 
 /// `:reload-config` を実行し、読み込みの要求の識別子を返す。
-fn request_reload(ws: &mut Workspace) -> RequestId {
+pub(super) fn request_reload(ws: &mut Workspace) -> RequestId {
     type_keys(ws, ":reload-config\n");
     let requests: Vec<RequestId> = ws
         .take_effects()
@@ -45,7 +45,7 @@ fn request_reload(ws: &mut Workspace) -> RequestId {
     request
 }
 
-fn finish(ws: &mut Workspace, request: RequestId, result: Result<Option<&str>, &str>) {
+pub(super) fn finish(ws: &mut Workspace, request: RequestId, result: Result<Option<&str>, &str>) {
     ws.handle_event(WorkspaceEvent::ConfigLoaded {
         request,
         result: result
