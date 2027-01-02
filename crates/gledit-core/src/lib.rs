@@ -7,6 +7,7 @@ pub mod config;
 pub mod display;
 mod editor;
 pub mod effect;
+mod exclude;
 pub mod file_io;
 mod file_operation;
 mod file_tree;
@@ -52,15 +53,17 @@ pub use command_history::{
 };
 pub use composition::Composition;
 pub use config::{
-    CommandOverride, Config, ConfigLoadOutcome, DEFAULT_FONT_FAMILY, EditorConfig, HistoryConfig,
-    IndentKind, IndentOverride, LanguageConfig, LspSpec, ThemeColor, ThemeConfig, ThemePreset,
-    config_path, parse_config,
+    CommandOverride, Config, ConfigLoadOutcome, DEFAULT_FILES_EXCLUDE, DEFAULT_FONT_FAMILY,
+    EditorConfig, FileTreeConfig, FilesConfig, HistoryConfig, IndentKind, IndentOverride,
+    LanguageConfig, LspSpec, SearchConfig, ThemeColor, ThemeConfig, ThemePreset, config_path,
+    parse_config,
 };
 pub use display::{DisplayCell, DisplayLine, PopupLine, PopupLineKind, fit_end, fit_path};
 pub use effect::{
     ConfigFileResult, DirectoryId, LoadResult, LspRequestSlot, RequestId, TaskSlot,
     WorkspaceEffect, WorkspaceEvent,
 };
+pub use exclude::{DirectoryFilter, ExclusionSource, SearchExcludes};
 pub use file_io::{
     ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, FinalNewline, LineEnding,
     check_external_change, load_utf8_file, save_file_atomic,

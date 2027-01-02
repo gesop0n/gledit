@@ -29,6 +29,14 @@ pub(super) const SCENARIOS: &[(&str, fn())] = &[
         "e2e_sidebar_motion_keeps_popups",
         e2e_sidebar_motion_keeps_popups,
     ),
+    (
+        "e2e_file_tree_ignored_entries_and_dot_key",
+        e2e_file_tree_ignored_entries_and_dot_key,
+    ),
+    (
+        "e2e_file_tree_exclusion_note_in_a_narrow_window",
+        e2e_file_tree_exclusion_note_in_a_narrow_window,
+    ),
 ];
 
 fn e2e_file_tree_beside_split_panes() {
@@ -640,7 +648,6 @@ fn e2e_sidebar_icons_guides_and_git_view() {
     let mut harness = E2eHarness::open(workspace, 900.0, 720.0);
     harness.activate();
     harness.toggle_tree();
-    harness.press_key(".", Some("."), Modifiers::none());
     for path in [
         "src/",
         "src/nested/",
@@ -650,8 +657,8 @@ fn e2e_sidebar_icons_guides_and_git_view() {
         harness.select_in_tree(path);
         harness.press_key("enter", None, Modifiers::none());
     }
-    // 調べる行の背景をそろえるため、調べない先頭の行を選ぶ。
-    harness.select_in_tree(".git/");
+    // 調べる行の背景をそろえるため、調べない行を選ぶ。
+    harness.select_in_tree("scratch/");
     let long_label = format!("{long} M");
     let image = harness.capture("80_sidebar_icons_guides_and_git_view");
 
@@ -966,6 +973,162 @@ fn e2e_sidebar_motion_keeps_popups() {
     harness.resize(700.0, 420.0);
     assert!((1.0..240.0).contains(&pane_left(&harness)));
     assert_eq!(harness.popup_bounds(), None);
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// ADR-0059とADR-0060: ドットファイルは通常の色で、ignore対象は薄く表示し、`.` キーで隠す。
+fn e2e_file_tree_ignored_entries_and_dot_key() {
+    let temp = file_tree_project(
+        "tree_ignored",
+        &[
+            ".DS_Store",
+            ".agents/skills/write-tests/SKILL.md",
+            ".env",
+            ".github/workflows/ci.yml",
+            "README.md",
+            "docs/draft.md",
+            "src/generated/schema.rs",
+            "src/main.rs",
+            "target/debug/gle",
+        ],
+    );
+    std::fs::write(temp.join(".gitignore"), "target/\n.env\nsrc/generated/\n")
+        .expect("write .gitignore");
+
+    for (preset, name) in [("catppuccin-mocha", "mocha"), ("catppuccin-latte", "latte")] {
+        let mut workspace = Workspace::new_in_directory(&temp);
+        workspace.load_startup_config(Ok(Some(format!(
+            "[theme]\npreset = '{preset}'\n[search]\nexclude = ['docs']\n"
+        ))));
+        let mut harness = E2eHarness::open(workspace, 760.0, 420.0);
+        harness.toggle_tree();
+        harness.select_in_tree(".agents/");
+        harness.press_key("enter", None, Modifiers::none());
+        harness.select_in_tree("src/");
+        harness.press_key("enter", None, Modifiers::none());
+        harness.select_in_tree("README.md");
+        let all = [
+            ".agents/skills/write-tests",
+            "SKILL.md",
+            ".github",
+            "docs",
+            "src",
+            "generated",
+            "main.rs",
+            "target",
+            ".env",
+            ".gitignore",
+            "README.md",
+        ];
+        assert_eq!(harness.tree_rows(), all);
+        assert_eq!(harness.status_path().as_deref(), Some("README.md"));
+
+        // 通常の行は本文の色、ignore対象の行は薄い色で、どちらも読める。
+        let image = harness.capture(&format!("90_file_tree_ignored_{name}"));
+        let ratio = |harness: &E2eHarness, label: &str| {
+            let (_, top, right, bottom) = harness.tree_row_area(label);
+            let left = tree_icon_area(harness, label).2 + 1.0;
+            let area = (left, top, right - 2.0, bottom);
+            text_contrast(harness, &image, area, (right - 3.0, top + 1.0))
+        };
+        let normal = [
+            ".agents/skills/write-tests",
+            ".github",
+            "docs",
+            ".gitignore",
+        ]
+        .map(|label| ratio(&harness, label));
+        for label in ["generated", "target", ".env"] {
+            let dimmed = ratio(&harness, label);
+            assert!(dimmed >= 4.5, "{name} {label}: {dimmed}");
+            for normal in normal {
+                assert!(dimmed < normal * 0.85, "{name} {label}: {dimmed} {normal}");
+            }
+        }
+
+        // 選択行でも読め、ステータスバーは検索の対象から外れる理由を添える。
+        for (path, shown) in [
+            (".env", ".env [ignored: .gitignore]"),
+            ("src/generated/", "src/generated/ [ignored: .gitignore]"),
+            ("docs/", "docs/ [excluded: search]"),
+        ] {
+            harness.select_in_tree(path);
+            assert_eq!(harness.status_path().as_deref(), Some(shown));
+        }
+        harness.select_in_tree(".env");
+        let image = harness.capture(&format!("90_file_tree_ignored_selected_{name}"));
+        assert_row_is_readable(&harness, &image, ".env");
+
+        // 本文へ移った後の非アクティブな選択行でも読める。
+        harness.window_command("l");
+        let image = harness.capture(&format!("90_file_tree_ignored_unfocused_{name}"));
+        assert_row_is_readable(&harness, &image, ".env");
+        harness.window_command("h");
+
+        // 狭いウィンドウでも、理由はステータスバーの幅に収まる。
+        harness.resize(420.0, 420.0);
+        harness.select_in_tree("src/generated/");
+        let status = harness.status_path().expect("a status path");
+        assert!(status.ends_with(" [ignored: .gitignore]"), "{status}");
+        assert!(harness.status_path_fits(), "{status}");
+        harness.capture(&format!("90_file_tree_ignored_narrow_{name}"));
+        harness.resize(760.0, 420.0);
+
+        // `.` キーはignore対象を隠し、選択を表示している親へ移す。
+        harness.press_key(".", Some("."), Modifiers::none());
+        assert_eq!(
+            harness.tree_rows(),
+            [
+                ".agents/skills/write-tests",
+                "SKILL.md",
+                ".github",
+                "docs",
+                "src",
+                "main.rs",
+                ".gitignore",
+                "README.md",
+            ]
+        );
+        assert_eq!(harness.tree_selected_path(), "src/");
+        assert_eq!(harness.status_path().as_deref(), Some("src/"));
+        harness.capture(&format!("90_file_tree_ignored_hidden_{name}"));
+        harness.press_key(".", Some("."), Modifiers::none());
+        assert_eq!(harness.tree_rows(), all);
+    }
+
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+/// ADR-0060: 狭いウィンドウでは、除外の理由を短い表記にして、全体が読めるようにする。
+fn e2e_file_tree_exclusion_note_in_a_narrow_window() {
+    let temp = file_tree_project("tree_narrow_note", &["local/settings/secret.key"]);
+    assert!(run_git(&temp, &["init", "-q"]));
+    std::fs::write(temp.join(".git/info/exclude"), "*.key\n").expect("write info/exclude");
+
+    let mut harness = E2eHarness::open(Workspace::new_in_directory(&temp), 760.0, 420.0);
+    harness.toggle_tree();
+    // 子が1件のディレクトリは連結して展開される。
+    harness.select_in_tree("local/");
+    harness.press_key("enter", None, Modifiers::none());
+    harness.select_in_tree("local/settings/secret.key");
+    assert_eq!(
+        harness.status_path().as_deref(),
+        Some("local/settings/secret.key [ignored: .git/info/exclude]")
+    );
+
+    for width in [360.0, 320.0] {
+        harness.resize(width, 420.0);
+        let status = harness.status_path().expect("a status path");
+        // 幅が足りなければ短い表記にするが、ファイル名と除外の規則は読める。
+        assert!(status.contains("secret.key ["), "{width}: {status}");
+        assert!(
+            status.ends_with(".git/info/exclude]") || status.ends_with("[git exclude]"),
+            "{width}: {status}"
+        );
+        assert!(harness.status_path_fits(), "{width}: {status}");
+        harness.capture(&format!("91_file_tree_narrow_note_{width}"));
+    }
 
     let _ = std::fs::remove_dir_all(&temp);
 }

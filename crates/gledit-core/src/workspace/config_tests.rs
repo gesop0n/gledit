@@ -11,7 +11,7 @@ use super::lifecycle_tests::{edit, status, text};
 use crate::effect::RequestId;
 use crate::{TaskSlot, WorkspaceEffect, WorkspaceEvent, parse_git_status, parse_unified_diff};
 
-const CONFIG_PATH: &str = "/config/gledit/config.toml";
+pub(super) const CONFIG_PATH: &str = "/config/gledit/config.toml";
 
 fn configured(config: &str) -> Workspace {
     let mut ws = Workspace::new();
@@ -54,7 +54,7 @@ fn finish(ws: &mut Workspace, request: RequestId, result: Result<Option<&str>, &
     });
 }
 
-fn reload(ws: &mut Workspace, config: &str) {
+pub(super) fn reload(ws: &mut Workspace, config: &str) {
     let request = request_reload(ws);
     finish(ws, request, Ok(Some(config)));
 }

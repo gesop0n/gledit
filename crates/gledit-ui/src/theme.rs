@@ -73,6 +73,8 @@ struct Palette {
     hint: u32,
     conflict: u32,
     deleted: u32,
+    // ignore対象の名前。通常の名前より薄くし、4.5:1に届かない背景では描画の前に調整する。
+    ignored: u32,
 }
 
 const MOCHA: Palette = Palette {
@@ -98,6 +100,7 @@ const MOCHA: Palette = Palette {
     hint: 0x94e2d5,
     conflict: 0xfab387,
     deleted: 0xf38ba8,
+    ignored: 0x7f849c,
 };
 
 const LATTE: Palette = Palette {
@@ -123,6 +126,7 @@ const LATTE: Palette = Palette {
     hint: 0x0d645b,
     conflict: 0xa84100,
     deleted: 0xc00d34,
+    ignored: 0x6c6f85,
 };
 
 /// プリセットの色。値は `0xRRGGBBAA`。
@@ -199,6 +203,7 @@ fn preset_color(palette: &Palette, color: ThemeColor) -> u32 {
         ThemeColor::DiagnosticHint => opaque(palette.hint),
         ThemeColor::StatusConflict => opaque(palette.conflict),
         ThemeColor::StatusDeleted => opaque(palette.deleted),
+        ThemeColor::IgnoredFile => opaque(palette.ignored),
     }
 }
 

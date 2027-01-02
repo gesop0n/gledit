@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use crate::display::display_width;
 use crate::effect::{DirectoryId, RequestId};
+use crate::exclude::ExclusionSource;
 use crate::file_tree_git::{FileTreeGitStatus, GitMarks};
 use crate::file_walk::{DirectoryEntry, DirectoryEntryKind, DirectoryListing};
 use crate::{FILE_TREE_INDENT, FILE_TREE_MARKER_COLUMNS};
@@ -38,6 +39,10 @@ pub struct FileTreeRow {
     pub kind: FileTreeRowKind,
     /// Gitの変更状態。ディレクトリでは配下の変更をまとめる（ADR-0033）。
     pub git: Option<FileTreeGitStatus>,
+    /// ignore規則の対象。配下の対象は親にまとめない（ADR-0060）。
+    pub ignored: bool,
+    /// `path` がプロジェクトの検索の対象から外れる場合の、その規則。
+    pub search_exclusion: Option<ExclusionSource>,
     /// 連結表示した行の先頭のディレクトリ。それ以外は `path` と同じ。
     pub(crate) head: PathBuf,
     /// `path` がシンボリックリンク。
@@ -299,10 +304,12 @@ impl FileTree {
         Some(directory)
     }
 
-    /// 子がディレクトリ1件だけの場合の、その名前。循環しないように、リンクは数えない。
-    fn single_child(&self, path: &Path) -> Option<&OsStr> {
+    /// 一覧に出る子がディレクトリ1件だけの場合の、その項目。循環しないように、リンクは数えない。
+    /// ignore規則の対象は、生成物を大量に読み込まないように、境界でもその中でも連結しない
+    /// （ADR-0060）。
+    fn single_child(&self, path: &Path) -> Option<&DirectoryEntry> {
         match self.directories.get(path)?.entries.as_deref()? {
-            [entry] if entry.kind == DirectoryEntryKind::Directory => Some(&entry.name),
+            [entry] if entry.kind == DirectoryEntryKind::Directory && !entry.ignored => Some(entry),
             _ => None,
         }
     }
@@ -313,10 +320,10 @@ impl FileTree {
         if path == self.top || !self.directories.get(path).is_some_and(|d| d.expanded) {
             return;
         }
-        let Some(name) = self.single_child(path) else {
+        let Some(entry) = self.single_child(path) else {
             return;
         };
-        let child = path.join(name);
+        let child = path.join(&entry.name);
         let directory = self.directory_mut(&child);
         directory.expanded = true;
         if directory.entries.is_some() {
@@ -405,16 +412,20 @@ impl FileTree {
                     depth,
                     kind: FileTreeRowKind::File,
                     git: None,
+                    ignored: entry.ignored,
+                    search_exclusion: entry.search_exclusion,
                     head,
                     symlink: entry.kind == DirectoryEntryKind::SymlinkFile,
                 });
                 continue;
             }
             let mut expanded = self.directories.get(&path).is_some_and(|d| d.expanded);
+            let mut search_exclusion = entry.search_exclusion;
             while let Some(child) = self.single_child(&path) {
                 name.push('/');
-                name.push_str(&child.to_string_lossy());
-                path.push(child);
+                name.push_str(&child.name.to_string_lossy());
+                path.push(&child.name);
+                search_exclusion = child.search_exclusion;
                 expanded &= self.directories.get(&path).is_some_and(|d| d.expanded);
             }
             // 連結した先は、リンクをたどらないため実ディレクトリになる。
@@ -425,6 +436,8 @@ impl FileTree {
                 depth,
                 kind: FileTreeRowKind::Directory { expanded },
                 git: None,
+                ignored: entry.ignored,
+                search_exclusion,
                 head,
                 symlink,
             });

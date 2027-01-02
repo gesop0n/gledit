@@ -60,6 +60,8 @@ mod editing_shortcuts_tests;
 #[cfg(test)]
 mod editing_tests;
 #[cfg(test)]
+mod exclusion_tests;
+#[cfg(test)]
 mod external_open_tests;
 #[cfg(test)]
 mod file_tree_git_tests;

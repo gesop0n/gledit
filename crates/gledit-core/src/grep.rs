@@ -6,16 +6,17 @@ use std::fs::File;
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use ignore::{DirEntry, Match};
+use ignore::DirEntry;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::buffer::TextSnapshot;
+use crate::exclude::SearchExcludes;
 use crate::file_io::{FileIoError, normalize_path};
-use crate::file_walk::{is_file, is_in_git_repository, walk};
+use crate::file_walk::{is_file, walk};
 use crate::regex_engine;
 use crate::search::{CANCEL_CHECK_LINES, LineMatcher, line_content};
 
@@ -77,14 +78,16 @@ pub struct GrepResult {
 
 /// `root` 以下のファイルから `query` を検索する。`query` が空なら何も返さない。`regex` なら
 /// `query` を正規表現として照合し、不正な場合と、正規表現で照合できない長さの行に当たった
-/// 場合は、理由だけを返す。`overlays` にあるファイルは、ディスクではなく未保存の本文を検索する。まだディスクにないファイルは、
-/// 保存すると走査の対象になるものだけを検索する。`cancel` が `true` になると途中で打ち切るため、
+/// 場合は、理由だけを返す。ignore規則と `excludes` に一致するファイルは除く。
+/// `overlays` にあるファイルは、ディスクではなく未保存の本文を検索する。まだディスクにない
+/// ファイルは、保存すると走査の対象になるものだけを検索する。`cancel` が `true` になると途中で打ち切るため、
 /// その結果は使わないこと。
 pub(crate) fn grep_project(
     root: &Path,
     query: &str,
     regex: bool,
     overlays: &[GrepOverlay],
+    excludes: &SearchExcludes,
     limit: usize,
     cancel: &AtomicBool,
 ) -> Result<GrepResult, FileIoError> {
@@ -100,7 +103,8 @@ pub(crate) fn grep_project(
             });
         }
     };
-    let walk = walk(root)?;
+    let rules = Arc::new(excludes.rules(root));
+    let walk = walk(root, &rules)?;
     let mut grep = Grep {
         matcher,
         limit,
@@ -114,7 +118,7 @@ pub(crate) fn grep_project(
         .filter(|overlay| !overlay.canonical_path.exists())
         .filter_map(|overlay| {
             let relative = overlay.canonical_path.strip_prefix(&canonical_root).ok()?;
-            (!is_excluded(&canonical_root, relative)).then_some((relative, overlay))
+            (!rules.excludes_new_file(relative)).then_some((relative, overlay))
         })
         .collect();
     new_files.sort_by_key(|&(relative, _)| relative);
@@ -330,57 +334,4 @@ fn overlay_for<'a>(entry: &DirEntry, overlays: &'a [GrepOverlay]) -> Option<&'a 
     overlays
         .iter()
         .find(|overlay| overlay.canonical_path == canonical)
-}
-
-/// 検索ルートからの相対パス `relative` にファイルを保存しても、走査の対象にならないか。
-pub(crate) fn is_excluded(root: &Path, relative: &Path) -> bool {
-    let in_repository = is_in_git_repository(root);
-    let mut path = root.to_path_buf();
-    let mut components = relative.components().peekable();
-    while let Some(component) = components.next() {
-        if component.as_os_str() == ".git" {
-            return true;
-        }
-        path.push(component);
-        if is_ignored(root, &path, components.peek().is_some(), in_repository) {
-            return true;
-        }
-    }
-    false
-}
-
-/// `path` を、走査と同じ優先順の無視規則（`.ignore`、`.gitignore`、`.git/info/exclude`、
-/// グローバルgitignore）で照合する。まだないパスは走査できないため、ここで調べる。
-fn is_ignored(root: &Path, path: &Path, is_dir: bool, in_repository: bool) -> bool {
-    let mut directories = Vec::new();
-    let mut repository = None;
-    for directory in path.ancestors().skip(1) {
-        directories.push(directory);
-        if directory.join(".git").exists() {
-            repository = Some(directory);
-            break;
-        }
-        if !in_repository && directory == root {
-            break;
-        }
-    }
-    let per_directory = [".ignore", ".gitignore"].into_iter().flat_map(|name| {
-        directories
-            .iter()
-            .map(move |directory| Gitignore::new(directory.join(name)).0)
-    });
-    let exclude = repository.into_iter().map(|repository| {
-        let mut builder = GitignoreBuilder::new(repository);
-        builder.add(repository.join(".git/info/exclude"));
-        builder.build().unwrap_or_else(|_| Gitignore::empty())
-    });
-    let global = std::iter::once_with(|| GitignoreBuilder::new(root).build_global().0);
-    for rules in per_directory.chain(exclude).chain(global) {
-        match rules.matched(path, is_dir) {
-            Match::Ignore(_) => return true,
-            Match::Whitelist(_) => return false,
-            Match::None => {}
-        }
-    }
-    false
 }

@@ -15,6 +15,7 @@ use super::{DiskState, LocationPickerKind, Overlay, PaneFocus, Workspace, absolu
 use crate::composition::Composition;
 use crate::display::fit_path;
 use crate::effect::{LspRequestSlot, RequestId, WorkspaceEffect};
+use crate::exclude::SearchExcludes;
 use crate::file_io::FileIoError;
 use crate::file_walk::FileListing;
 use crate::fuzzy::{Candidates, FuzzyMatcher};
@@ -661,6 +662,7 @@ impl Workspace {
 
     fn start_listing(&mut self) {
         let root = self.workspace_root();
+        let excludes = SearchExcludes::new(self.config());
         let request = self.alloc_request_id();
         let cancel = Arc::new(AtomicBool::new(false));
         let Some(picker) = &mut self.picker else {
@@ -674,6 +676,7 @@ impl Workspace {
         self.effects.push(WorkspaceEffect::ListFiles {
             request,
             root,
+            excludes,
             limit: FILE_LIMIT,
             cancel,
         });
@@ -826,6 +829,7 @@ impl Workspace {
     fn start_grep(&mut self, keep_selection: bool) {
         let root = self.workspace_root();
         let overlays = self.grep_overlays();
+        let excludes = SearchExcludes::new(self.config());
         let searched = self.document_revisions();
         let request = self.alloc_request_id();
         let Some(picker) = &mut self.picker else {
@@ -858,6 +862,7 @@ impl Workspace {
             query: picker.query.clone(),
             regex: picker.regex,
             overlays,
+            excludes,
             limit: GREP_HIT_LIMIT,
             cancel,
         });

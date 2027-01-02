@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use super::{PaneFocus, Workspace, absolute, indent_for};
 use crate::DocumentId;
 use crate::effect::{RequestId, WorkspaceEffect};
+use crate::exclude::DirectoryFilter;
 use crate::file_io::{FileIoError, FileMeta};
 use crate::file_operation::{
     EntryKind, FileOperation, FileOperationResult, OpenPath, Renamed, rebase,
@@ -92,7 +93,8 @@ impl Default for Metrics {
 pub(super) struct FileTreeState {
     open: bool,
     tree: Option<FileTree>,
-    show_hidden: bool,
+    /// `.` キーで切り替えた、ignore規則の対象の表示。`None` は設定の指定に従う。
+    show_ignored: Option<bool>,
     /// 利用者が指定した幅。表示する幅は、ウィンドウに合わせて狭めることがある。
     width: f32,
     metrics: Metrics,
@@ -115,7 +117,7 @@ impl Default for FileTreeState {
         Self {
             open: false,
             tree: None,
-            show_hidden: false,
+            show_ignored: None,
             width: FILE_TREE_DEFAULT_WIDTH,
             metrics: Metrics::default(),
             selected: None,
@@ -170,6 +172,29 @@ impl FileTreeState {
         self.index = index;
         self.selected = self.rows().get(index).map(|row| row.path.clone());
         self.show_selection();
+    }
+
+    /// 非表示になるignore規則の対象の行を選んでいれば、表示し続ける最寄りの親の行を選ぶ。
+    /// 親の行がなければ、選択は変えない。
+    fn leave_ignored_rows(&mut self) {
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        let Some(mut row) = self.selected_row() else {
+            return;
+        };
+        if !row.ignored {
+            return;
+        }
+        let mut index = self.index;
+        while row.ignored {
+            let Some(parent) = row.head.parent().and_then(|parent| tree.row_of(parent)) else {
+                return;
+            };
+            index = parent;
+            row = &tree.rows()[parent];
+        }
+        self.select(index);
     }
 
     fn is_selection_visible(&self) -> bool {
@@ -462,12 +487,43 @@ impl Workspace {
         }
     }
 
+    /// ignore規則の対象を表示するか。
+    fn shows_ignored(&self) -> bool {
+        self.file_tree
+            .show_ignored
+            .unwrap_or(self.settings.config().file_tree.show_ignored)
+    }
+
+    /// `.`。ignore規則の対象の表示を切り替える。検索の対象は変えない（ADR-0060）。
+    fn toggle_ignored_entries(&mut self) {
+        let show = !self.shows_ignored();
+        self.file_tree.show_ignored = Some(show);
+        if !show {
+            self.file_tree.leave_ignored_rows();
+        }
+        self.file_tree.reveal = true;
+        self.reload_file_tree();
+    }
+
+    /// 除外の規則の設定が変わった後に呼ぶ。`show_ignored_changed` なら、`.` キーでの切り替えを
+    /// 捨てて設定の指定に従う。
+    pub(super) fn apply_file_tree_exclusions(&mut self, show_ignored_changed: bool) {
+        if show_ignored_changed {
+            self.file_tree.show_ignored = None;
+        }
+        if !self.shows_ignored() {
+            self.file_tree.leave_ignored_rows();
+        }
+        self.reload_file_tree();
+    }
+
     fn read_directories(&mut self, paths: Vec<PathBuf>) {
         // 閉じている間は走査しない（ADR-0033）。保存の完了や、閉じる前に始めた読み込みとファイル
         // 操作の結果からも呼ばれる。開き直すと、読み込んだことのあるディレクトリを読み直す。
         if !self.file_tree.open {
             return;
         }
+        let filter = DirectoryFilter::new(self.settings.config(), self.shows_ignored());
         for path in paths {
             let request = self.alloc_request_id();
             let Some(tree) = &mut self.file_tree.tree else {
@@ -479,7 +535,7 @@ impl Workspace {
                 directory,
                 root: tree.root().to_path_buf(),
                 path,
-                show_hidden: self.file_tree.show_hidden,
+                filter: filter.clone(),
             });
         }
     }
@@ -612,11 +668,7 @@ impl Workspace {
             KeyCode::Char('a') => self.start_creating(),
             KeyCode::Char('R') => self.start_renaming(),
             KeyCode::Char('d') => self.confirm_deleting(),
-            KeyCode::Char('.') => {
-                state.show_hidden = !state.show_hidden;
-                state.reveal = true;
-                self.reload_file_tree();
-            }
+            KeyCode::Char('.') => self.toggle_ignored_entries(),
             KeyCode::Char(']') => self.narrow_to_selection(),
             KeyCode::Char('-') => self.widen_to_parent(),
             KeyCode::Char('>') => self.resize_file_tree(FILE_TREE_WIDTH_STEP),

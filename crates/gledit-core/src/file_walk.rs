@@ -4,10 +4,12 @@
 use std::ffi::OsString;
 use std::fs::FileType;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ignore::{DirEntry, Walk, WalkBuilder};
 
+use crate::exclude::{DirectoryFilter, ExclusionSource, SearchExcludes, SearchRules};
 use crate::file_io::{FileIoError, normalize_path};
 
 /// ディレクトリの直下の項目の種類。
@@ -32,6 +34,10 @@ impl DirectoryEntryKind {
 pub struct DirectoryEntry {
     pub name: OsString,
     pub kind: DirectoryEntryKind,
+    /// ignore規則の対象。上位のディレクトリが対象の場合を含む（ADR-0060）。
+    pub ignored: bool,
+    /// プロジェクトの検索の対象から外れる場合の、その規則。
+    pub search_exclusion: Option<ExclusionSource>,
 }
 
 /// 1つのディレクトリの直下。
@@ -52,52 +58,59 @@ pub struct FileListing {
     pub truncated: bool,
 }
 
-/// `root` 以下を、ファイル名順の深さ優先でたどる。`.gitignore` とグローバルgitignoreに一致する
-/// ものと `.git` は除き、隠しファイルは含める。
-pub(crate) fn walk(root: &Path) -> Result<Walk, FileIoError> {
+/// `root` 以下を、ファイル名順の深さ優先でたどる。`rules` で除外するものは除き、隠しファイルは
+/// 含める。
+pub(crate) fn walk(root: &Path, rules: &Arc<SearchRules>) -> Result<Walk, FileIoError> {
     // 走査の途中のエラーは読めない項目を飛ばすだけなので、ルートが読めるかは先に確かめる。
     std::fs::read_dir(root)?;
 
-    Ok(builder(root)
-        .filter_entry(|entry| entry.file_name() != ".git")
+    let rules = Arc::clone(rules);
+    let base = root.to_path_buf();
+    Ok(WalkBuilder::new(root)
+        // ignore規則は `rules` で適用する。
+        .standard_filters(false)
+        .filter_entry(move |entry| {
+            let is_dir = entry.file_type().is_some_and(|kind| kind.is_dir());
+            let excluded = entry
+                .path()
+                .strip_prefix(&base)
+                .is_ok_and(|relative| rules.excludes(relative, is_dir));
+            !(excluded || entry.path_is_symlink() && rules.excludes_link_target(entry.path()))
+        })
         .sort_by_file_name(std::cmp::Ord::cmp)
         .build())
 }
 
-/// `root` 以下を、gitignoreを適用してたどる。隠しファイルは含める。
-fn builder(root: &Path) -> WalkBuilder {
-    let mut builder = WalkBuilder::new(root);
-    // `ignore` は `require_git(false)` にするとリポジトリの境界でも上位の `.gitignore` を
-    // 読み続けるため、リポジトリの外でだけ指定し、`root` より上位は読まない。
-    if !is_in_git_repository(root) {
-        builder.require_git(false).parents(false);
-    }
-    builder
-        .hidden(false)
-        // グローバルgitignoreのパス指定を、プロセスのカレントディレクトリではなく検索ルートを
-        // 基準に照合する。
-        .current_dir(root);
-    builder
-}
-
-/// `directory` の直下を読む。`show_hidden` でなければ、隠しファイルと、`root` から見た
-/// gitignoreに一致するものを除く。
+/// `directory` の直下を読む。`filter` で出さない項目は除き、残りには検索の対象から外す規則を
+/// 付ける。
 pub(crate) fn read_directory(
     root: &Path,
     directory: &Path,
-    show_hidden: bool,
+    filter: &DirectoryFilter,
 ) -> Result<DirectoryListing, FileIoError> {
     let read = std::fs::read_dir(directory)?;
-    let mut entries: Vec<DirectoryEntry> = if show_hidden {
-        read.filter_map(Result::ok)
-            .filter_map(|entry| {
-                let kind = entry.file_type().ok()?;
-                Some(directory_entry(&entry.path(), entry.file_name(), kind))
+    let mut rules = filter.entry_rules(root, directory);
+    let mut entries: Vec<DirectoryEntry> = read
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let kind = entry.file_type().ok()?;
+            if rules.hides(&name, kind) {
+                return None;
+            }
+            let search_exclusion = rules.exclusion(&name, kind.is_dir());
+            let ignored = search_exclusion.is_some_and(ExclusionSource::is_ignore_rule);
+            if ignored && !filter.shows_ignored() {
+                return None;
+            }
+            Some(DirectoryEntry {
+                kind: entry_kind(&entry.path(), kind),
+                name,
+                ignored,
+                search_exclusion,
             })
-            .collect()
-    } else {
-        visible_entries(root, directory)
-    };
+        })
+        .collect();
     entries.sort_by_cached_key(|entry| {
         (
             !entry.kind.is_directory(),
@@ -111,47 +124,8 @@ pub(crate) fn read_directory(
     })
 }
 
-/// 途中のディレクトリの `.gitignore` を適用するため、`root` から `directory` までの経路だけを
-/// たどる。
-fn visible_entries(root: &Path, directory: &Path) -> Vec<DirectoryEntry> {
-    // `ignore` はシンボリックリンクの先をたどらないため、経路にリンクがあればそこから始める。
-    let start = directory
-        .ancestors()
-        .take_while(|&ancestor| ancestor != root && ancestor.starts_with(root))
-        .find(|ancestor| ancestor.is_symlink())
-        .unwrap_or(root);
-    let depth = directory
-        .strip_prefix(start)
-        .map_or(0, |rest| rest.components().count())
-        + 1;
-    let target = directory.to_path_buf();
-    builder(start)
-        .max_depth(Some(depth))
-        .filter_entry(move |entry| {
-            if entry.depth() == 0 {
-                true
-            } else if entry.path().parent() == Some(&target) {
-                !entry.file_name().as_encoded_bytes().starts_with(b".")
-            } else {
-                target.starts_with(entry.path())
-            }
-        })
-        .build()
-        .filter_map(Result::ok)
-        .filter(|entry| entry.depth() == depth)
-        .filter_map(|entry| {
-            let kind = entry.file_type()?;
-            Some(directory_entry(
-                entry.path(),
-                entry.file_name().to_os_string(),
-                kind,
-            ))
-        })
-        .collect()
-}
-
-fn directory_entry(path: &Path, name: OsString, kind: FileType) -> DirectoryEntry {
-    let kind = if kind.is_dir() {
+fn entry_kind(path: &Path, kind: FileType) -> DirectoryEntryKind {
+    if kind.is_dir() {
         DirectoryEntryKind::Directory
     } else if kind.is_symlink() {
         if path.is_dir() {
@@ -161,18 +135,18 @@ fn directory_entry(path: &Path, name: OsString, kind: FileType) -> DirectoryEntr
         }
     } else {
         DirectoryEntryKind::File
-    };
-    DirectoryEntry { name, kind }
+    }
 }
 
 /// `root` 以下のファイルを列挙する。対象は [`walk`] と同じ。`cancel` が `true` になった場合は
 /// 途中で打ち切る。
 pub(crate) fn list_files(
     root: &Path,
+    excludes: &SearchExcludes,
     limit: usize,
     cancel: &AtomicBool,
 ) -> Result<FileListing, FileIoError> {
-    let walk = walk(root)?;
+    let walk = walk(root, &Arc::new(excludes.rules(root)))?;
     let mut listing = FileListing::default();
     for entry in walk {
         if cancel.load(Ordering::Relaxed) {
@@ -194,12 +168,6 @@ pub(crate) fn list_files(
         listing.files.push(path.to_path_buf());
     }
     Ok(listing)
-}
-
-/// `ignore` が上位の `.gitignore` を探すときと同じく、シンボリックリンクを解決してから調べる。
-pub(crate) fn is_in_git_repository(root: &Path) -> bool {
-    root.canonicalize()
-        .is_ok_and(|root| root.ancestors().any(|dir| dir.join(".git").exists()))
 }
 
 /// 通常のファイルと、ファイルを指すシンボリックリンク。

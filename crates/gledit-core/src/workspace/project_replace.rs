@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::Workspace;
 use crate::command_history::SearchMode;
 use crate::effect::{RequestId, WorkspaceEffect};
+use crate::exclude::SearchExcludes;
 use crate::multi_edit::{FileEdits, SourceEdits};
 use crate::project_replace::{
     ProjectReplaceError, ReplacePreview, ReplacePreviewFile, ReplacePreviewId, ReplaceScan,
@@ -171,6 +172,19 @@ impl Workspace {
             self.report_replace_failure(&error.to_string());
             return;
         }
+        // 一部の指定を無視して走査すると、除外するはずのファイルも置き換える。
+        let config = self.config();
+        if let Some(problem) = config
+            .files
+            .invalid
+            .first()
+            .or(config.search.invalid.first())
+        {
+            let reason = format!("invalid exclude setting in config: {problem}");
+            self.report_replace_failure(&reason);
+            return;
+        }
+        let excludes = SearchExcludes::new(config);
         let documents = self
             .document_ids()
             .into_iter()
@@ -194,6 +208,7 @@ impl Workspace {
                 root: self.workspace_root(),
                 spec: spec.clone(),
                 documents,
+                excludes,
             },
             cancel: cancel.clone(),
         });

@@ -61,9 +61,16 @@ impl GleditAppView {
         let (location, positions) = self.status_labels(disk_flag);
         let tree = self.workspace.file_tree();
         let confirm_delete = tree.as_ref().and_then(|tree| tree.confirm_delete.clone());
-        let tree_path = tree
-            .filter(|tree| tree.focused)
-            .and_then(|tree| tree.selected_path);
+        // 選択中のパスと、検索の対象から外れる理由の注記（ADR-0060）。注記は長い表記から順に持つ。
+        let tree_path = tree.filter(|tree| tree.focused).and_then(|tree| {
+            let notes = tree
+                .selected
+                .and_then(|index| tree.rows[index].search_exclusion)
+                .map_or_else(Vec::new, |source| {
+                    [&[source.note()][..], &source.short_notes()].concat()
+                });
+            Some((tree.selected_path?, notes))
+        });
         self.layout.status_path = None;
         self.layout.status_path_area = None;
         self.layout.status_position = None;
@@ -104,8 +111,17 @@ impl GleditAppView {
             .map_or(0.0, |branch| text_width(window, branch) + 2.0 * SPACE_LG_PX);
         let narrow = window_width < STATUS_END_MIN_WIDTH_PX;
         let end = (!narrow || !(confirming || replacing)).then(|| {
+            // 除外の規則が分かる注記とファイル名が中央に収まるように、その幅も除いて位置の表記を選ぶ。
+            let note_width = tree_path
+                .as_ref()
+                .filter(|_| !center_first)
+                .and_then(|(path, notes)| {
+                    let text = format!("{} {}", shortest_path(path), notes.get(1)?);
+                    Some(SPACE_LG_PX + text_width(window, &text))
+                })
+                .unwrap_or(0.0);
             // ステータスバーの左右の余白、モードの表示、右端の表示との間隔、ブランチ名を除いた幅。
-            let width = window_width - 3.0 * SPACE_LG_PX - mode_width - branch_width;
+            let width = window_width - 3.0 * SPACE_LG_PX - mode_width - branch_width - note_width;
             self.status_end(window, positions, git_focus, width)
         });
         let branch = self.layout.status_branch.clone().map(|branch| {
@@ -127,8 +143,8 @@ impl GleditAppView {
             fitted_path_element(view, "Delete ", path, "? (y/N)").into_any_element()
         } else if let Some(msg) = self.workspace.status_message() {
             single_line(msg.to_string())
-        } else if let Some(path) = tree_path {
-            fitted_path_element(view, "", path, "").into_any_element()
+        } else if let Some((path, notes)) = tree_path {
+            fitted_element(view, move |fits| fit_annotated(&path, &notes, fits)).into_any_element()
         } else if let Some(msg) = self.workspace.diagnostic_message() {
             // ディスクとの食い違いの印は、長いメッセージで切れないように前に置く。
             single_line(match disk_flag.trim_start() {
@@ -382,6 +398,25 @@ fn single_line(text: String) -> AnyElement {
         .into_any_element()
 }
 
+/// ファイル名を残して、上位のディレクトリを `…` にした `path`。ディレクトリがなければそのまま。
+fn shortest_path(path: &str) -> String {
+    // ディレクトリの末尾の `/` は、名前に含める。
+    let name_start = path.strip_suffix('/').unwrap_or(path).rfind('/');
+    name_start.map_or_else(|| path.to_string(), |at| format!("…{}", &path[at..]))
+}
+
+/// `path` の後に `notes`（長い表記から順）の1つを添えて、`fits` を満たすように収める。ファイル名を
+/// 省略せずに添えられる最初の注記を選び、どれも添えられなければ最後の注記にする。
+fn fit_annotated(path: &str, notes: &[&str], fits: impl Fn(&str) -> bool) -> String {
+    let shortest = shortest_path(path);
+    let suffix = notes
+        .iter()
+        .find(|note| fits(&format!("{shortest} {note}")))
+        .or(notes.last())
+        .map_or_else(String::new, |note| format!(" {note}"));
+    fit_framed("", path, &suffix, fits)
+}
+
 /// 残りの幅に収まるようにパスの左側を省略して、ステータスバーに1行で描画する。
 fn fitted_path_element(
     view: Entity<GleditAppView>,
@@ -390,6 +425,14 @@ fn fitted_path_element(
     suffix: impl Into<Cow<'static, str>>,
 ) -> Canvas<ShapedLine> {
     let suffix = suffix.into();
+    fitted_element(view, move |fits| fit_framed(prefix, &path, &suffix, fits))
+}
+
+/// ステータスバーの残りの幅を調べる関数を `fit` に渡して、返った文字列を1行で描画する。
+fn fitted_element(
+    view: Entity<GleditAppView>,
+    fit: impl FnOnce(&dyn Fn(&str) -> bool) -> String + 'static,
+) -> Canvas<ShapedLine> {
     canvas(
         move |bounds, window, _cx| {
             let style = window.text_style();
@@ -400,9 +443,7 @@ fn fitted_path_element(
                     .text_system()
                     .shape_line(SharedString::from(text), font_size, &[run], None)
             };
-            let text = fit_framed(prefix, &path, &suffix, |text| {
-                shape(text.to_string()).width() <= bounds.size.width
-            });
+            let text = fit(&|text| shape(text.to_string()).width() <= bounds.size.width);
             shape(text)
         },
         move |bounds, shaped, window, cx| {
@@ -427,4 +468,30 @@ fn fitted_path_element(
     )
     .flex_1()
     .h(px(COMMAND_LINE_HEIGHT_PX))
+}
+
+#[cfg(test)]
+mod tests {
+    use gledit_core::ExclusionSource;
+
+    use super::fit_annotated;
+
+    #[test]
+    fn a_narrow_status_bar_shortens_the_exclusion_note_before_the_file_name() {
+        let source = ExclusionSource::GitExclude;
+        let notes = [&[source.note()][..], &source.short_notes()].concat();
+        let within = |columns: usize| move |text: &str| text.chars().count() <= columns;
+        let fit = |columns| fit_annotated("config/local/secret.key", &notes, within(columns));
+
+        assert_eq!(
+            fit(52),
+            "config/local/secret.key [ignored: .git/info/exclude]"
+        );
+        assert_eq!(fit(41), "…/secret.key [ignored: .git/info/exclude]");
+        assert_eq!(fit(40), "config/local/secret.key [git exclude]");
+        assert_eq!(fit(26), "…/secret.key [git exclude]");
+        assert_eq!(fit(22), "…/secret.key [ignored]");
+        // どの注記もファイル名と並ばない幅では、最も短い注記を残してファイル名を省略する。
+        assert_eq!(fit(16), "…t.key [ignored]");
+    }
 }

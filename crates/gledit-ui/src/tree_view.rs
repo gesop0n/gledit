@@ -15,7 +15,7 @@ use gpui::{
 
 use crate::GleditAppView;
 use crate::canvas::{LinePainter, paint_text};
-use crate::contrast::{ROW_SURFACES, status_text};
+use crate::contrast::{ROW_SURFACES, Surface, status_text};
 use crate::git_view::{accent_color, printable, shape_chrome};
 use crate::icons::{IconPack, PlacedIcon};
 use crate::layout::EditorLayout;
@@ -331,7 +331,8 @@ impl Painter<'_> {
             if y >= bounds.bottom() {
                 break;
             }
-            if tree.selected == Some(index) {
+            let selected = tree.selected == Some(index);
+            if selected {
                 let height = line_height.min(bounds.bottom() - y);
                 let background = if tree.focused {
                     ThemeColor::SelectedRow
@@ -347,7 +348,12 @@ impl Painter<'_> {
             let origin = point(text_left - px(tree.scroll_left), y);
             self.indent_guides(row.depth, origin);
             let indent = px(row.depth as f32 * FILE_TREE_INDENT);
-            self.row(row, point(origin.x + indent, y), right);
+            let surface = match (selected, tree.focused) {
+                (false, _) => &ROW_SURFACES[..1],
+                (true, true) => &ROW_SURFACES[1..2],
+                (true, false) => &ROW_SURFACES[2..],
+            };
+            self.row(row, point(origin.x + indent, y), right, surface);
         }
     }
 
@@ -400,7 +406,14 @@ impl Painter<'_> {
         }
     }
 
-    fn row(&mut self, row: &FileTreeRow, origin: Point<Pixels>, right: Pixels) {
+    /// `surface` は、この行の背景。
+    fn row(
+        &mut self,
+        row: &FileTreeRow,
+        origin: Point<Pixels>,
+        right: Pixels,
+        surface: &[Surface],
+    ) {
         let marker = match row.kind {
             FileTreeRowKind::Directory { expanded: true } => "▾",
             FileTreeRowKind::Directory { expanded: false } => "▸",
@@ -424,20 +437,12 @@ impl Painter<'_> {
             icon_origin.x + px(FILE_TREE_ICON_SIZE + FILE_TREE_ICON_GAP),
             origin.y,
         );
-        let color = row.git.map_or_else(
-            || self.text_color(ThemeColor::Text),
-            |status| {
-                let key = git_color(status);
-                let color = self.theme.color(key);
-                Hsla::from(status_text(
-                    self.theme,
-                    self.config,
-                    key,
-                    color,
-                    ROW_SURFACES,
-                ))
-            },
-        );
+        let color = match row.git {
+            Some(status) => self.readable_color(git_color(status), ROW_SURFACES),
+            // 選択行に合わせて濃くすると通常の行と見分けにくくなるため、行の背景ごとに調整する。
+            None if row.ignored => self.readable_color(ThemeColor::IgnoredFile, surface),
+            None => self.text_color(ThemeColor::Text),
+        };
         let glyphs = self.shape(&row.label(), name_origin, right, color);
         self.prepaint.rows.extend(glyphs);
     }
@@ -450,6 +455,12 @@ impl Painter<'_> {
 
     fn text_color(&self, color: ThemeColor) -> Hsla {
         Hsla::from(self.theme.color(color))
+    }
+
+    /// `surfaces` の上で読める明暗差にした `key` の色。
+    fn readable_color(&self, key: ThemeColor, surfaces: &[Surface]) -> Hsla {
+        let color = self.theme.color(key);
+        Hsla::from(status_text(self.theme, self.config, key, color, surfaces))
     }
 
     /// `origin` から `right` までに一部でも見える分の文字を配置する。

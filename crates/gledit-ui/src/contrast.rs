@@ -10,7 +10,7 @@ use crate::theme::Theme;
 pub const MIN_CONTRAST: f32 = 4.5;
 
 /// 背景の重なり。下から順に並べる。
-type Surface = &'static [ThemeColor];
+pub type Surface = &'static [ThemeColor];
 
 /// ファイルツリーとGitの変更一覧の、行の背景。
 pub const ROW_SURFACES: &[Surface] = &[
@@ -153,6 +153,44 @@ mod tests {
                     assert_eq!(shown, theme.color(key), "{key:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn ignored_file_names_are_readable_and_dimmer_than_other_names_on_every_row() {
+        for preset in [ThemePreset::CatppuccinMocha, ThemePreset::CatppuccinLatte] {
+            let mut config = ThemeConfig {
+                preset,
+                colors: Default::default(),
+            };
+            let theme = Theme::new(&config);
+            let key = ThemeColor::IgnoredFile;
+            for surface in ROW_SURFACES {
+                let surfaces = std::slice::from_ref(surface);
+                let shown = status_text(&theme, &config, key, theme.color(key), surfaces);
+                let background = surface
+                    .iter()
+                    .fold(theme.color(ThemeColor::Background), |below, &layer| {
+                        below.blend(theme.color(layer))
+                    });
+
+                let ratio = contrast(drawn(shown), drawn(background));
+                let normal = contrast(drawn(theme.color(ThemeColor::Text)), drawn(background));
+
+                assert!(ratio >= 4.5, "{preset:?} on {surface:?}: {ratio}");
+                assert!(
+                    ratio < normal,
+                    "{preset:?} on {surface:?}: {ratio} {normal}"
+                );
+            }
+
+            config.colors.insert(key, 0x808080ff);
+            let chosen = Theme::new(&config);
+            assert_eq!(
+                status_text(&chosen, &config, key, chosen.color(key), ROW_SURFACES),
+                rgba(0x808080ff),
+                "{preset:?}"
+            );
         }
     }
 

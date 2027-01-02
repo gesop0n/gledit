@@ -2,27 +2,28 @@ use std::fs;
 use std::path::Path;
 
 use super::Workspace;
+use super::config_tests::{CONFIG_PATH, reload};
 use super::editing_tests::{TempDir, press, run_effects, type_keys};
 use super::lifecycle_tests::{active_title, deliver, perform, read, status, text, titles};
-use super::picker_tests::{project, write};
+use super::picker_tests::{labels, project, write};
 use crate::vim::KeyEvent;
 use crate::{
-    FILE_TREE_DEFAULT_WIDTH, FILE_TREE_MIN_WIDTH, Focus, Overlay, PaneFocus, PaneTree,
-    WorkspaceEvent,
+    ExclusionSource, FILE_TREE_DEFAULT_WIDTH, FILE_TREE_MIN_WIDTH, FileTreeRowKind, Focus, Overlay,
+    PaneFocus, PaneTree, WorkspaceEvent,
 };
 
 const EDITOR: Focus = Focus::Pane(PaneFocus::Editor);
 const TREE: Focus = Focus::Pane(PaneFocus::FileTree);
 
 /// `dir` を作業ディレクトリにして、サイドバーを開く。
-fn tree_in(dir: &TempDir) -> Workspace {
+pub(super) fn tree_in(dir: &TempDir) -> Workspace {
     let mut ws = Workspace::new_in_directory(&dir.0);
     press(&mut ws, " e");
     ws
 }
 
 /// サイドバーの行。ディレクトリは展開の状態を `▾` / `▸` で示し、段ごとに2字下げる。
-fn rows(ws: &Workspace) -> Vec<String> {
+pub(super) fn rows(ws: &Workspace) -> Vec<String> {
     let view = ws.file_tree().expect("the sidebar is shown");
     view.rows
         .iter()
@@ -37,6 +38,64 @@ fn rows(ws: &Workspace) -> Vec<String> {
             }
         })
         .collect()
+}
+
+/// [`rows`] のうち、ignore規則の対象に `~` を付けた行。
+pub(super) fn marked_rows(ws: &Workspace) -> Vec<String> {
+    let view = ws.file_tree().expect("the sidebar is shown");
+    rows(ws)
+        .into_iter()
+        .zip(view.rows)
+        .map(|(line, row)| {
+            if row.ignored {
+                format!("{line} ~")
+            } else {
+                line
+            }
+        })
+        .collect()
+}
+
+/// 各行の名前と、ステータスバーに添える除外の理由。
+fn reasons(ws: &Workspace) -> Vec<(&str, Option<&'static str>)> {
+    let view = ws.file_tree().expect("the sidebar is shown");
+    view.rows
+        .iter()
+        .map(|row| {
+            (
+                row.name.as_str(),
+                row.search_exclusion.map(ExclusionSource::note),
+            )
+        })
+        .collect()
+}
+
+/// 折りたたんだディレクトリがなくなるまで展開する。
+pub(super) fn expand_all(ws: &mut Workspace) {
+    loop {
+        let view = ws.file_tree().expect("the sidebar is shown");
+        let collapsed = view
+            .rows
+            .iter()
+            .position(|row| row.kind == FileTreeRowKind::Directory { expanded: false });
+        let Some(index) = collapsed else {
+            return;
+        };
+        press(ws, "gg");
+        for _ in 0..index {
+            press(ws, "j");
+        }
+        press(ws, "\n");
+    }
+}
+
+/// ファイル検索に並ぶパス。
+fn searched_files(ws: &mut Workspace) -> Vec<String> {
+    press(ws, " f");
+    let mut files = labels(ws);
+    press(ws, "\x1b");
+    files.sort();
+    files
 }
 
 fn selected(ws: &Workspace) -> String {
@@ -127,7 +186,7 @@ fn ctrl_w_moves_between_the_sidebar_and_the_leftmost_pane() {
 }
 
 #[test]
-fn directories_come_first_and_ignored_and_hidden_entries_wait_for_the_dot_key() {
+fn directories_come_first_and_the_dot_key_hides_only_ignored_entries() {
     let dir = project(&[
         "b.txt",
         "A.txt",
@@ -139,27 +198,246 @@ fn directories_come_first_and_ignored_and_hidden_entries_wait_for_the_dot_key() 
     write(&dir, ".gitignore", "target/\n*.log\n");
     write(&dir, ".env", "");
     let mut ws = tree_in(&dir);
-    let visible = ["▸ Alpha", "▸ zeta", "A.txt", "b.txt"];
-    assert_eq!(rows(&ws), visible);
+    let all = [
+        "▸ Alpha",
+        "▸ target ~",
+        "▸ zeta",
+        ".env",
+        ".gitignore",
+        "A.txt",
+        "b.txt",
+        "debug.log ~",
+    ];
+    assert_eq!(marked_rows(&ws), all);
 
     press(&mut ws, ".");
     assert_eq!(
         rows(&ws),
-        [
-            "▸ .git",
-            "▸ Alpha",
-            "▸ target",
-            "▸ zeta",
-            ".env",
-            ".gitignore",
-            "A.txt",
-            "b.txt",
-            "debug.log"
-        ]
+        ["▸ Alpha", "▸ zeta", ".env", ".gitignore", "A.txt", "b.txt"]
     );
 
     press(&mut ws, ".");
-    assert_eq!(rows(&ws), visible);
+    assert_eq!(marked_rows(&ws), all);
+}
+
+#[test]
+fn hiding_ignored_entries_moves_the_selection_to_the_nearest_shown_parent() {
+    let dir = project(&["src/out/deep/gen.rs", "src/out/deep/more.rs", "src/main.rs"]);
+    write(&dir, ".gitignore", "out/\n");
+    let mut ws = tree_in(&dir);
+    let searched = searched_files(&mut ws);
+    ws.handle_key(KeyEvent::ctrl_char('w'));
+    press(&mut ws, "h");
+    for label in ["src/", "src/out/", "src/out/deep/"] {
+        select(&mut ws, label);
+        press(&mut ws, "\n");
+    }
+    select(&mut ws, "src/out/deep/gen.rs");
+
+    press(&mut ws, ".");
+
+    assert_eq!(rows(&ws), ["▾ src", "  main.rs", ".gitignore"]);
+    assert_eq!(selected(&ws), "src/");
+    assert_eq!(searched_files(&mut ws), searched);
+}
+
+#[test]
+fn compact_folders_stop_at_ignored_directories_and_never_expand_inside_them() {
+    let dir = project(&[
+        "logs/cache/day/a.log",
+        "src/core/lib.rs",
+        "target/debug/app",
+    ]);
+    write(&dir, ".gitignore", "logs/cache/\ntarget/\n");
+    let mut ws = tree_in(&dir);
+
+    for label in ["logs/", "src/", "target/"] {
+        select(&mut ws, label);
+        press(&mut ws, "\n");
+    }
+
+    assert_eq!(
+        marked_rows(&ws),
+        [
+            "▾ logs",
+            "  ▸ cache ~",
+            "▾ src/core",
+            "  lib.rs",
+            "▾ target ~",
+            "  ▸ debug ~",
+            ".gitignore",
+        ]
+    );
+}
+
+#[test]
+fn rows_tell_which_rule_keeps_them_out_of_the_search() {
+    let dir = project(&[
+        "docs/a.md",
+        "build.log",
+        "kept.txt",
+        "notes.tmp",
+        "secret.key",
+    ]);
+    write(&dir, ".gitignore", "*.log\n");
+    write(&dir, ".ignore", "*.tmp\n");
+    write(&dir, ".git/info/exclude", "*.key\n");
+    let mut ws = Workspace::new_in_directory(&dir.0);
+    ws.load_startup_config(Ok(Some("[search]\nexclude = ['docs']\n".to_string())));
+    press(&mut ws, " e\n");
+
+    assert_eq!(
+        reasons(&ws),
+        [
+            ("docs", Some("[excluded: search]")),
+            ("a.md", Some("[excluded: search]")),
+            (".gitignore", None),
+            (".ignore", None),
+            ("build.log", Some("[ignored: .gitignore]")),
+            ("kept.txt", None),
+            ("notes.tmp", Some("[ignored: .ignore]")),
+            ("secret.key", Some("[ignored: .git/info/exclude]")),
+        ]
+    );
+    // `[search].exclude` はファイル検索の指定のため、薄く表示しない。
+    assert_eq!(
+        marked_rows(&ws)[..2],
+        ["▾ docs".to_string(), "  a.md".to_string()]
+    );
+}
+
+/// 作業ツリーの `.git` がファイルで、`info/exclude` が別の共通ディレクトリにある場合も、ネストした
+/// リポジトリの境界も、走査と同じ判定になる。
+#[test]
+fn the_tree_marks_as_ignored_exactly_what_the_search_skips() {
+    let outer = TempDir::new();
+    let common = outer.0.join("repository.git");
+    write(&outer, "repository.git/info/exclude", "excluded.txt\n");
+    write(&outer, "repository.git/worktrees/wt/commondir", "../..\n");
+    let pointer = format!("gitdir: {}\n", common.join("worktrees/wt").display());
+    write(&outer, "work/.git", &pointer);
+    write(&outer, "work/.gitignore", "*.bak\nnode_modules\n");
+    write(&outer, "work/sub/.gitignore", "*.log\n!keep.log\n");
+    for name in [
+        "excluded.txt",
+        "old.bak",
+        "node_modules/pkg/index.js",
+        "sub/drop.log",
+        "sub/keep.log",
+        "sub/deep/trace.log",
+        "vendor/lib/.git/HEAD",
+        "vendor/lib/old.bak",
+    ] {
+        write(&outer, &format!("work/{name}"), "");
+    }
+    let root = outer.0.join("work");
+    let mut ws = Workspace::new_in_directory(&root);
+    press(&mut ws, " e");
+    expand_all(&mut ws);
+
+    let view = ws.file_tree().unwrap();
+    let mut shown: Vec<String> = view
+        .rows
+        .iter()
+        .filter(|row| row.kind == FileTreeRowKind::File && !row.ignored)
+        .map(|row| {
+            let relative = row.path.strip_prefix(&root).unwrap();
+            relative.to_string_lossy().into_owned()
+        })
+        .collect();
+    shown.sort();
+    assert_eq!(shown, searched_files(&mut ws));
+    assert_eq!(
+        shown,
+        [
+            ".gitignore",
+            "sub/.gitignore",
+            "sub/keep.log",
+            "vendor/lib/old.bak"
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn entries_under_an_ignored_link_are_ignored_too() {
+    let dir = project(&["real/file"]);
+    std::os::unix::fs::symlink("real", dir.0.join("link")).unwrap();
+    write(&dir, ".gitignore", "link\n");
+    let mut ws = tree_in(&dir);
+
+    select(&mut ws, "link/");
+    press(&mut ws, "\n");
+
+    assert_eq!(
+        marked_rows(&ws),
+        ["▾ link ~", "  file ~", "▸ real", ".gitignore"]
+    );
+}
+
+/// リンク先がワークスペースの中にある場合は、リンク先の上位の除外も配下に引き継ぐ。
+#[cfg(unix)]
+#[test]
+fn entries_under_a_link_into_an_excluded_directory_take_over_its_exclusion() {
+    let dir = project(&["docs/guide/a.md", "target/debug/deps/app"]);
+    std::os::unix::fs::symlink("target", dir.0.join("output")).unwrap();
+    std::os::unix::fs::symlink("target/debug", dir.0.join("profile")).unwrap();
+    std::os::unix::fs::symlink("docs/guide", dir.0.join("manual")).unwrap();
+    write(&dir, ".gitignore", "target/\n");
+    let mut ws = Workspace::new_in_directory(&dir.0);
+    ws.load_startup_config(Ok(Some("[search]\nexclude = ['docs']\n".to_string())));
+    press(&mut ws, " e");
+
+    for link in ["manual/", "output/", "profile/"] {
+        select(&mut ws, link);
+        press(&mut ws, "\n");
+    }
+
+    // ignore対象の配下は、子が1件のディレクトリでも連結せず、展開もしない。
+    assert_eq!(
+        marked_rows(&ws),
+        [
+            "▸ docs",
+            "▾ manual",
+            "  a.md",
+            "▾ output",
+            "  ▸ debug ~",
+            "▾ profile",
+            "  ▸ deps ~",
+            "▸ target ~",
+            ".gitignore",
+        ]
+    );
+    assert_eq!(reasons(&ws)[2], ("a.md", Some("[excluded: search]")));
+    assert_eq!(reasons(&ws)[4], ("debug", Some("[ignored: .gitignore]")));
+}
+
+#[test]
+fn a_reloaded_config_changes_the_open_tree_and_replaces_the_dot_key_choice() {
+    let dir = project(&[".cache/x", "assets/a.png", "build.log", "main.rs"]);
+    write(&dir, ".gitignore", "*.log\n");
+    let mut ws = tree_in(&dir);
+    ws.set_config_path(Some(CONFIG_PATH.into()));
+    press(&mut ws, "..\x1b");
+
+    reload(
+        &mut ws,
+        "[file_tree]\nshow_dotfiles = false\nshow_ignored = false\nexclude = ['assets']\n",
+    );
+    run_effects(&mut ws);
+    assert_eq!(rows(&ws), ["main.rs"]);
+
+    press(&mut ws, " e.");
+    assert_eq!(marked_rows(&ws), ["build.log ~", "main.rs"]);
+
+    // 表示の指定を変えない再読み込みは、`.` キーでの切り替えを保つ。
+    press(&mut ws, "\x1b");
+    reload(
+        &mut ws,
+        "[file_tree]\nshow_dotfiles = false\nshow_ignored = false\n",
+    );
+    run_effects(&mut ws);
+    assert_eq!(marked_rows(&ws), ["▸ assets", "build.log ~", "main.rs"]);
 }
 
 #[test]
@@ -178,7 +456,19 @@ fn ignore_files_of_every_directory_on_the_way_apply_when_expanding() {
         select(&mut ws, "a/b/");
         press(&mut ws, "\n");
 
-        assert_eq!(rows(&ws), ["▾ a", "  ▾ b", "    keep.txt", "  other"]);
+        assert_eq!(
+            marked_rows(&ws),
+            [
+                "▾ a",
+                "  ▾ b",
+                "    keep.txt",
+                "    skip.txt ~",
+                "    trace.log ~",
+                "  .gitignore",
+                "  other",
+                ".gitignore"
+            ]
+        );
     }
 }
 
@@ -1068,10 +1358,12 @@ fn a_case_only_rename_is_refused_while_another_buffer_has_the_new_name() {
 
 #[test]
 fn the_selection_stays_in_view_when_entries_appear_above_it() {
-    // 隠しファイルの表示を切り替える場合と、外部で増えたファイルを読み直す場合。
-    for (added, key) in [(&[][..], "."), (&["a", "b"][..], "r")] {
-        let dir = project(&[".a/x", ".b/x", "c", "d", "e"]);
+    // ignore対象の表示を切り替える場合と、外部で増えたファイルを読み直す場合。
+    for (added, hidden_first, key) in [(&[][..], ".", "."), (&["a", "b"][..], "", "r")] {
+        let dir = project(&["a0/x", "b0/x", "c", "d", "e"]);
+        write(&dir, ".gitignore", "a0/\nb0/\n");
         let mut ws = tree_in(&dir);
+        press(&mut ws, hidden_first);
         ws.set_file_tree_viewport(3, 8.0);
         select(&mut ws, "e");
         for name in added {

@@ -10,15 +10,16 @@ use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ignore::gitignore::GitignoreBuilder;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::buffer::{TextBuffer, TextSnapshot};
+use crate::exclude::SearchExcludes;
 use crate::file_io::{FileFingerprint, FileFormat, normalize_path};
 use crate::file_walk::{is_file, walk};
-use crate::grep::{fitting_len, is_excluded, without_outer_blanks};
+use crate::grep::{fitting_len, without_outer_blanks};
 use crate::history::TextEdit;
 use crate::multi_edit::{
     EditSource, MULTI_FILE_EDIT_COUNT_LIMIT, MULTI_FILE_EDIT_FILE_LIMIT,
@@ -116,6 +117,7 @@ pub struct ReplaceScanRequest {
     pub(crate) root: PathBuf,
     pub(crate) spec: SubstituteSpec,
     pub(crate) documents: Vec<ScanDocument>,
+    pub(crate) excludes: SearchExcludes,
 }
 
 /// 置き換えがあるファイル。
@@ -245,18 +247,19 @@ pub(crate) fn scan_project(
         root,
         spec,
         documents,
+        excludes,
     } = request;
     let matcher = SubstituteMatcher::new(spec)
         .map_err(|error| ProjectReplaceError::Regex { label: None, error })?;
     let root_label = || root.display().to_string();
-    // グローバルの除外の規則（`core.excludesFile`）の解析エラーは、走査ではログに出るだけで
-    // 返らないため、先に読み込んで確かめる。
-    if let (_, Some(error)) = GitignoreBuilder::new(root).build_global() {
-        return Err(ProjectReplaceError::IgnoreRules {
-            message: error.to_string(),
-        });
-    }
-    let walk = walk(root).map_err(|error| ProjectReplaceError::Unreadable {
+    let rules = Arc::new(excludes.rules(root));
+    // 解析できない指定を無視して走査すると、除外するはずのファイルも置き換える。
+    let check_rules = || {
+        rules.ignore_error().map_or(Ok(()), |message| {
+            Err(ProjectReplaceError::IgnoreRules { message })
+        })
+    };
+    let walk = walk(root, &rules).map_err(|error| ProjectReplaceError::Unreadable {
         label: root_label(),
         message: error.to_string(),
     })?;
@@ -278,24 +281,11 @@ pub(crate) fn scan_project(
         if cancel.load(Ordering::Relaxed) {
             return Err(ProjectReplaceError::Canceled);
         }
-        let entry = entry.map_err(|error| {
-            // ルートより上位の除外の規則の誤りは、項目ではなくエラーとして届く。
-            let message = error.to_string();
-            if error.io_error().is_some() {
-                ProjectReplaceError::Unreadable {
-                    label: root_label(),
-                    message,
-                }
-            } else {
-                ProjectReplaceError::IgnoreRules { message }
-            }
+        check_rules()?;
+        let entry = entry.map_err(|error| ProjectReplaceError::Unreadable {
+            label: root_label(),
+            message: error.to_string(),
         })?;
-        // ルート以下の除外の規則の誤りは、そのディレクトリの項目に添えて届く。
-        if let Some(error) = entry.error() {
-            return Err(ProjectReplaceError::IgnoreRules {
-                message: error.to_string(),
-            });
-        }
         if !is_file(&entry) {
             continue;
         }
@@ -341,10 +331,11 @@ pub(crate) fn scan_project(
         let Ok(relative) = document.canonical_path.strip_prefix(&canonical_root) else {
             continue;
         };
-        if !is_excluded(&canonical_root, relative) {
+        if !rules.excludes_new_file(relative) {
             scan.document(&document.canonical_path, relative, document)?;
         }
     }
+    check_rules()?;
 
     scan.result
         .files

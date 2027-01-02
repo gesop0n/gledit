@@ -597,8 +597,9 @@ fn a_replacement_that_cannot_keep_the_final_newline_rejects_every_file() {
 
 #[test]
 fn ignore_rules_that_cannot_be_parsed_reject_the_replace() {
-    // ルート、ルートより下、ルートより上の除外の規則。
+    // ルート、ルートより下、ルートより上の除外の規則と、`info/exclude`。
     for (rules, root) in [
+        (".git/info/exclude", ""),
         (".gitignore", ""),
         ("sub/.gitignore", ""),
         (".gitignore", "sub"),
@@ -610,6 +611,34 @@ fn ignore_rules_that_cannot_be_parsed_reject_the_replace() {
 
         assert_rejected(&ws, "invalid ignore rules");
         assert_eq!(read(&dir.0.join("sub/a.txt")), "x\n", "{rules} {root}");
+    }
+}
+
+/// 入れ子のリポジトリより上位のgitの指定は照合に使わないが、`.ignore` は境界を越えて適用する。
+#[test]
+fn only_rules_that_apply_inside_a_nested_repository_can_reject_the_replace() {
+    for (rules, applies) in [
+        (".gitignore", false),
+        (".git/info/exclude", false),
+        (".ignore", true),
+    ] {
+        let (dir, _) = project(
+            &[
+                (rules, "{foo\n"),
+                ("inner/.git/HEAD", ""),
+                ("inner/a.txt", "x\n"),
+            ],
+            &[],
+        );
+        let mut ws = Workspace::new_in_directory(&dir.0.join("inner"));
+
+        replace(&mut ws, "/x/y");
+
+        if applies {
+            assert_rejected(&ws, "invalid ignore rules");
+        } else {
+            assert_eq!(files(&preview(&ws)), [("a.txt", 1, false)], "{rules}");
+        }
     }
 }
 

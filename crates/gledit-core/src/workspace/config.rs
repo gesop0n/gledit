@@ -110,14 +110,14 @@ impl Workspace {
         let outcome = match result {
             Ok(Some(text)) => parse_config(&text),
             Ok(None) => ConfigLoadOutcome::Loaded {
-                config: Config::default(),
+                config: Box::default(),
                 warnings: Vec::new(),
             },
             Err(message) => ConfigLoadOutcome::Invalid { message },
         };
         self.settings.notice = match outcome {
             ConfigLoadOutcome::Loaded { config, warnings } => {
-                self.apply_config(config);
+                self.apply_config(*config);
                 (!warnings.is_empty()).then(|| format!("Config: {}", warnings.join("; ")))
             }
             ConfigLoadOutcome::Invalid { message } => {
@@ -166,9 +166,17 @@ impl Workspace {
         }
 
         self.set_history_persistent(config.history.enabled);
+        let previous = &self.settings.config;
+        let exclusions_changed = previous.files != config.files
+            || previous.file_tree != config.file_tree
+            || previous.search != config.search;
+        let show_ignored_changed = previous.file_tree.show_ignored != config.file_tree.show_ignored;
         self.settings.shown_cursors = shown;
         self.settings.config = config;
         self.settings.revision += 1;
+        if exclusions_changed {
+            self.apply_file_tree_exclusions(show_ignored_changed);
+        }
         self.lsp.manager.reconfigure(&self.settings.config);
         if self.diff_tab_width() != diff_tab_width {
             self.clamp_diff_scroll_left();

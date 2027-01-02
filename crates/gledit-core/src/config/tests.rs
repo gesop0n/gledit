@@ -10,7 +10,7 @@ use crate::{
 
 fn loaded(input: &str) -> (Config, Vec<String>) {
     match parse_config(input) {
-        ConfigLoadOutcome::Loaded { config, warnings } => (config, warnings),
+        ConfigLoadOutcome::Loaded { config, warnings } => (*config, warnings),
         ConfigLoadOutcome::Invalid { message } => panic!("{message}"),
     }
 }
@@ -121,6 +121,7 @@ fn ui_chrome_colors_are_read_by_their_snake_case_names() {
         ("pane_accent_inactive", ThemeColor::PaneAccentInactive),
         ("status_conflict", ThemeColor::StatusConflict),
         ("status_deleted", ThemeColor::StatusDeleted),
+        ("ignored_file", ThemeColor::IgnoredFile),
     ];
     let lines: String = keys
         .iter()
@@ -154,6 +155,116 @@ fn an_invalid_ui_chrome_color_is_left_unset_so_it_can_fall_back() {
         config.theme.colors.into_iter().collect::<Vec<_>>(),
         [(ThemeColor::PopupBorder, 0x010203ff)]
     );
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn managed_files_are_excluded_and_ignored_entries_are_shown_by_default() {
+    let config = Config::default();
+
+    assert_eq!(
+        config.files.exclude,
+        strings(&[
+            "**/.git",
+            "**/.DS_Store",
+            "**/.svn",
+            "**/.hg",
+            "**/.jj",
+            "**/Thumbs.db",
+        ])
+    );
+    assert!(config.file_tree.show_dotfiles);
+    assert!(config.file_tree.show_ignored);
+    assert_eq!(config.file_tree.exclude, strings(&[]));
+    assert_eq!(config.search.exclude, strings(&[]));
+}
+
+#[test]
+fn an_exclude_list_replaces_the_default_unless_it_expands_it() {
+    let replaced = valid("[files]\nexclude = ['build']\n");
+    assert_eq!(replaced.files.exclude, strings(&["build"]));
+
+    let config = valid(
+        r##"
+        [files]
+        exclude = ["first", "...", "#last"]
+
+        [file_tree]
+        show_dotfiles = false
+        show_ignored = false
+        exclude = ["...", "assets"]
+
+        [search]
+        exclude = ["docs/**", "*.min.js"]
+        "##,
+    );
+
+    let mut expanded = strings(&["first"]);
+    expanded.extend(Config::default().files.exclude);
+    expanded.push("#last".to_string());
+    assert_eq!(config.files.exclude, expanded);
+    assert!(!config.file_tree.show_dotfiles);
+    assert!(!config.file_tree.show_ignored);
+    assert_eq!(config.file_tree.exclude, strings(&["assets"]));
+    assert_eq!(config.search.exclude, strings(&["docs/**", "*.min.js"]));
+}
+
+#[test]
+fn an_unreadable_glob_is_warned_and_only_that_pattern_is_dropped() {
+    let (config, warnings) = loaded(
+        r#"
+        [files]
+        exclude = ["[", "build"]
+
+        [file_tree]
+        exclude = ["{a", "assets"]
+        show_ignored = "no"
+
+        [search]
+        exclude = "docs"
+        "#,
+    );
+
+    assert_eq!(config.files.exclude, strings(&["build"]));
+    assert_eq!(config.file_tree.exclude, strings(&["assets"]));
+    assert!(config.file_tree.show_ignored);
+    assert_eq!(config.search.exclude, strings(&[]));
+    let starts = [
+        "files.exclude: ",
+        "file_tree.show_ignored must be true or false",
+        "file_tree.exclude: ",
+        "search.exclude must be an array of strings",
+    ];
+    assert_eq!(warnings.len(), starts.len(), "{warnings:?}");
+    for (warning, start) in warnings.iter().zip(starts) {
+        assert!(warning.starts_with(start), "{warning}");
+    }
+    // 横断置換を止める理由として、検索の対象に関わる指定の警告を残す。
+    assert_eq!(config.files.invalid, warnings[..1]);
+    assert_eq!(config.search.invalid, warnings[3..]);
+}
+
+#[test]
+fn a_search_section_that_is_not_a_table_is_kept_as_a_reason_to_refuse_a_replace() {
+    for input in [
+        "[[files]]\nexclude = ['a']\n[[search]]\nexclude = ['b']\n",
+        "files = 'a'\nsearch = 1\n",
+    ] {
+        let (config, warnings) = loaded(input);
+
+        assert_eq!(
+            warnings,
+            ["files must be a table", "search must be a table"],
+            "{input}"
+        );
+        assert_eq!(config.files.exclude, Config::default().files.exclude);
+        assert_eq!(config.search.exclude, strings(&[]));
+        assert_eq!(config.files.invalid, warnings[..1], "{input}");
+        assert_eq!(config.search.invalid, warnings[1..], "{input}");
+    }
 }
 
 #[test]

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::exclude::glob_error;
 use crate::formatter::{FormatterSpec, builtin_formatter};
 use crate::indent::IndentStyle;
 use crate::language::{is_language_key, language_key_for_path};
@@ -24,6 +25,17 @@ const DEFAULT_LINE_HEIGHT: f32 = 22.0;
 const FONT_SIZE_RANGE: RangeInclusive<f32> = 6.0..=72.0;
 const LINE_HEIGHT_RANGE: RangeInclusive<f32> = 8.0..=144.0;
 const INDENT_WIDTH_RANGE: RangeInclusive<usize> = 1..=16;
+/// `[files].exclude` の既定値（ADR-0059）。
+pub const DEFAULT_FILES_EXCLUDE: &[&str] = &[
+    "**/.git",
+    "**/.DS_Store",
+    "**/.svn",
+    "**/.hg",
+    "**/.jj",
+    "**/Thumbs.db",
+];
+/// 除外の指定の中で、既定の一覧に置き換える項目。
+const DEFAULT_PLACEHOLDER: &str = "...";
 
 /// 組み込みの既定値へ、設定ファイルの指定を重ねた設定。
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -33,6 +45,60 @@ pub struct Config {
     pub history: HistoryConfig,
     /// 言語キーごとの上書き。
     pub languages: BTreeMap<String, LanguageConfig>,
+    pub files: FilesConfig,
+    pub file_tree: FileTreeConfig,
+    pub search: SearchConfig,
+}
+
+/// `[files]`（ADR-0059）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesConfig {
+    /// ファイルツリー、ファイル検索、Grep、横断置換のすべてで除外するglob。
+    pub exclude: Vec<String>,
+    /// 解析できずに無視した指定の説明。あれば、横断置換は実行しない。
+    pub invalid: Vec<String>,
+}
+
+impl Default for FilesConfig {
+    fn default() -> Self {
+        Self {
+            exclude: DEFAULT_FILES_EXCLUDE
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            invalid: Vec::new(),
+        }
+    }
+}
+
+/// `[file_tree]`（ADR-0059、ADR-0060）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileTreeConfig {
+    /// `.` で始まる項目を表示する。
+    pub show_dotfiles: bool,
+    /// ignore規則の対象を表示する。ツリーの `.` キーで切り替える。
+    pub show_ignored: bool,
+    /// ファイルツリーだけで除外するglob。
+    pub exclude: Vec<String>,
+}
+
+impl Default for FileTreeConfig {
+    fn default() -> Self {
+        Self {
+            show_dotfiles: true,
+            show_ignored: true,
+            exclude: Vec::new(),
+        }
+    }
+}
+
+/// `[search]`（ADR-0059）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SearchConfig {
+    /// ファイル検索、Grep、横断置換で除外するglob。
+    pub exclude: Vec<String>,
+    /// 解析できずに無視した指定の説明。あれば、横断置換は実行しない。
+    pub invalid: Vec<String>,
 }
 
 /// `[history]`（ADR-0050）。
@@ -294,6 +360,8 @@ pub enum ThemeColor {
     StatusConflict,
     /// ディスク上で削除されたファイルのバッジ。
     StatusDeleted,
+    /// ファイルツリーの、ignore規則の対象の名前（ADR-0060）。
+    IgnoredFile,
 }
 
 /// `[theme]`。
@@ -387,7 +455,7 @@ pub fn config_path(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
 pub enum ConfigLoadOutcome {
     /// 適用できる設定。無効な項目は既定値にして、`warnings` に理由を入れる。
     Loaded {
-        config: Config,
+        config: Box<Config>,
         warnings: Vec<String>,
     },
     /// TOMLとして解析できない。呼び出し側は直前の設定を使い続ける。
@@ -401,7 +469,7 @@ pub fn parse_config(input: &str) -> ConfigLoadOutcome {
             let mut validator = Validator::default();
             let config = validator.config(root);
             ConfigLoadOutcome::Loaded {
-                config,
+                config: Box::new(config),
                 warnings: validator.warnings,
             }
         }
@@ -479,13 +547,97 @@ impl Validator {
         let history = self.history(history);
         let languages = self.table(&mut root, "", "languages");
         let languages = self.languages(languages);
+        let (files, unreadable) = self.excluding_section(&mut root, "files");
+        let mut files = self.files(files);
+        files.invalid.extend(unreadable);
+        let file_tree = self.table(&mut root, "", "file_tree");
+        let file_tree = self.file_tree(file_tree);
+        let (search, unreadable) = self.excluding_section(&mut root, "search");
+        let mut search = self.search(search);
+        search.invalid.extend(unreadable);
         self.unknown_keys("", &root);
         Config {
             editor,
             theme,
             history,
             languages,
+            files,
+            file_tree,
+            search,
         }
+    }
+
+    /// 横断置換の対象を決める `key` のテーブル。テーブルではないために無視した場合は、その警告も
+    /// 返す。
+    fn excluding_section(
+        &mut self,
+        root: &mut toml::Table,
+        key: &str,
+    ) -> (toml::Table, Option<String>) {
+        let warned = self.warnings.len();
+        let table = self.table(root, "", key);
+        (table, self.warnings.get(warned).cloned())
+    }
+
+    fn files(&mut self, mut table: toml::Table) -> FilesConfig {
+        const PATH: &str = "files";
+        let (exclude, invalid) = self.exclude(&mut table, PATH, DEFAULT_FILES_EXCLUDE);
+        self.unknown_keys(PATH, &table);
+        FilesConfig { exclude, invalid }
+    }
+
+    fn file_tree(&mut self, mut table: toml::Table) -> FileTreeConfig {
+        const PATH: &str = "file_tree";
+        let default = FileTreeConfig::default();
+        let show_dotfiles = self.boolean(&mut table, PATH, "show_dotfiles");
+        let show_ignored = self.boolean(&mut table, PATH, "show_ignored");
+        // 横断置換の対象には影響しないため、無視した指定は記録しない。
+        let (exclude, _) = self.exclude(&mut table, PATH, &[]);
+        self.unknown_keys(PATH, &table);
+        FileTreeConfig {
+            show_dotfiles: show_dotfiles.unwrap_or(default.show_dotfiles),
+            show_ignored: show_ignored.unwrap_or(default.show_ignored),
+            exclude,
+        }
+    }
+
+    fn search(&mut self, mut table: toml::Table) -> SearchConfig {
+        const PATH: &str = "search";
+        let (exclude, invalid) = self.exclude(&mut table, PATH, &[]);
+        self.unknown_keys(PATH, &table);
+        SearchConfig { exclude, invalid }
+    }
+
+    /// `table` の `exclude` のglobと、無視した指定の説明。指定がなければ `defaults` にして、
+    /// 指定の中の `...` は `defaults` に置き換える。
+    fn exclude(
+        &mut self,
+        table: &mut toml::Table,
+        path: &str,
+        defaults: &[&str],
+    ) -> (Vec<String>, Vec<String>) {
+        let defaults = || defaults.iter().map(ToString::to_string);
+        let Some(value) = table.remove("exclude") else {
+            return (defaults().collect(), Vec::new());
+        };
+        let Some(patterns) = strings(value) else {
+            self.warn(format!("{path}.exclude must be an array of strings"));
+            let invalid = self.warnings.last().cloned();
+            return (defaults().collect(), invalid.into_iter().collect());
+        };
+        let mut exclude = Vec::new();
+        let mut invalid = Vec::new();
+        for pattern in patterns {
+            if pattern == DEFAULT_PLACEHOLDER {
+                exclude.extend(defaults());
+            } else if let Some(error) = glob_error(&pattern) {
+                self.warn(format!("{path}.exclude: {error}"));
+                invalid.extend(self.warnings.last().cloned());
+            } else {
+                exclude.push(pattern);
+            }
+        }
+        (exclude, invalid)
     }
 
     fn history(&mut self, mut table: toml::Table) -> HistoryConfig {

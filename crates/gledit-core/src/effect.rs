@@ -14,6 +14,7 @@ use tree_sitter::Tree;
 
 use crate::buffer::TextSnapshot;
 use crate::command_history::{HistoryChanges, HistoryData};
+use crate::exclude::{DirectoryFilter, SearchExcludes};
 use crate::file_io::{
     ExternalChange, FileFingerprint, FileFormat, FileIoError, FileMeta, check_external_change,
     load_utf8_file, normalize_path, save_file_atomic,
@@ -113,6 +114,7 @@ pub enum WorkspaceEffect {
     ListFiles {
         request: RequestId,
         root: PathBuf,
+        excludes: SearchExcludes,
         /// 列挙する件数の上限。
         limit: usize,
         /// Workspaceが結果を使わなくなると `true` にする。
@@ -134,6 +136,7 @@ pub enum WorkspaceEffect {
         regex: bool,
         /// 開いている未保存の文書。
         overlays: Vec<GrepOverlay>,
+        excludes: SearchExcludes,
         /// 返す一致の上限。
         limit: usize,
         /// Workspaceが結果を使わなくなると `true` にする。
@@ -300,14 +303,14 @@ pub enum WorkspaceEffect {
         request: RequestId,
         path: PathBuf,
     },
-    /// ファイルツリーに表示するディレクトリ `path` の直下を読む（ADR-0026）。`show_hidden` でなければ、
-    /// 隠しファイルと、`root` から見たgitignoreの対象を除く。
+    /// ファイルツリーに表示するディレクトリ `path` の直下を読む（ADR-0026、ADR-0060）。`root` は
+    /// 除外の規則の基準にする検索ルート。
     ReadDirectory {
         request: RequestId,
         directory: DirectoryId,
         root: PathBuf,
         path: PathBuf,
-        show_hidden: bool,
+        filter: DirectoryFilter,
     },
     /// ファイルツリーから指示されたファイル操作（ADR-0026）。呼び出し側は、最後まで実行する。
     FileOperation {
@@ -770,11 +773,12 @@ impl WorkspaceEffect {
             Self::ListFiles {
                 request,
                 root,
+                excludes,
                 limit,
                 cancel,
             } => WorkspaceEvent::FilesListed {
                 request,
-                result: list_files(&root, limit, &cancel),
+                result: list_files(&root, &excludes, limit, &cancel),
             },
             Self::FilterFiles {
                 request,
@@ -790,21 +794,22 @@ impl WorkspaceEffect {
                 query,
                 regex,
                 overlays,
+                excludes,
                 limit,
                 cancel,
             } => WorkspaceEvent::ProjectGrepped {
                 request,
-                result: grep_project(&root, &query, regex, &overlays, limit, &cancel),
+                result: grep_project(&root, &query, regex, &overlays, &excludes, limit, &cancel),
             },
             Self::ReadDirectory {
                 request,
                 root,
                 path,
-                show_hidden,
+                filter,
                 ..
             } => WorkspaceEvent::DirectoryLoaded {
                 request,
-                result: read_directory(&root, &path, show_hidden),
+                result: read_directory(&root, &path, &filter),
                 path,
             },
             Self::FileOperation {
