@@ -71,3 +71,8 @@ Gleditの設計判断を記録するディレクトリである。
 | [0056](./0056-lsp-rename-code-actions-and-workspace-edit.md) | LSPリネーム（<Space>rn）・コードアクション（<Space>ca）とWorkspaceEdit変換を採用する | 採用 | 2027-01-01 |
 | [0057](./0057-lsp-insert-completion-ime-and-undo.md) | InsertモードLSP補完と日本語IME・Undo・ポップアップ制御を採用する | 採用 | 2027-01-01 |
 | [0058](./0058-project-wide-replace-preview-and-apply.md) | プロジェクト横断置換の全件計画プレビューと安全適用を採用する | 採用 | 2027-01-01 |
+| [0059](./0059-file-exclusion-layers-and-config.md) | ファイル除外規則の3層分離とconfig.toml設定スキーマを採用する | 採用 | 2027-01-02 |
+| [0060](./0060-file-tree-ignored-display-and-toggle.md) | ファイルツリーのignore対象薄文字表示・Compact Folders境界・除外理由確認を採用する | 採用 | 2027-01-02 |
+| [0061](./0061-lsp-diagnostics-info-and-nix-bundle.md) | :lsp-info起動診断とNix選択式LSP同梱パッケージを採用する | 採用 | 2027-01-02 |
+| [0062](./0062-rust-workspace-lsp-root-resolution.md) | Cargoワークスペース判定によるRustのLSPプロジェクトルート解決を採用する | 採用 | 2027-01-02 |
+| [0063](./0063-project-env-and-opt-in-direnv.md) | オプトインdirenvによるプロジェクト別外部コマンド環境解決を採用する | 採用 | 2027-01-02 |
